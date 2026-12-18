@@ -29,7 +29,7 @@ Prices stay in cents; a product on sale has a `percent_off`.
 The standard library is a set of modules you `import`: `io`, `fs`, `text`,
 `encoding.json`, `net.http`, `time`… Its reference is published with the toolchain's
 documentation, a page per module and per function, with the same layout as the one
-`koloq doc` wrote for `shop` in step 5. `koloq-repl` gives the same documentation without
+`koloq doc` wrote for `shop` in step 5. `koloq repl` gives the same documentation without
 leaving the terminal:
 
 ```text
@@ -134,7 +134,7 @@ till closed: 97.26 taken
 
 - A package's resources go in `resources/`; `resources.read_text` reads them.
 - `encoding.json.parse` reads JSON into a tree; `[key]`, `as_int()`, `has()` read it.
-- The standard library's reference documents every module; `:doc` in `koloq-repl` shows one
+- The standard library's reference documents every module; `:doc` in `koloq repl` shows one
   function.
 - `text.StringBuilder` builds text; `<` and `>` align a value in its width.
 

@@ -312,6 +312,26 @@ typedef struct kqvm_dynlib_typeset {
     uint64_t retired_epoch;
 } kqvm_dynlib_typeset_t;
 
+/* The libraries loaded, as the actors read them without the registry's lock (the methods of a
+ * class, the functions by name, the signals' receivers): a list made whole, then published by a
+ * releasing store (kqvm_dynlib_loaded). A load or an unload publishes a new one; the one it
+ * replaces stays allocated, an actor may still be walking it, until the registry is destroyed. */
+typedef struct kqvm_dynlib_view {
+    struct kqvm_dynlib_view* older;
+    size_t count;
+    kqvm_dynlib_t* libs[1];
+} kqvm_dynlib_view_t;
+
+/* The strings of the types imported, by program-table string index, as the actors read them
+ * (kqvm_rtti_string past the program's own pool): published as kqvm_dynlib_view_t is, at each
+ * load that imports types and each import undone. */
+typedef struct kqvm_dynlib_strings {
+    struct kqvm_dynlib_strings* older;
+    uint32_t base;
+    uint32_t count;
+    const char* strings[1];
+} kqvm_dynlib_strings_t;
+
 typedef struct kqvm_dynlib_registry {
     uint8_t* region;       /* host pointer to the region's first byte */
     uint64_t region_addr;  /* its Koloq address */
@@ -323,6 +343,9 @@ typedef struct kqvm_dynlib_registry {
     kqvm_dynlib_t** libs;   /* load order: resolve_symbol's search order */
     size_t lib_count;
     size_t lib_capacity;
+    /* `libs` as the actors read it (kqvm_dynlib_loaded), and the imported types' strings */
+    kqvm_dynlib_view_t* view;
+    kqvm_dynlib_strings_t* string_view;
     uint32_t next_id;
 
     /* The program's type table, into which every library's types are
@@ -493,6 +516,10 @@ kqvm_dynlib_t* kqvm_dynlib_by_id(const kqvm_dynlib_registry_t* reg, uint32_t id)
 /* The load whose own types include the program table's `id` (the entries it was given), NULL
  * for a type of the program or one shared by name. */
 kqvm_dynlib_t* kqvm_dynlib_owner_of(const kqvm_dynlib_registry_t* reg, kqvm_type_id_t id);
+
+/* The libraries loaded, as an actor reads them without the lock (kqvm_dynlib_view_t); NULL
+ * before the first load. */
+const kqvm_dynlib_view_t* kqvm_dynlib_loaded(const kqvm_dynlib_registry_t* reg);
 kqvm_dynlib_t* kqvm_dynlib_by_name(const kqvm_dynlib_registry_t* reg, const char* name);
 /* The library loaded as `name`, or else one whose file is `name`.kqd (wherever it was loaded from):
  * a dependency is satisfied by the module already in memory (koloq-repl loads its entries by path,

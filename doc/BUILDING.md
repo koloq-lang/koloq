@@ -227,6 +227,9 @@ build/build.sh all       # kqvm, the seed if needed, the stdlib, the tools, the 
 ```
 
 Or one piece at a time: `build.sh kqvm` / `seed` / `stdlib` / `tools` / `doc` / `clean`.
+`build.sh stdlib` builds the toolchain's library `kqtc.kqs` again after the standard
+library, since it is linked against it: the library directory then holds everything the
+checks read.
 
 The standard library and the tools are compiled by the native `kqc`
 (`$KOLOQ_STD_BIN/kqc`), itself compiled by a compiler: on a fresh checkout there is none,
@@ -388,13 +391,17 @@ alone when one build of it is installed; the same build installed again replaces
 directory an earlier `install.sh` named by the version alone is renamed for its build at the
 next install, the links to it with it; `--force` is still accepted and changes nothing. Without `--version` it takes
 the latest release, a stable one; `--pre` takes the newest, a pre-release included (until
-1.0.0, the only ones). `--from <dir>` takes the files from a directory instead of the release. Under Windows, `install/install.ps1`
+1.0.0, the only ones). `--from <dir>` takes the files from a directory instead of the release.
+`--app <source> [--signer ed25519:<hex> | --checksum sha256:<hex>]` installs an application on a
+machine without Koloq: Koloq Runtime as `--runtime` does, then its `kqapp install <source>` (any
+source `kqapp` takes, with the `--signer` or `--checksum` given), its command in `~/.koloq/bin`
+(or `$KOLOQ_INSTALL_ROOT/bin`). Under Windows, `install/install.ps1`
 (`irm https://koloq.org/install.ps1 | iex`; Windows PowerShell 5.1 or PowerShell 7) does
 the same with the `.zip`: `~\.koloq\toolchain` is a junction to the version in use (no
 administrator right); its `bin`, then `~\.koloq\bin`, where `kqapp` installs the user's
 commands, are put on the user's `PATH` unless `-NoModifyPath`; its options are
-`-Version`, `-Pre`, `-Runtime`, `-NoUse`, `-From`, `-Force`, `-RequireSignature`, `-List`, `-Use`,
-`-Uninstall`. The release workflow runs both on each target's archives. Each Windows
+`-Version`, `-Pre`, `-Runtime`, `-App` (with `-Signer` or `-Checksum`), `-NoUse`, `-From`, `-Force`,
+`-RequireSignature`, `-List`, `-Use`, `-Uninstall`. The release workflow runs both on each target's archives. Each Windows
 executable carries a version resource (`vm/src/version.rc.in`: the product Koloq and the
 version of `vm/include/kqvm/version.h`), as Windows shows it in a file's properties.
 

@@ -631,9 +631,9 @@ static const kqvm_fn_t* kqvm_vm_find_fn(const kqvm_vm_t* vm, const char* symbol)
         f = kqvm_vm_find_fn_in(vm->cpu->rtti, vm->prog->modules[m], symbol);
     }
     if (f == NULL && vm->prog->modules == NULL && vm->prog->dynlibs != NULL) {
-        const kqvm_dynlib_registry_t* reg = vm->prog->dynlibs;
-        for (size_t i = 0; f == NULL && i < reg->lib_count; i++) {
-            if (reg->libs[i]->prog != NULL) f = kqvm_vm_find_fn_in(vm->cpu->rtti, &reg->libs[i]->prog->prog, symbol);
+        const kqvm_dynlib_view_t* v = kqvm_dynlib_loaded(vm->prog->dynlibs);
+        for (size_t i = 0; f == NULL && v != NULL && i < v->count; i++) {
+            if (v->libs[i]->prog != NULL) f = kqvm_vm_find_fn_in(vm->cpu->rtti, &v->libs[i]->prog->prog, symbol);
         }
     }
     return f;

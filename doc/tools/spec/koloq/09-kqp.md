@@ -44,6 +44,8 @@ lib/<name>.kqd
 resources/                    the package's own resources (2.10), as a dependent deploys
                               them under resources/<name>/
 runtime/                    its own actor descriptors (7.3)
+runtime-ref.toml              the Koloq Runtime its program runs on, with
+                              `koloq pack --runtime` (9.15)
 sbom.cdx.json                 its bill of materials, CycloneDX (9.14)
 security.toml                 its security descriptor, when its sources have one
 schema/<module>.json          the schema files of its actor interfaces, with
@@ -135,7 +137,7 @@ sbom = "sbom.cdx.json"
 schema = ["schema/zlog.json"]
 
 [native]
-sqlite3 = { version = ">=3.40", packages = ["sqlite"] }
+sqlite3 = { version = ">=3.40", packages = ["sqlite"], system = { apt = "libsqlite3-0", brew = "sqlite" } }
 
 [[env]]
 name        = "DATABASE_URL"
@@ -183,8 +185,10 @@ sha256 = "…"
    provider of a service), need through `lang.ffi`, the union of the `[native]` tables
    (2.10) of the package's graph: each library with `version` (the requirement, `""` for presence only) and
    `packages`, the packages that declare it, sorted. Two requirements of one library are
-   both kept, joined (`">=3.40, <4"`). Absent when there is none. `kqapp` checks them
-   before running (`kqapp` 3.8).
+   both kept, joined (`">=3.40, <4"`). `system`, when a package of the graph names system
+   packages for it (2.10 rule 1): the name of each manager, the first package's in the
+   graph's order when several name one. Absent when there is none. `kqapp` checks them
+   before running, and gives the command that installs a missing one (`kqapp` 3.8).
 6. `[[env]]` *(5 and 6 tested by `T/env_decl`)*: the environment variables the
    programs' graphs declare (2.15), one table per variable and declaring package, sorted
    by name then package, with `name`, `package`, `description`, and `type`, `required`,
@@ -606,3 +610,54 @@ launching point applies the declared variables (2.15) the same way for `koloq ru
 `kqapp verify` and `info --sbom`), `NT/sbom_openrpc_test.kq` (determinism, the serial number,
 read back, a graph that differs).
 
+## 9.15 The Runtime a program runs on
+
+1. **On demand.** `koloq pack --runtime <SHA256SUMS>` (6.25) adds `runtime-ref.toml` at the
+   root of the archive of a package that builds a program: the Koloq Runtime (`kqvm`,
+   `kqapp`, the standard library's data) it was built for, and where to get it. Whoever
+   installs the program can then install that Runtime with it. A package without a
+   program has none.
+2. **Covered by the signature.** It is an entry like any other: listed by a `[[file]]` of
+   `kqp.toml` with its SHA-256 (9.3), so `kqp.sig` covers it (9.7 rule 3). No other key of
+   `kqp.toml` names it, and the format stays 1: a reader that knows nothing of it accepts
+   the archive.
+3. **Its form**, TOML:
+
+   ```toml
+   format = 1
+
+   [runtime]
+   version = "1.0.0-rc.2"
+   build = "1.0.0-rc.2+b37"
+   abi = "koloq-1.0.0-rc.2+f9"
+   source = "github:koloq-lang/koloq@b37"
+
+   [[archive]]
+   target = "linux-x86_64"
+   file = "koloq-runtime-1.0.0-rc.2-linux-x86_64.tar.gz"
+   sha256 = "<64 lowercase hex digits>"
+   ```
+
+   - `[runtime]`: the toolchain's `version` and `build`, as `[toolchain]` (9.3), the ABI
+     identity of its binaries `abi` (9.4), and `source`, where its archives are published:
+     `github:<owner>/<repo>@<tag>` (the release's assets), or an `https://` or `file://`
+     (a mirror on the installing machine) URL each file
+     name is appended to.
+   - one `[[archive]]` per target, sorted by target: the `target` (`macos-universal`,
+     `linux-x86_64`, `linux-arm64-musl`, `windows-x86_64`…, as `build/dist.sh` names it),
+     the archive's `file` name and its `sha256`.
+
+   The archives are those of the release's `SHA256SUMS` named
+   `koloq-runtime-<version>-<target>.tar.gz` or `.zip`, `<version>` the toolchain's
+   without `+` (`1.0.0-rc.2` for a published build, `1.0.0-rc.2-b38.dev` between two);
+   the release's other files are left out.
+4. **Read strictly.** An unknown key, a `format` other than 1, a missing key, a `source`
+   of another form, a target other than lowercase letters, digits, `_` and `-`, a `file`
+   holding `/` or `\`, or starting with `.`, a SHA-256 other than 64 lowercase hex digits, or a target named
+   twice makes it invalid (`<archive>: not a valid runtime-ref.toml: …`).
+5. **Deterministic**: the same toolchain, `SHA256SUMS` and source give the same bytes
+   (9.2 rule 2).
+
+**Tested by** `T/pack` (`test_a_program_names_its_runtime`: the entry and its `[[file]]`,
+its text, the archives kept and left out, the refusals), `NT/runtime_ref_test.kq` (reading
+it back, each refusal).

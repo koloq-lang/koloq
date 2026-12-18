@@ -25,7 +25,7 @@ All strings receive these via `export extension<str : S isfrom string> { ... }`:
 | `is_empty` | `fn is_empty() -> bool` | Whether the string has zero length |
 | `reverse` | `fn reverse() -> string` | Reversed copy |
 | `trim` / `ltrim` / `rtrim` | `fn trim() -> string` | Trim whitespace (both sides / left / right) |
-| `upper` / `lower` | `fn upper() -> string` | Case-converted copy, ASCII letters only; for all of Unicode, see [`unicode`](99-unicode.md) |
+| `upper` / `lower` | `fn upper() -> string`, `fn lower() -> string` | Case-converted copy, ASCII letters only; for all of Unicode, see [`unicode`](99-unicode.md) |
 | `count` | `fn count(value: string) -> int32` | Number of occurrences of `value` |
 | `find` | `fn find(value: string, start: int32=0, end: int32=0) -> int32` | Index of `value` in `[start, end)` (an `end` of 0: to the end), or `-1` |
 | `split` | `fn split(separator: string) -> array<string>` | Split on every occurrence of `separator`, keeping empty pieces; an empty separator gives the whole string |
@@ -99,6 +99,7 @@ Dynamic arrays (declared with size `0`) get mutating methods, via
 | `sort_by` | `fn sort_by(cmp: fn(T, T) -> enum Ordering) var` | Sort in place (stable) using a [`Ordering`](48-root.md#482-ordering--three-way-comparison) comparator: another order, or a type with no `<` |
 
 ```koloq
+// GREATER puts a after b: the smaller goes last
 fn descending(a : int32, b : int32) -> enum Ordering {
     if a < b { return Ordering.GREATER }
     if a > b { return Ordering.LESS }
@@ -106,7 +107,7 @@ fn descending(a : int32, b : int32) -> enum Ordering {
 }
 
 var list : array<int32, 0> = [20, 10, 5]
-var last = list.pop()          // 5
+var last = list.pop()          // 5, and the list is [20, 10]
 list.insert(0, 30)             // [30, 20, 10]
 list.append(15)                // [30, 20, 10, 15]
 list.sort()                    // [10, 15, 20, 30]
@@ -153,8 +154,8 @@ Via `export extension<c : C isfrom char> { ... }`:
 | Method | Description |
 |---|---|
 | `to_code() -> int32` | Unicode code point |
-| `is_digit()` / `is_alpha()` / `is_alnum()` / `is_space()` | Character classification, ASCII only |
-| `is_upper()` / `is_lower()` | Case classification, ASCII only |
+| `is_digit() -> bool` / `is_alpha() -> bool` / `is_alnum() -> bool` / `is_space() -> bool` | Character classification, ASCII only |
+| `is_upper() -> bool` / `is_lower() -> bool` | Case classification, ASCII only |
 | `to_upper() -> char` / `to_lower() -> char` | Case conversion, ASCII only |
 
 ## 49.5 Numeric Methods

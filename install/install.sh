@@ -21,6 +21,7 @@ Installs Koloq on macOS or Linux, for the current user, from a published build.
   curl -fsSL https://koloq.org/install.sh | sh
   sh install.sh [--version <b<N>|latest> | --pre] [--runtime] [--no-use] [--from <dir>] [--force]
                  [--skills | --no-skills]
+  sh install.sh --app <source> [--signer ed25519:<hex> | --checksum sha256:<hex>] [--version ...]
   sh install.sh --use <version> | --list | --uninstall <version>
 
 What it does:
@@ -43,10 +44,21 @@ What it does:
      outside it; --skills links them anyway, --no-skills never.
 A toolchain needs no variable: its VM finds its files from its own path.
 
+--app <source> installs an application on a machine without Koloq: Koloq Runtime as with
+--runtime (steps 1 to 4), then its kqapp installs the application -- `kqapp install <source>`,
+<source> anything kqapp takes: a .kqp file, an https:// or ssh:// URL, a delivery folder, a
+GitHub release, a package of the index -- with --signer or --checksum given to it (a URL
+needs one: an application runs code on this machine). The application's command goes into
+~/.koloq/bin (or $KOLOQ_INSTALL_ROOT/bin), beside the runtime's kqapp, which then updates it
+(kqapp update), takes it back to the version before (kqapp rollback) or removes it. An
+application that names its own Koloq Runtime (koloq pack --runtime) gets that one, which
+kqapp installs into ~/.koloq/runtimes.
+
 --use <version> switches the commands of ~/.koloq/bin, and the skills linked into an
 installed version, to an installed version; --list shows the installed builds;
 --uninstall <version> removes one (and the links to it; the skills linked into it then
-come from the version in use, or are removed) -- never koloq's store (~/.koloq/store).
+come from the version in use, or are removed; the last one gone, the script says to take
+~/.koloq/bin off the PATH) -- never koloq's store (~/.koloq/store, ~/.koloq/refs).
 <version> is a build's full name (1.0.0-rc.2+b36), or the version alone when one build of
 it is installed (1.0.0-rc.2); runtime-<...> for Koloq Runtime.
 
@@ -73,11 +85,17 @@ SKILLS=1
 [ -n "${KOLOQ_HOME:-}" ] && SKILLS=home
 ACTION=install
 ARG=""
+APP=""
+APP_ARGS=""
+BIN_APP=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --version) VERSION="${2:?--version needs a value}"; shift ;;
         --pre) PRE=1 ;;
         --runtime) RUNTIME=1 ;;
+        --app) APP="${2:?--app needs a source}"; RUNTIME=1; shift ;;
+        --signer) APP_ARGS="$APP_ARGS --signer ${2:?--signer needs a key}"; shift ;;
+        --checksum) APP_ARGS="$APP_ARGS --checksum ${2:?--checksum needs sha256:<hex>}"; shift ;;
         --no-use) USE=0 ;;
         --from) FROM="${2:?--from needs a directory}"; shift ;;
         --require-signature) REQUIRE_SIG=1 ;;
@@ -92,6 +110,8 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+[ -n "$APP_ARGS" ] && [ -z "$APP" ] && fail "--signer and --checksum go with --app"
+case "$APP_ARGS" in *" --signer "*" --checksum "*|*" --checksum "*" --signer "*) fail "--signer or --checksum, not both" ;; esac
 
 # use <version>: ~/.koloq/bin links to that version's commands; a file there (a command
 # kqapp installed) is left as it is.
@@ -241,7 +261,13 @@ case "$ACTION" in
         rm -rf "${TOOLCHAINS:?}/$ARG"
         # The last version gone, its empty directories go too (rmdir: never a non-empty one).
         rmdir "$BIN" "$TOOLCHAINS" 2>/dev/null || true
-        say "koloq: $ARG removed (koloq's store, $HOME_DIR/store, is kept)"
+        say "koloq: $ARG removed (koloq's store and its refs, $HOME_DIR/store and $HOME_DIR/refs, are kept)"
+        # This script never writes a profile: the line the user added for $BIN is theirs to remove.
+        if [ ! -d "$BIN" ]; then
+            case ":$PATH:" in
+                *":$BIN:"*) say "koloq: $BIN is gone: remove it from your PATH (the line of your shell's profile)" ;;
+            esac
+        fi
         exit 0 ;;
 esac
 
@@ -351,8 +377,24 @@ if [ "$USE" = 1 ]; then
     elif [ "$RUNTIME" = 0 ] && [ "$SKILLS" = home ]; then
         say "koloq: KOLOQ_HOME is set: nothing written outside it, the skills for coding agents are not linked (--skills links them into ~/.claude/skills and ~/.agents/skills)"
     fi
-    case ":$PATH:" in
-        *":$BIN:"*) ;;
-        *) say "koloq: add $BIN to your PATH, e.g. in ~/.profile:  export PATH=\"$BIN:\$PATH\"" ;;
-    esac
+fi
+
+# --app: the runtime's kqapp installs the application; its command goes into the root's bin.
+if [ -n "$APP" ]; then
+    ROOT="${KOLOQ_INSTALL_ROOT:-$HOME_DIR}"
+    # APP_ARGS holds options and values with no space in them (a key, a checksum): split on purpose.
+    # shellcheck disable=SC2086
+    # kqapp finds the runtime's kqvm on PATH: the one just installed, first.
+    PATH="$TOOLCHAINS/$V/bin:$PATH" "$TOOLCHAINS/$V/bin/kqapp" install "$APP" --root "$ROOT" $APP_ARGS ||
+        fail "kqapp could not install $APP (the runtime stays installed: $TOOLCHAINS/$V/bin/kqapp install retries it)"
+    say "koloq: $APP installed: its command is in $ROOT/bin"
+    [ "$ROOT/bin" = "$BIN" ] || BIN_APP="$ROOT/bin"
+fi
+if [ "$USE" = 1 ] || [ -n "$APP" ]; then
+    for dir in "$BIN" ${BIN_APP:+"$BIN_APP"}; do
+        case ":$PATH:" in
+            *":$dir:"*) ;;
+            *) say "koloq: add $dir to your PATH, e.g. in ~/.profile:  export PATH=\"$dir:\$PATH\"" ;;
+        esac
+    done
 fi

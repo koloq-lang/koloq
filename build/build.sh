@@ -33,8 +33,9 @@
 #            stages on the VM of the seed's build, built from its tag and cached, and `all`
 #            takes that path too when the installed VM is of another ABI.
 #              -> build/build_stdlib.sh, build/build_tools.sh
-#   stdlib   Build every standard-library module into KOLOQ_STD_LIB.
-#              -> build/build_stdlib.sh
+#   stdlib   Build every standard-library module into KOLOQ_STD_LIB, then kqtc.kqs again
+#            against it (the stdlib's build removes it; `all` leaves it to tools).
+#              -> build/build_stdlib.sh, build/build_kqtc.sh
 #   doc      Build the documentation into KOLOQ_STD_DOC: the API reference of every
 #            module the stdlib step compiles, with the native koloq-doc (the tools must be
 #            built), then the portals and guides. `doc api` / `doc guide` build one half.
@@ -229,6 +230,15 @@ do_stdlib() {
     rm -rf "$(dirname "$KOLOQ_STD_LIB")/lib2"
 }
 
+# `build.sh stdlib` alone: build_stdlib.sh removes every library of KOLOQ_STD_LIB, kqtc.kqs
+# with them, and kqtc.kqs is linked against the standard library's symbols: it is built
+# again against the new one, so that the directory holds everything the checks read (the
+# gate's frozen references import kqtc). `all` leaves it to its tools step.
+do_stdlib_alone() {
+    do_stdlib
+    "$HERE/build_kqtc.sh" "$KOLOQ_STD_LIB"
+}
+
 do_doc() {
     echo "=========================================="
     echo " [doc] Building the documentation (native koloq-doc, guides)"
@@ -298,7 +308,7 @@ case "$ACTION" in
     all)    do_all ;;
     kqvm)   do_kqvm ;;
     seed)   do_seed ;;
-    stdlib) do_stdlib ;;
+    stdlib) do_stdlib_alone ;;
     doc)    do_doc ;;
     tools)  do_tools ;;
     clean)  do_clean ;;

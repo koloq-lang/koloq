@@ -2494,6 +2494,27 @@ int pal_process_signal(pal_process_t* p, int os_signum) {
     return 0;
 }
 
+/* No gentle stop for another process here: the child and its job end at once, as
+ * pal_process_signal's SIGTERM. Nothing left to stop (the child ended) is a success. */
+int pal_process_terminate(pal_process_t* p) {
+    return p->h == NULL || pal_win32_process_terminate(p);
+}
+
+/* The job's processes while it is known; once the child has ended its job is closed
+ * (pal_win32_process_ended) and what it left is no longer counted. */
+int pal_process_group_alive(pal_process_t* p) {
+    if (p->h == NULL) {
+        return 0;
+    }
+    if (p->job != NULL) {
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
+        if (QueryInformationJobObject(p->job, JobObjectBasicAccountingInformation, &info, sizeof(info), NULL)) {
+            return info.ActiveProcesses > 0;
+        }
+    }
+    return WaitForSingleObject(p->h, 0) == WAIT_TIMEOUT;
+}
+
 int64_t pal_process_id(const pal_process_t* p) {
     return (int64_t)p->pid;
 }
