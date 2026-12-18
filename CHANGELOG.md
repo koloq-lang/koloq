@@ -9,6 +9,14 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A heap the machine cannot reserve is named, with the way out**: `KQVM-E010` now says
+  `this machine cannot reserve a heap of 2G: give a smaller one`, with the option and the
+  variables that set it, instead of a bare `out of memory`. The appendix J of the guide
+  gathers the heap's settings (`kqvm --heap-size`, `KOLOQ_VM_HEAP_SIZE`, `kqapp install
+  --heap-size`, a kit command's `KOLOQ_<COMMAND>_HEAP_SIZE`) and what a small machine needs.
+  The specs said that a heap given at run time could not be smaller than the declared one;
+  it can, as the VM always did, and they now say so.
+
 - **Loading a dynamic library while other actors run is no longer a data race**: the list of
   the libraries loaded and the names of the types they bring are published whole, and the
   running actors read only what was published, so a load or an unload never changes what
