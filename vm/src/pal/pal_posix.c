@@ -1397,8 +1397,9 @@ struct pal_process {
      * output_timeout would wait for them. Not when the child's standard input is a terminal:
      * in a group of its own, a read of it would stop the child (SIGTTIN) and a wait without
      * delay would never end; such a child keeps this process's group, and the terminal's
-     * Ctrl-C, as before. */
+     * Ctrl-C, as before -- unless the spawn asked for a group of its own (spec->new_group). */
     int own_group;
+    int reaped;      /* waitpid gave its status: its pid may already name another process */
 };
 
 /* The child's end of one standard stream per `mode` (returned; -1 when the
@@ -1552,7 +1553,7 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
         fcntl(errpipe[1], F_SETFD, FD_CLOEXEC);
     }
 
-    int own_group = !isatty(child_fds[0] >= 0 ? child_fds[0] : STDIN_FILENO);
+    int own_group = spec->new_group || !isatty(child_fds[0] >= 0 ? child_fds[0] : STDIN_FILENO);
 
     char exec_path[4096];
     int not_found = pal_posix_find_program(argv[0], envp, spec->cwd, exec_path, sizeof(exec_path));
@@ -1643,6 +1644,7 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
      * a later child, or one another thread forks meanwhile, does not inherit them. */
     proc->pid = pid;
     proc->own_group = own_group;
+    proc->reaped = 0;
     if (own_group) {
         setpgid(pid, pid);   /* also here: a kill before the child ran its own setpgid finds the group */
     }
@@ -1654,6 +1656,7 @@ int pal_process_wait(pal_process_t* p, int32_t* out_code) {
     if (waitpid(p->pid, &status, 0) != p->pid) {
         return 0;
     }
+    p->reaped = 1;
     *out_code = pal_posix_exit_code(status);
     return 1;
 }
@@ -1662,6 +1665,7 @@ int pal_process_poll(pal_process_t* p, int32_t* out_code) {
     int status = 0;
     pid_t r = waitpid(p->pid, &status, WNOHANG);
     if (r == p->pid) {
+        p->reaped = 1;
         *out_code = pal_posix_exit_code(status);
         return 1;
     }
@@ -1677,6 +1681,29 @@ int pal_process_kill(pal_process_t* p) {
 
 int pal_process_signal(pal_process_t* p, int os_signum) {
     return os_signum >= 0 && kill(p->pid, os_signum) == 0;
+}
+
+int pal_process_terminate(pal_process_t* p) {
+    if (p->own_group) {
+        /* the group outlives its leader: what the child started is still in it once
+         * the child is reaped, and a pgid is not reused while a member remains */
+        if (kill(-p->pid, SIGTERM) == 0 || errno == ESRCH) {
+            return 1;
+        }
+        return 0;
+    }
+    if (p->reaped) {
+        return 1;   /* its pid may name another process now: nothing left to ask */
+    }
+    return kill(p->pid, SIGTERM) == 0 || errno == ESRCH;
+}
+
+int pal_process_group_alive(pal_process_t* p) {
+    if (p->own_group) {
+        /* EPERM: a member that changed its user still runs */
+        return kill(-p->pid, 0) == 0 || errno == EPERM;
+    }
+    return !p->reaped;
 }
 
 int64_t pal_process_id(const pal_process_t* p) {

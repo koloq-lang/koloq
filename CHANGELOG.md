@@ -13,9 +13,17 @@ What the next published build brings, gathered here until it is cut.
   (`lang.vm.metrics()`), the size and the use of every heap held, the collections since the
   start with their total time and the longest pause, the actors alive and the messages
   waiting in their mailboxes -- what only `koloq-prof` showed; `lang.vm.own()` the calling
-  actor's share. A young collection that goes
-  on into the older generations counts as one pause, and the collections of an actor stopped
-  stay counted. New natives `vm_metrics` (`0x1F01`) and `vm_own` (`0x1F02`); guide chapter 144, demo `vm_metrics`.
+  actor's share. A young collection that goes on into the older generations counts as one
+  pause, and the collections of an actor stopped stay counted. New natives `vm_metrics`
+  (`0x1F01`) and `vm_own` (`0x1F02`); guide chapter 144, demo `vm_metrics`.
+- **`Child.terminate(grace)` stops a child and what it started, in two steps**: `SIGTERM` to
+  its process group, then `SIGKILL` to the group if a process of it still runs after the
+  grace, and the child's status. `signal(SIGTERM)` reached the child alone: a shell stopped,
+  its `sleep` lived on. **`Command.new_group()`** gives the child a process group of its own
+  even when its standard input is a terminal (where by default it keeps the terminal's, as a
+  child in another group is stopped by `SIGTTIN` when it reads it). Two natives,
+  `proc_start_group` (`0x100E`) and `proc_terminate` (`0x100F`); `proc_start` stays for the
+  binaries built before. Under Windows, `terminate` ends the child's job at once.
 - **Loading a dynamic library while other actors run is no longer a data race**: the list of
   the libraries loaded and the names of the types they bring are published whole, and the
   running actors read only what was published, so a load or an unload never changes what

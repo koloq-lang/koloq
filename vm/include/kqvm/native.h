@@ -197,7 +197,7 @@ int kqvm_native_dispatch_fs_watch(kqvm_cpu_t* cpu, uint32_t native_id);
 
 #if KQVM_ENABLE_PROCESS
 #define KQVM_NATIVE_ID_PROCESS_MIN 0x1001u
-#define KQVM_NATIVE_ID_PROCESS_MAX 0x100Du
+#define KQVM_NATIVE_ID_PROCESS_MAX 0x100Fu
 int kqvm_native_dispatch_process(kqvm_cpu_t* cpu, uint32_t native_id);
 #endif
 
