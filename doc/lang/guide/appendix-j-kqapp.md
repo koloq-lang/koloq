@@ -344,7 +344,37 @@ $ kqapp verify zlog-1.4.3-linux-x86_64.tar.gz --signer ed25519:3f9c…
 On that machine, `tar -xzf zlog-1.4.3-linux-x86_64.tar.gz -C /opt/koloq` is the whole
 installation: `/opt/koloq/bin/zlogcat` runs on its Runtime, and `kqapp … --root
 /opt/koloq` manages it. The root is fixed by the export: for another, export again. The
-same archive is the layer of a container image (`COPY` it into `/opt/koloq`).
+same archive is the layer of a container image (`COPY` it into `/opt/koloq`), or let
+`kqapp image` make the image.
+
+### As a container image: `kqapp image`
+
+`kqapp image` puts the same installation into a container image: the last layer, on a base
+image, with the application's program as the entry point. No Docker daemon runs and no
+Dockerfile is written; the archive is loaded by Docker or Podman:
+
+```bash
+$ kqapp image zlog@1.4 --target linux-x86_64 --env ZLOG_LEVEL=info
+    Built the image zlog:1.4.3 of zlog 1.4.3 with its Koloq Runtime 1.0.0-rc.2+b38 for linux/amd64 -> zlog-1.4.3-linux-x86_64.image.tar
+             on oci://docker.io/library/debian:trixie-slim@sha256:8aa5…, id sha256:3264…
+             docker load -i zlog-1.4.3-linux-x86_64.image.tar  (or podman load -i)
+$ docker load -i zlog-1.4.3-linux-x86_64.image.tar
+$ docker run --rm -e DATABASE_URL=postgres://db/zlog zlog:1.4.3 --port 8080
+```
+
+- **Its configuration is the container's environment.** `--env` values become the image's
+  environment, which `docker run -e` replaces; the variables the application declares are
+  checked when the container starts, as by any launcher (a required one missing stops it
+  with `needs <NAME>`), and each is a label of the image -- `docker inspect zlog:1.4.3`
+  shows what to set. A secret is never written into an image: give it at `docker run`.
+- **The base** is `debian:trixie-slim` (`alpine:3.25` for a `-musl` target), pinned by its
+  digest; `--base oci://<registry>/<repository>:<tag>` takes another, `--base
+  oci-layout:<dir>:<tag>` one on disk, with no network.
+- **The same input gives the same image**, byte for byte: build it twice, or on another
+  machine, and the image id is the same.
+- `--tag <name>:<tag>` names it (`<name>:<version>` by default), `--root` places the
+  installation (`/opt/koloq` by default), `--program` picks the program of an application
+  that has several.
 
 ### Running a program as a service
 
@@ -569,6 +599,7 @@ Global options, on every command: `--home <dir>`, `--index <name | url>`, `--off
 | `kqapp export <app> --target <t> --root <dir>` | Write the application installed with its Runtime, for that target and root, into one archive (`-o`, `--sign <key file>`; the options of `install`). |
 | `kqapp search [<pattern>] [--all] [--profile <p>] [--json]` | The applications of the index that run here: name, version, description. |
 | `kqapp info <app> [--json \| --sbom]` | Versions for this runtime, signers, programs, the variables and C libraries it needs; `--sbom` its bill of materials (CycloneDX), whole. `--checksum` / `--signer`, `--package`, `--profile` as for `run`. |
+| `kqapp image <app> --target <t>` | Write the application installed with its Runtime as a container image, for `docker load` and `podman load` (`--base`, `--root`, `--tag`, `-o`, `--env`; the options of `export`). |
 | `kqapp verify <file.kqp> [--signer <key>] [--json]` | Check an archive's files and signature, and what it is; also an archive of `kqapp export`. |
 
 Exit status: 0 success; 1 an error; 2 a command line that does not parse; 130

@@ -38,6 +38,13 @@ What the next published build brings, gathered here until it is cut.
   signed with `--sign`. Unpacked at `<dir>`, it is an installation `kqapp` manages; it is
   also a container image's layer. It works for another system (Windows from macOS): the
   Runtime's `VERSION` now gives its ABI identity. `kqapp verify` checks such an archive.
+- **`kqapp image` makes a container image of an application, with no daemon nor
+  Dockerfile**: the installation `kqapp export` writes becomes the last layer of an image on
+  a base (`debian:trixie-slim`, `alpine:3.25` for a musl target, pinned by digest; `--base`
+  takes another from a registry or an OCI layout), its program the entry point, `--env` its
+  environment (which `docker run -e` replaces), each variable it declares a label. The
+  archive, an OCI image layout with Docker's manifest, is loaded by `docker load` and
+  `podman load`; the same input gives the same bytes.
 - **`kqapp install --service` runs a program as a service of the system**: launchd on macOS,
   systemd on Linux, the Windows service manager (through the launcher, in service mode),
   started now and at each login, or at boot with `--system` (`--account` picks the account),

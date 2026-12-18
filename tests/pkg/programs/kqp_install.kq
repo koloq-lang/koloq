@@ -480,6 +480,105 @@ fn test_an_application_is_exported_with_its_runtime() {
     fs.remove_dir(base, true)
 }
 
+/#
+A base image as an OCI layout in `dir`, tagged `1`, for linux/amd64: one layer holding
+`etc/base.txt`, its environment `PATH=/usr/bin:/bin`. @returns Its address.
+#/
+fn base_layout(base : string, dir : string) -> string {
+    var none : map<string, string> = {}
+    pkgkit.write(base + "/basefs/etc/base.txt", "the base\n")
+    _ = pkgkit.run_env(["tar", "-cf", base + "/layer.tar", "-C", base + "/basefs", "etc"], "", none, [])
+    _ = pkgkit.run_env(["gzip", "-k", "-n", base + "/layer.tar"], "", none, [])
+    val diff : string = file_sha256(base + "/layer.tar")
+    val layer : string = file_sha256(base + "/layer.tar.gz")
+    val layer_size : int64 = cast<int64>(io.file.read_bytes(base + "/layer.tar.gz").len())
+    fs.mkdir_all(dir + "/blobs/sha256")
+    fs.copy(base + "/layer.tar.gz", dir + "/blobs/sha256/" + layer)
+    val config : string = "{{\"architecture\":\"amd64\",\"os\":\"linux\",\"config\":{{\"Env\":[\"PATH=/usr/bin:/bin\"],\"Cmd\":[\"sh\"]}},\"rootfs\":{{\"type\":\"layers\",\"diff_ids\":[\"sha256:" + diff + "\"]}},\"history\":[{{\"created_by\":\"the test's base\"}}]}}"
+    val config_sha : string = encoding.codecs.hex_encode(crypto.sha256(config.bytes()))
+    pkgkit.write(dir + "/blobs/sha256/" + config_sha, config)
+    val manifest : string = "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":{{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"sha256:" + config_sha + "\",\"size\":" + config.bytes().len().to_string() + "}},\"layers\":[{{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar+gzip\",\"digest\":\"sha256:" + layer + "\",\"size\":" + layer_size.to_string() + "}}]}}"
+    val manifest_sha : string = encoding.codecs.hex_encode(crypto.sha256(manifest.bytes()))
+    pkgkit.write(dir + "/blobs/sha256/" + manifest_sha, manifest)
+    pkgkit.write(dir + "/index.json", "{{\"schemaVersion\":2,\"manifests\":[{{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"sha256:" + manifest_sha + "\",\"size\":" + manifest.bytes().len().to_string() + ",\"platform\":{{\"os\":\"linux\",\"architecture\":\"amd64\"}},\"annotations\":{{\"org.opencontainers.image.ref.name\":\"1\"}}}}]}}")
+    pkgkit.write(dir + "/oci-layout", "{{\"imageLayoutVersion\":\"1.0.0\"}}")
+    return "oci-layout:" + dir + ":1"
+}
+
+/# The bytes of the entry `name` of the tar archive `file`. #/
+fn tar_entry(file : string, name : string) -> string {
+    var none : map<string, string> = {}
+    return pkgkit.run_env(["tar", "-xOf", file, name], "", none, []).out
+}
+
+fn test_an_application_becomes_an_image() {
+    // The installation of an export, the last layer of an image on a base read from an OCI layout:
+    // the same input gives the same bytes; the program is its entry point, --env its environment,
+    // the declared variables its labels; a target that is not Linux, a bad name are refused.
+    if os.platform() == "windows" {
+        return
+    }
+    var base : string = pkgkit.tmp()
+    var none : map<string, string> = {}
+    val home : string = base + "/home"
+    val build : string = pkgkit.koloq_ok(["--version"], home, 0).out.split(" ")[1].trim()
+    var v : string = build.substring(0, build.find("+"))
+    if build.ends_with(".dev") {
+        v = v + "-" + build.substring(build.find("+") + 1, build.len())
+    }
+    val kqvm : string = pkgkit.run_env(["sh", "-c", "command -v kqvm"], "", none, []).out.trim()
+    val abi : string = pkgkit.run_env([kqvm, "--abi"], "", none, []).out.trim()
+    // A Linux Runtime: bytes only, never run here.
+    val top : string = "koloq-runtime-" + v + "-linux-x86_64"
+    pkgkit.write(base + "/rt/" + top + "/bin/kqvm", "#!/bin/sh\nexit 0\n")
+    pkgkit.write(base + "/rt/" + top + "/VERSION", "koloq " + build + "\ntarget linux-x86_64\nabi " + abi + "\n")
+    fs.mkdir_all(base + "/mirror")
+    val tgz : string = base + "/mirror/" + top + ".tar.gz"
+    _ = pkgkit.run_env(["tar", "-czf", tgz, "-C", base + "/rt", top], "", none, [])
+    pkgkit.write(base + "/SHA256SUMS", file_sha256(tgz) + "  " + top + ".tar.gz\n")
+    val dir : string = base + "/greeter"
+    pkgkit.write(dir + "/koloq.toml", "[package]\nname = \"greeter\"\nversion = \"0.2.0\"\ntargets = [\"kqx\"]\n\n[env.GREETING]\ndescription = \"What to say\"\nrequired = true\n\n[env.LEVEL]\ndescription = \"How much to say\"\ndefault = \"info\"\n")
+    pkgkit.write(dir + "/src/main.kq", "program main\n\nimport io\nimport os\n\nfn main() {{\n    io.println(os.get_env_or(\"GREETING\", \"?\"))\n}}\n")
+    _ = pkgkit.koloq_ok(["pack", "-C", dir, "--runtime", base + "/SHA256SUMS", "--runtime-source", pkgkit.file_url(base + "/mirror")], home, 0)
+    val archive : string = dir + "/target/pack/greeter-0.2.0.kqp"
+    val layout : string = base_layout(base, base + "/layout")
+    var r : pkgkit.Run = app_koloq_in(base, ["image", archive, "--target", "macos-universal", "--base", layout], home, none)
+    test.assert_true(r.code != 0 and r.err.contains("--target macos-universal: a container image runs Linux"), r.both())
+    r = app_koloq_in(base, ["image", archive, "--target", "linux-x86_64", "--base", layout, "--tag", "Greeter"], home, none)
+    test.assert_true(r.code != 0 and r.err.contains("--tag Greeter: <name>:<tag>"), r.both())
+    val one : string = base + "/one.tar"
+    val two : string = base + "/two.tar"
+    r = app_koloq_in(base, ["image", archive, "--target", "linux-x86_64", "--base", layout, "--env", "GREETING=hello", "-o", one], home, none)
+    test.assert_true(r.code == 0 and r.err.contains("Built the image greeter:0.2.0 of greeter 0.2.0 with its Koloq Runtime " + build + " for linux/amd64"), r.both())
+    r = app_koloq_in(base, ["image", archive, "--target", "linux-x86_64", "--base", layout, "--env", "GREETING=hello", "-o", two], home, none)
+    test.assert_true(r.code == 0, r.both())
+    test.assert_eq<string>(file_sha256(one), file_sha256(two))
+    // An OCI layout with Docker's manifest beside it.
+    var docker : encoding.json.JsonValue = encoding.json.parse(tar_entry(one, "manifest.json"))
+    test.assert_eq<string>(docker[0]["RepoTags"][0].as_string(), "greeter:0.2.0")
+    test.assert_eq<int32>(docker[0]["Layers"].len(), 2)
+    var index : encoding.json.JsonValue = encoding.json.parse(tar_entry(one, "index.json"))
+    test.assert_eq<string>(index["manifests"][0]["annotations"]["io.containerd.image.name"].as_string(), "docker.io/library/greeter:0.2.0")
+    test.assert_true(tar_entry(one, "oci-layout").contains("1.0.0"), "oci-layout")
+    var config : encoding.json.JsonValue = encoding.json.parse(tar_entry(one, docker[0]["Config"].as_string()))
+    test.assert_eq<string>(config["config"]["Entrypoint"][0].as_string(), "/opt/koloq/bin/greeter")
+    test.assert_eq<string>(config["config"]["Env"][0].as_string(), "PATH=/opt/koloq/bin:/usr/bin:/bin")
+    test.assert_eq<string>(config["config"]["Env"][1].as_string(), "GREETING=hello")
+    test.assert_eq<string>(config["config"]["Labels"]["org.koloq.env.GREETING"].as_string(), "string, required: What to say")
+    test.assert_eq<string>(config["config"]["Labels"]["org.koloq.env.LEVEL"].as_string(), "string, optional, default info: How much to say")
+    test.assert_eq<int32>(config["rootfs"]["diff_ids"].len(), 2)
+    test.assert_eq<int32>(config["history"].len(), 2)
+    // The added layer: the installation under /opt/koloq, its launcher reading GREETING from the
+    // container's environment, not writing it.
+    fs.mkdir_all(base + "/layer")
+    _ = pkgkit.run_env(["tar", "-xf", one, "-C", base + "/layer"], "", none, [])
+    _ = pkgkit.run_env(["tar", "-xzf", base + "/layer/" + docker[0]["Layers"][1].as_string(), "-C", base + "/layer"], "", none, [])
+    val launcher : string = io.file.read_file(base + "/layer/opt/koloq/bin/greeter")
+    test.assert_true(launcher.contains("KQVM='/opt/koloq/runtimes/" + build + "/bin/kqvm'") and launcher.contains("needs GREETING") and not launcher.contains("GREETING=hello"), launcher)
+    test.assert_true(fs.is_file(base + "/layer/opt/koloq/export.toml"), "export.toml in the layer")
+    fs.remove_dir(base, true)
+}
+
 // A C library missing (kqapp spec 3.8): the exact command of this machine's package manager,
 // from the names [native].<lib>.system gives; --system-libraries runs it. The manager is a
 // script first on the PATH that records what it is asked.
@@ -549,5 +648,6 @@ fn main() {
     runner.add("test_an_application_brings_its_runtime", test_an_application_brings_its_runtime)
     runner.add("test_an_application_is_exported_with_its_runtime", test_an_application_is_exported_with_its_runtime)
     runner.add("test_a_missing_c_library_gets_its_install_command", test_a_missing_c_library_gets_its_install_command)
+    runner.add("test_an_application_becomes_an_image", test_an_application_becomes_an_image)
     os.exit(runner.run_and_report())
 }
