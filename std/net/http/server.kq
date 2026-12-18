@@ -6,6 +6,8 @@ module net.http
 import net
 import net.url
 import net.tls
+import io
+import io.stream
 
 // ---------------------------------------------------------------------------
 // Server.
@@ -20,6 +22,21 @@ fn __write_response(var stream : __HttpConn, var resp : Response) {
     var reason : string = __reason_phrase(resp.status())
     __write_line(stream, "HTTP/1.1 " + status_str + " " + reason)
 
+    if resp.has_body_reader() {
+        // Streamed: chunked, whatever length was announced (RFC 9112 6.1).
+        resp.headers().remove("Content-Length")
+        resp.headers().set("Transfer-Encoding", "chunked")
+        __write_headers(stream, resp.headers())
+        __write_line(stream, "")
+        var source : io.stream.Reader = resp.__body_source()
+        try {
+            __write_chunked_raw(stream, source)
+        } finally {
+            source.close()
+        }
+        return
+    }
+
     var body : array<uint8> = resp.body()
     if not resp.headers().has("Content-Length") {
         resp.headers().set("Content-Length", body.len().to_string())
@@ -33,10 +50,23 @@ fn __write_response(var stream : __HttpConn, var resp : Response) {
     }
 }
 
+// Sends `source` as a chunked body: one chunk per `read_raw`, its bytes as they are, then
+// the last chunk (RFC 9112 7.1).
+fn __write_chunked_raw(var stream : __HttpConn, var source : io.stream.Reader) {
+    var piece : array<uint8> = source.read_raw(__READ_BUFFER_SIZE)
+    while piece.len() > 0 {
+        __write_line(stream, __to_hex(piece.len()))
+        __write_bytes(stream, piece)
+        __write_line(stream, "")
+        piece = source.read_raw(__READ_BUFFER_SIZE)
+    }
+    __write_line(stream, "0")
+    __write_line(stream, "")
+}
+
 // A request read from the connection; a body over `max_body` bytes (0: no bound) raises
-// BodyTooLargeException before it is read.
-fn __read_request(raw_stream : __HttpConn, max_body : int64) -> Request {
-    var stream : __BufferedStream = __BufferedStream(raw_stream)
+// BodyTooLargeException before it is read. What the client sent after it stays in `stream`.
+fn __read_request(var stream : __BufferedStream, max_body : int64) -> Request {
     var line : string = __read_line(stream)
     var sp1 : int32 = line.find(" ")
     if sp1 < 0 {
@@ -106,10 +136,21 @@ fn __handle_connection(
     paths : array<string>,
     handlers : array<fn(Request) -> Response, 0>,
     fallback : array<fn(Request) -> Response, 0>,
+    upgrade_paths : array<string>,
+    upgrade_handlers : array<fn(Request, Upgrade), 0>,
     max_body : int64
 ) {
     try {
-        var req : Request = __read_request(stream, max_body)
+        var buffered : __BufferedStream = __BufferedStream(stream)
+        var req : Request = __read_request(buffered, max_body)
+        var u : int32 = __upgrade_route(req, upgrade_paths)
+        if u >= 0 {
+            // The connection is the handler's until it returns; then it is closed below.
+            var h : fn(Request, Upgrade) = upgrade_handlers[u]
+            h(req, Upgrade(stream, buffered))
+            stream.close()
+            return
+        }
         var resp : Response = __dispatch(req, methods, paths, handlers, fallback)
         __write_response(stream, resp)
     } catch (e : BodyTooLargeException) {
@@ -132,15 +173,128 @@ fn __handle_connection(
     stream.close()
 }
 
+// The upgrade route of `req`: a GET whose `Connection` names `upgrade` on a path
+// `Server.upgrade` registered; -1 for none.
+fn __upgrade_route(req : Request, upgrade_paths : array<string>) -> int32 {
+    if req.method() != Method.GET or not req.headers().has("Connection") {
+        return -1
+    }
+    var asked : bool = false
+    for var token in req.headers().get("Connection").split(",") {
+        if token.trim().lower() == "upgrade" {
+            asked = true
+        }
+    }
+    if not asked {
+        return -1
+    }
+    var path : string = req.url().path()
+    var i : int32 = 0
+    while i < upgrade_paths.len() {
+        if upgrade_paths[i] == path {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/#
+The connection of a request a handler of `Server.upgrade` takes over: what the client sends
+after its request, and what is written back to it, with no HTTP framing. The handler answers
+the request itself (`net.websocket.WebSocket.accept` writes `101 Switching Protocols`); the
+server closes the connection when the handler returns.
+@since 1.0
+#/
+export class Upgrade {
+    private var conn : __HttpConn
+    private var buffered : __BufferedStream
+
+    fn init(conn : __HttpConn, buffered : __BufferedStream) {
+        self.conn = conn
+        self.buffered = buffered
+    }
+
+    /#
+    What the client sends after its request: the bytes the server had already read first,
+    then the connection's. `read_raw` gives the bytes as they are, `read` one character per
+    byte; its `close` does nothing (the server closes the connection).
+    @returns  The reader.
+    @since 1.0
+    #/
+    fn reader() -> io.stream.Reader {
+        return __UpgradeReader(self.buffered)
+    }
+
+    /#
+    What is written back to the client: `write_raw` sends the bytes as they are, `write` a
+    text as UTF-8; its `close` does nothing (the server closes the connection).
+    @returns  The writer.
+    @since 1.0
+    #/
+    fn writer() -> io.stream.Writer {
+        return __UpgradeWriter(self.conn)
+    }
+
+    /# Closes the connection now, before the handler returns. @since 1.0 #/
+    fn close() var {
+        self.conn.close()
+    }
+}
+
+class __UpgradeReader extends io.stream.ReaderBase {
+    private var buffered : __BufferedStream
+
+    fn init(buffered : __BufferedStream) {
+        super.init()
+        self.buffered = buffered
+    }
+
+    override fn read_raw(max : int32) var -> array<uint8> {
+        if max <= 0 {
+            return []
+        }
+        return self.buffered.read_some(max)
+    }
+
+    override fn read(max : int32) var -> string {
+        var out : array<string> = []
+        for var b in self.read_raw(max) {
+            var c : char = cast<char>(b)
+            out.append("{c}")
+        }
+        return out.join("")
+    }
+}
+
+class __UpgradeWriter extends io.stream.WriterBase {
+    private var conn : __HttpConn
+
+    fn init(conn : __HttpConn) {
+        super.init()
+        self.conn = conn
+    }
+
+    override fn write_raw(data : array<uint8>) var -> int32 {
+        __write_bytes(self.conn, data)
+        return data.len()
+    }
+
+    override fn write(data : string) var -> int32 {
+        __write_bytes(self.conn, data.bytes())
+        return data.len()
+    }
+}
+
 // The actor one connection is served in; it stops when the connection is closed.
 actor class __Connection extends root.Actor {
-    fn serve_tcp(stream : net.TcpStream, methods : array<enum Method>, paths : array<string>, handlers : array<fn(Request) -> Response, 0>, fallback : array<fn(Request) -> Response, 0>, max_body : int64) var {
-        __handle_connection(__TcpConn(stream), methods, paths, handlers, fallback, max_body)
+    fn serve_tcp(stream : net.TcpStream, methods : array<enum Method>, paths : array<string>, handlers : array<fn(Request) -> Response, 0>, fallback : array<fn(Request) -> Response, 0>, upgrade_paths : array<string>, upgrade_handlers : array<fn(Request, Upgrade), 0>, max_body : int64) var {
+        __handle_connection(__TcpConn(stream), methods, paths, handlers, fallback, upgrade_paths, upgrade_handlers, max_body)
         self.stop()
     }
 
-    fn serve_tls(stream : net.tls.TlsSocket, methods : array<enum Method>, paths : array<string>, handlers : array<fn(Request) -> Response, 0>, fallback : array<fn(Request) -> Response, 0>, max_body : int64) var {
-        __handle_connection(__TlsConn(stream), methods, paths, handlers, fallback, max_body)
+    fn serve_tls(stream : net.tls.TlsSocket, methods : array<enum Method>, paths : array<string>, handlers : array<fn(Request) -> Response, 0>, fallback : array<fn(Request) -> Response, 0>, upgrade_paths : array<string>, upgrade_handlers : array<fn(Request, Upgrade), 0>, max_body : int64) var {
+        __handle_connection(__TlsConn(stream), methods, paths, handlers, fallback, upgrade_paths, upgrade_handlers, max_body)
         self.stop()
     }
 }
@@ -155,6 +309,8 @@ export class Server {
     private var route_paths : array<string>
     private var route_handlers : array<fn(Request) -> Response, 0>
     private var fallback_handler : fn(Request) -> Response
+    private var upgrade_paths : array<string>
+    private var upgrade_handlers : array<fn(Request, Upgrade), 0>
     // 0 or 1 element: a server TLS context makes `listen` terminate HTTPS.
     // (`array` as the "optional" carrier — Koloq has no nullable class ref.)
     private var tls : array<net.tls.TlsContext>
@@ -170,6 +326,8 @@ export class Server {
         self.route_paths = []
         self.route_handlers = []
         self.fallback_handler = __default_fallback
+        self.upgrade_paths = []
+        self.upgrade_handlers = []
         self.tls = []
         self.tcp_listener = []
         self.tls_listener = []
@@ -211,6 +369,22 @@ export class Server {
         self.route_methods.append(method)
         self.route_paths.append(path)
         self.route_handlers.append(handler)
+    }
+
+    /#
+    Registers a handler that takes over the connection of a `GET` on `path` whose
+    `Connection` header names `upgrade` (a WebSocket, for one): it receives the request and
+    the connection (`Upgrade`), answers the request itself and keeps the connection until it
+    returns; the server then closes it. A request on `path` without the upgrade goes to the
+    routes of `route`. Over `enable_tls`, the upgraded connection is the TLS one: HTTPS and
+    WSS share the port.
+    @param path     The path (e.g. `"/ws"`).
+    @param handler  The function called: `fn(Request, Upgrade)`.
+    @since 1.0
+    #/
+    fn upgrade(path : string, handler : fn(Request, Upgrade)) var {
+        self.upgrade_paths.append(path)
+        self.upgrade_handlers.append(handler)
     }
 
     /#
@@ -317,7 +491,7 @@ export class Server {
             while true {
                 var tls_sock : net.tls.TlsSocket = tls_server.accept()
                 var conn = spawn<__Connection>()
-                conn.serve_tls(mov tls_sock, clone self.route_methods, clone self.route_paths, clone self.route_handlers, clone fb, self.max_body)
+                conn.serve_tls(mov tls_sock, clone self.route_methods, clone self.route_paths, clone self.route_handlers, clone fb, clone self.upgrade_paths, clone self.upgrade_handlers, self.max_body)
             }
         }
         if self.tcp_listener.len() == 0 {
@@ -327,7 +501,7 @@ export class Server {
         while true {
             var stream : net.TcpStream = listener.accept()
             var conn = spawn<__Connection>()
-            conn.serve_tcp(mov stream, clone self.route_methods, clone self.route_paths, clone self.route_handlers, clone fb, self.max_body)
+            conn.serve_tcp(mov stream, clone self.route_methods, clone self.route_paths, clone self.route_handlers, clone fb, clone self.upgrade_paths, clone self.upgrade_handlers, self.max_body)
         }
     }
 }

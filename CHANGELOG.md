@@ -9,11 +9,65 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`Child.terminate(grace)` stops a child and what it started, in two steps**: `SIGTERM` to
+  its process group, then `SIGKILL` to the group if a process of it still runs after the
+  grace, and the child's status. `signal(SIGTERM)` reached the child alone: a shell stopped,
+  its `sleep` lived on. **`Command.new_group()`** gives the child a process group of its own
+  even when its standard input is a terminal (where by default it keeps the terminal's, as a
+  child in another group is stopped by `SIGTTIN` when it reads it). Two natives,
+  `proc_start_group` (`0x100E`) and `proc_terminate` (`0x100F`); `proc_start` stays for the
+  binaries built before. Under Windows, `terminate` ends the child's job at once.
 - **Loading a dynamic library while other actors run is no longer a data race**: the list of
   the libraries loaded and the names of the types they bring are published whole, and the
   running actors read only what was published, so a load or an unload never changes what
   an actor is reading. ThreadSanitizer is quiet on `dynlib_type_ranges_freed`, and the known
   issue of b36 and b37 is gone. Running programs keep their speed.
+- **A program's `.kqp` can name the Runtime it runs on**: `koloq pack --runtime <SHA256SUMS>`
+  records, in `runtime-ref.toml`, the Koloq Runtime of the toolchain that built it, where its
+  archives are published, and the SHA-256 of the archive of each target, read from the
+  release's `SHA256SUMS`. The file is listed in `kqp.toml` and covered by the signature; the
+  format of the `.kqp` does not change, and earlier readers accept it.
+- **`kqapp` installs the Runtime an application brings, and rolls back**: `kqapp install` of
+  such a `.kqp` downloads the Runtime archive of this machine's target (`--target` names
+  another), checks its SHA-256 against the signed archive, and unpacks it into
+  `<root>/runtimes/<build>/`, shared by every application built for it; the launchers run
+  its `kqvm`, whatever the `PATH` holds. An update sets the replaced version aside with
+  its Runtime (`KOLOQ_KEEP_PREVIOUS`, 1 by default); `kqapp rollback <app>` goes back to it,
+  and `kqapp gc` removes the Runtimes no application uses.
+- **One command installs an application on a machine without Koloq**: `install.sh --app
+  <source>` (`install.ps1 -App`) installs Koloq Runtime, then its `kqapp` installs the
+  application -- a `.kqp`, a URL, a delivery folder, a GitHub release or a package of the
+  index -- with `--signer` or `--checksum` given to it. The application's command goes into
+  `~/.koloq/bin`, beside the `kqapp` that updates it and rolls it back.
+- **`kqapp export` writes an application with its Runtime for a machine without a
+  network**: `kqapp export <app> --target <t> --root <dir>` installs the application and its
+  Koloq Runtime as `kqapp install` would on that machine, then writes the result into one
+  archive (`.tar.gz`, `.zip` for Windows) with `export.toml`, the SHA-256 of each file,
+  signed with `--sign`. Unpacked at `<dir>`, it is an installation `kqapp` manages; it is
+  also a container image's layer. It works for another system (Windows from macOS): the
+  Runtime's `VERSION` now gives its ABI identity. `kqapp verify` checks such an archive.
+- **`kqapp image` makes a container image of an application, with no daemon nor
+  Dockerfile**: the installation `kqapp export` writes becomes the last layer of an image on
+  a base (`debian:trixie-slim`, `alpine:3.25` for a musl target, pinned by digest; `--base`
+  takes another from a registry or an OCI layout), its program the entry point, `--env` its
+  environment (which `docker run -e` replaces), each variable it declares a label. The
+  archive, an OCI image layout with Docker's manifest, is loaded by `docker load` and
+  `podman load`; the same input gives the same bytes.
+- **`kqapp install --service` runs a program as a service of the system**: launchd on macOS,
+  systemd on Linux, the Windows service manager (through the launcher, in service mode),
+  started now and at each login, or at boot with `--system` (`--account` picks the account),
+  and started again 2 seconds after a failure (`--restart always`: after any end). Its output
+  goes to `~/.koloq/logs/<program>.log` (systemd: the journal); `kqapp list` shows its state,
+  `update` restarts it on the new version, `rollback` on the version back, `uninstall`
+  removes it. `KQVM_STDOUT_LINES=1`
+  makes the VM write its standard output line by line into a file too.
+- **`kqapp` says how to install a missing C library, and installs it when asked**: `[native]`
+  names, for each library, its system package by manager (`system = { apt = "libsqlite3-0",
+  dnf = "sqlite-libs", brew = "sqlite", winget = "…" }`), carried in the signed `kqp.toml`.
+  When the library is missing, `kqapp install`, `update`, `run` and `info` give the exact
+  command of this machine's manager (`sudo apt-get install -y libsqlite3-0`);
+  `--system-libraries` runs it, then looks for the library again. kqapp never runs `sudo`
+  itself.
 
 ## 1.0.0-rc.2+b37
 

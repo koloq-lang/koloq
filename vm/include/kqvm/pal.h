@@ -529,6 +529,8 @@ typedef struct {
     const char* cwd;            /* NULL or "" keeps this process's directory */
     int shell;                  /* run `program` through the platform shell (/bin/sh -c, cmd /c) */
     int stdio[3];               /* PAL_STDIO_* for the child's stdin, stdout, stderr */
+    int new_group;              /* POSIX: its own process group even when its stdin is a terminal
+                                 * (it is stopped by SIGTTIN if it reads it); Windows: always */
 } pal_spawn_spec_t;
 
 typedef struct pal_process pal_process_t;
@@ -556,6 +558,17 @@ int pal_process_kill(pal_process_t* p);
  * another process: SIGTERM ends it as Popen.send_signal does there (exit code
  * 1), anything else fails. 1/0. */
 int pal_process_signal(pal_process_t* p, int os_signum);
+
+/* Asks the child and what it started to end: SIGTERM to its process group on POSIX
+ * (to the child alone when it shares this process's group, its stdin being a terminal);
+ * on Windows, which has no gentle stop, the job ends at once, as pal_process_kill. 1 when
+ * sent or when nothing is left to stop, 0 on failure (errno). */
+int pal_process_terminate(pal_process_t* p);
+
+/* 1 while a process of the child's group still runs (POSIX, its own group: the child, even
+ * reaped, counts no more, what it started does; else the child until it is reaped), of its
+ * job on Windows while the child runs, else the child. pal_process_terminate's grace polls it. */
+int pal_process_group_alive(pal_process_t* p);
 
 int64_t pal_process_id(const pal_process_t* p);
 
