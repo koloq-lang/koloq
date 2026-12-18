@@ -1,0 +1,92 @@
+# 144. `lang.vm`
+
+`lang.vm` gives a program the measures of the VM it runs in: the size and the use of its
+heaps, its collections and their pauses, its actors and the messages waiting in their
+mailboxes. One call gives a snapshot of the whole program, for a health check, a log line
+or an exporter of metrics, without `koloq-prof` (Appendix L).
+
+```koloq
+import lang.vm
+```
+
+[`lang.gc.stats()`](91-lang.gc.md) reads the calling actor's own heap, and
+[`lang.actor.info_of`](88-lang.actor.md) one actor; `lang.vm` adds them up over the program.
+
+## 144.1 A snapshot
+
+```koloq no-check
+lang.vm.metrics() -> struct VmMetrics   // the whole program
+lang.vm.own() -> struct VmMetrics       // the calling actor's share
+
+export struct VmMetrics {
+    heap_size     : int64,    // bytes reserved for the heaps held
+    heap_used     : int64,    // bytes of their objects, allocated and not freed yet
+    gc_count      : int64,    // collections since the start, in every heap
+    gc_time_total : float64,  // seconds they took, added up
+    gc_pause_max  : float64,  // seconds of the longest one
+    actors        : int32,    // actors alive, main aside
+    heaps_held    : int32,    // actors whose heap is still held, main aside
+    mailbox_total : int64,    // messages waiting in every mailbox
+    mailbox_max   : int32     // messages waiting in the longest one
+}
+```
+
+```koloq
+var m : struct lang.vm.VmMetrics = lang.vm.metrics()
+var used : int64 = m.heap_used * 100 / m.heap_size
+io.println("heap {used}% of {m.heap_size / 1048576} MB, {m.actors} actors")
+var longest_ms : float64 = m.gc_pause_max * 1000.0
+io.println("{m.gc_count} collections, longest {longest_ms:.2f} ms")
+if m.mailbox_max > 1000 {
+    io.println("an actor falls behind: {m.mailbox_max} messages wait for it")
+}
+```
+
+`own()` reads the calling actor alone, its share of `metrics()`: its heap, its collections
+since it started, the messages waiting in its mailbox (`mailbox_max` is that same count);
+`actors` and `heaps_held` are 1, the actor and the heap it holds. `main`, which `metrics()`
+counts aside from the actors, reads its heap and its collections, and 0 for the actors, the
+heaps held and the mailbox. It reads no other actor: an actor can call it at every message,
+to say how far behind it is.
+
+```koloq
+var me : struct lang.vm.VmMetrics = lang.vm.own()
+io.println("main: {me.heap_used} bytes used, {me.gc_count} collections")
+```
+
+## 144.2 What is counted
+
+1. **The heaps** are those held when the snapshot is taken: `main`'s, and each actor's not
+   given back yet. An actor stopped gives its heap back once its last message has ended
+   ([`lang.actor.heaps_held`](88-lang.actor.md)); `heap_size` is the sum of the quotas
+   (`kqvm --heap-size`, `kqc --heap-size`, an actor's `heap_size`), `heap_used` the bytes
+   of the objects in them, as `lang.gc.stats().currently_used` counts them.
+2. **A collection** is one stop of the heap it runs in, timed from its start to its end:
+   a young collection that goes on into the mature and old generations counts once.
+   `gc_count` and `gc_time_total` count from the start of the program, the collections of
+   the actors stopped included: they never go down, and a rate is their difference
+   between two snapshots.
+3. **The actors** are those `lang.actor.list()` gives: spawned and not stopped, `main`
+   aside.
+4. **The mailboxes**: `mailbox_total` counts the messages waiting in every mailbox, those
+   whose senders wait for room (`[mailbox] when_full = "wait"`) included, not the message
+   an actor is running; `mailbox_max` the longest mailbox.
+
+## 144.3 Limitations
+
+- Each actor is read in turn, under its own lock, while the others run: the figures are
+  statistics, not one instant of the whole program.
+- A snapshot walks every actor: cheap enough for a periodic check (every second), not for
+  every message.
+- `lang.vm` is of the class `process` of an actor's mask, as `lang.gc`: an actor limited by
+  `lang.actor.spawn_limited` that refuses it cannot read the program's metrics.
+
+## Example Demonstrator
+
+A complete, runnable demonstrator program is available in [`doc/lang/demo/vm_metrics/`](../demo/vm_metrics/):
+- [`main.kq`](../demo/vm_metrics/src/main.kq)
+- [`README.md`](../demo/vm_metrics/README.md)
+
+---
+
+Continue to the appendices, from [Appendix A](appendix-a-grammar.md).

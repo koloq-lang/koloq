@@ -154,6 +154,11 @@ int kqvm_native_dispatch_log(kqvm_cpu_t* cpu, uint32_t native_id);
 #define KQVM_NATIVE_ID_RESOURCE_MIN 0x1E01u
 #define KQVM_NATIVE_ID_RESOURCE_MAX 0x1E04u
 int kqvm_native_dispatch_resource(kqvm_cpu_t* cpu, uint32_t native_id);
+
+/* `lang.vm`: what a program reads of the VM it runs in (src/native/vm_natives.c) */
+#define KQVM_NATIVE_ID_VM_MIN 0x1F01u
+#define KQVM_NATIVE_ID_VM_MAX 0x1F02u
+int kqvm_native_dispatch_vm(kqvm_cpu_t* cpu, uint32_t native_id);
 /* For the natives that read a resource themselves (`datetime`'s tzdata.dat): whether a host is
  * attached, and up to `length` bytes of a file of a package from `offset` -- the count, -1
  * without a host or on an error. */

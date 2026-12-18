@@ -56,6 +56,9 @@ export struct GcStats {
 }
 ```
 
+These are the calling actor's own heap. [`lang.vm.metrics()`](144-lang.vm.md) adds up every
+heap of the program, with the longest pause of a collection, the actors and their mailboxes.
+
 
 ---
 
