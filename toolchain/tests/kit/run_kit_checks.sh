@@ -27,7 +27,8 @@
 # archive with a KOLOQ_HOME of its own writes nothing outside it, its skills not linked but with
 # --skills. With GITHUB_TOKEN, --pre gives it to the GitHub API alone, never in an argument
 # nor an output. Two builds of a version installed side by side, --use by a build's full name or by
-# the version alone, and a directory of an earlier install.sh renamed for its build.
+# the version alone, and a directory of an earlier install.sh renamed for its build. install.sh
+# --app on a home with no Koloq: the runtime, then the application, whose command runs.
 #
 # The development environment's bin/ and the suite's own tools are taken off PATH, and
 # koloq's store and kqapp's installs go to the work directory.
@@ -241,6 +242,31 @@ install_home_checks() {
     check "kit: the skills linked into ~/.claude/skills" "koloq-syntax" "${run[@]}" ls "$home/.claude/skills"
 }
 
+# install_app_checks <runtime dir>: install.sh --app on a home with no Koloq: the runtime from an
+# archive (--from), then its kqapp installs the application, whose command runs from the
+# home's bin with no variable; --signer without --app is refused.
+install_app_checks() {
+    local rt="$1" home="$WORK/inst-app" arc="$WORK/inst-app-from" sh="$REPO_ROOT/install/install.sh" t
+    case "$(uname -s)" in
+        Darwin) t=macos-universal ;;
+        *) case "$(uname -m)" in aarch64|arm64) t=linux-arm64 ;; *) t=linux-x86_64 ;; esac
+           case "$(ldd --version 2>&1)" in *musl*) t="$t-musl" ;; esac ;;
+    esac
+    local name="koloq-runtime-9.9.9-$t"
+    rm -rf "$arc" "$home"
+    mkdir -p "$arc/$name" "$home"
+    cp -R "$rt/." "$arc/$name/"
+    (cd "$arc" && tar -czf "$name.tar.gz" "$name" && rm -rf "${arc:?}/$name" &&
+        { sha256sum "$name.tar.gz" 2>/dev/null || shasum -a 256 "$name.tar.gz"; } > SHA256SUMS)
+    local run=(env -u KOLOQ_HOME -u KOLOQ_INSTALL_ROOT HOME="$home" PATH="$CLEAN_PATH")
+    check "kit: install.sh --signer without --app" "--signer and --checksum go with --app" \
+        "${run[@]}" sh "$sh" --from "$arc" --signer ed25519:00
+    check "kit: install.sh --app installs the runtime, then the application" "rt/rtdemo-0.1.0.kqp installed" \
+        "${run[@]}" sh "$sh" --from "$arc" --app rt/rtdemo-0.1.0.kqp
+    check "kit: the application's command, from the home's bin" "Hello, world!" "$home/.koloq/bin/rtdemo$EXE"
+    check "kit: the runtime's kqapp lists it" "rtdemo 0.1.0" env -u KOLOQ_HOME -u KOLOQ_INSTALL_ROOT HOME="$home" PATH="$home/.koloq/bin:$CLEAN_PATH" kqapp list
+}
+
 # install_builds_checks: two builds of a version installed by install.sh (--from) live side by
 # side, each in its directory <version>+b<N>; --use takes a build's full name, or the version
 # alone when one build of it is installed; a directory an earlier install.sh named by the version
@@ -338,7 +364,8 @@ else
                 install_home_checks "$WORK/Koloq toolchain é"
                 install_token_checks
                 install_builds_checks
-                EXPECTED=$((EXPECTED + 23))
+                install_app_checks "${RT%/}"
+                EXPECTED=$((EXPECTED + 27))
             fi
         else
             echo "FAILED kit: dist.sh --runtime:"; tail -5 "$WORK/dist.log" | sed 's/^/    /'

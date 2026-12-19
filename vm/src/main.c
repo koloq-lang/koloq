@@ -5,6 +5,7 @@
  * `kqvm <file.kqx> [--heap-size N] [--stack-size N] ...`; the exit code is the
  * program's halt code, 1 on a load error or a fault.
  */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -251,6 +252,19 @@ static int kqvm_bind_libraries(kqvm_cpu_t* cpu, kqvm_program_t* program, const c
  * as an actor's descriptor writes it too (kqvm_parse_size_text); 0 when malformed. */
 static uint64_t kqvm_parse_size(const char* s) {
     return kqvm_parse_size_text(s, strlen(s));
+}
+
+/* A size as --heap-size takes it: in G, M or K when it is a whole number of them, else in bytes. */
+static void kqvm_format_size(size_t bytes, char* out, size_t cap) {
+    static const struct { size_t unit; const char* suffix; } units[] = {
+        {(size_t)1024u * 1024u * 1024u, "G"}, {(size_t)1024u * 1024u, "M"}, {1024u, "K"}};
+    for (size_t i = 0; i < sizeof units / sizeof units[0]; i++) {
+        if (bytes >= units[i].unit && bytes % units[i].unit == 0) {
+            snprintf(out, cap, "%llu%s", (unsigned long long)(bytes / units[i].unit), units[i].suffix);
+            return;
+        }
+    }
+    snprintf(out, cap, "%llu bytes", (unsigned long long)bytes);
 }
 
 /* KOLOQ_VM_HEAP_SIZE / KOLOQ_VM_STACK_SIZE when no flag set the size (main.c): 1 kept or set,
@@ -660,7 +674,15 @@ static int kqvm_run(int argc, char** argv) {
             kqvm_dap_launch_result(0, msg);     /* the client's `launch` fails with the reason (main.c) */
         }
 #endif
-        fprintf(stderr, "kqvm: %s: %s\n", path, kqvm_load_error(st));
+        if (st == KQVM_LOAD_ERR_OUT_OF_MEMORY && program.refused_heap > 0) {
+            /* the machine would not reserve the heap: a smaller one is the way out, not a larger one */
+            char size[32];
+            kqvm_format_size(program.refused_heap, size, sizeof size);
+            fprintf(stderr, "kqvm: %s: %s: this machine cannot reserve a heap of %s: give a smaller one "
+                            "(--heap-size or KOLOQ_VM_HEAP_SIZE; a command of the kit: KOLOQ_<COMMAND>_HEAP_SIZE)\n", path, kqvm_load_error(st), size);
+        } else {
+            fprintf(stderr, "kqvm: %s: %s\n", path, kqvm_load_error(st));
+        }
         kqvm_modules_destroy();
         return 1;
     }
@@ -724,8 +746,13 @@ static int kqvm_run(int argc, char** argv) {
 #if KQVM_ENABLE_PROFILE
     kqvm_profile_watch_end();                      /* nvmprof: a SIGTERM writes the profile first */
 #endif
-    if (pal_stdio_is_stream(stdout)) {
-        pal_stdio_line_buffered(stdout);           /* as main.c: a server's "listening" reaches its pipe (16 cases waited on it) */
+    {
+        /* KQVM_STDOUT_LINES=1: each line written at once, into a file too -- the log of a service
+         * (kqapp install --service under launchd), read while it runs and kept when it is killed */
+        const char* lines = getenv("KQVM_STDOUT_LINES");
+        if (pal_stdio_is_stream(stdout) || (lines != NULL && strcmp(lines, "1") == 0)) {
+            pal_stdio_line_buffered(stdout);       /* a server's "listening" reaches its pipe (16 cases waited on it) */
+        }
     }
     /* The concurrent scheduler, as main.c starts it: the actors run
      * their messages on worker threads ([runtime.pools.actors].threads, else one per
@@ -781,8 +808,19 @@ static int kqvm_run(int argc, char** argv) {
     if (worker_count == 0) worker_count = kqvm_runtime_config_pool_threads("actors", 6);
     if (worker_count == 0) worker_count = pal_hardware_concurrency();
     kqvm_scheduler_t sched;
+    errno = 0;
     if (!kqvm_scheduler_init(&sched, &actor_registry) || !kqvm_scheduler_start(&sched, worker_count)) {
-        fprintf(stderr, "kqvm: error[KQVM-E307]: failed to start the actor scheduler\n");
+        int start_errno = errno;
+        const char* reason = start_errno == EAGAIN ? "EAGAIN" : start_errno == ENOMEM ? "ENOMEM" : NULL;
+        if (reason != NULL) {
+            fprintf(stderr,
+                    "kqvm: error[KQVM-E307]: failed to start the actor scheduler: the system refused a thread "
+                    "(%s, with %zu workers): give a smaller heap or fewer threads "
+                    "(--heap-size or KOLOQ_VM_HEAP_SIZE; --workers N)\n",
+                    reason, worker_count);
+        } else {
+            fprintf(stderr, "kqvm: error[KQVM-E307]: failed to start the actor scheduler\n");
+        }
         kqvm_signal_manager_destroy();
         kqvm_frozen_helper_stop(&frozen_region);
     kqvm_actor_registry_destroy(&actor_registry);

@@ -1,6 +1,6 @@
 /* Copyright (c) 2026 Koloq contributors
  * SPDX-License-Identifier: MIT OR Apache-2.0 */
-/* `process` (13 ids, `0x1001`-`0x100D`): launching and
+/* `process` (15 ids, `0x1001`-`0x100F`): launching and
  * communicating with subprocesses. Every OS interaction goes
  * through the PAL's child-process and descriptor families (pal.h):
  * fork/execvp/waitpid/kill/poll on POSIX, CreateProcessW and friends on
@@ -94,6 +94,8 @@
 #define KQVM_NATIVE_ID_PROC_TAKE_OUTPUT 0x100Bu
 #define KQVM_NATIVE_ID_PROC_PIPE_READY 0x100Cu
 #define KQVM_NATIVE_ID_PROC_COMMUNICATE_TIMEOUT 0x100Du
+#define KQVM_NATIVE_ID_PROC_START_GROUP 0x100Eu
+#define KQVM_NATIVE_ID_PROC_TERMINATE 0x100Fu
 
 #define KQVM_PROC_STDIO_INHERIT 0
 #define KQVM_PROC_STDIO_PIPE 1
@@ -320,7 +322,9 @@ static char* kqvm_proc_read_string_copy(kqvm_cpu_t* cpu, size_t offset, size_t* 
 
 /* ---- Spawn --------------------------------------------------------------
  * proc_start(prog, args_joined, env_keys_joined, env_vals_joined, cwd,
- *             stdin_mode, stdout_mode, stderr_mode, is_shell) -> int64.
+ *             stdin_mode, stdout_mode, stderr_mode, is_shell) -> int64;
+ * proc_start_group(the same..., new_group) -> int64, the same with the
+ * choice of a process group of the child's own (pal_spawn_spec_t.new_group).
  * Routed through the blocking mechanism (a spawn may wait on the
  * system): fork/exec/PATH-resolution contention is
  * bounded in practice but not instantaneous by contract.
@@ -337,6 +341,7 @@ typedef struct {
     int32_t stdout_mode;
     int32_t stderr_mode;
     int is_shell;
+    int new_group;
 } kqvm_proc_start_ctx_t;
 
 static void kqvm_proc_start_ctx_free(kqvm_proc_start_ctx_t* ctx) {
@@ -380,6 +385,7 @@ static kqvm_val_t kqvm_proc_start_work(kqvm_cpu_t* cpu, void* raw_ctx, int* out_
     spec.env_count = ctx->env_count;
     spec.cwd = ctx->cwd;
     spec.shell = ctx->is_shell;
+    spec.new_group = ctx->new_group;
     spec.stdio[0] = ctx->stdin_mode;
     spec.stdio[1] = ctx->stdout_mode;
     spec.stdio[2] = ctx->stderr_mode;
@@ -438,8 +444,8 @@ static kqvm_val_t kqvm_proc_start_work(kqvm_cpu_t* cpu, void* raw_ctx, int* out_
     return kqvm_val_i64(KQVM_TYPE_INT64, handle);
 }
 
-static int kqvm_native_proc_start(kqvm_cpu_t* cpu) {
-    if (kqvm_cpu_blocking_resume(cpu, KQVM_NATIVE_ID_PROC_START)) {
+static int kqvm_native_proc_start_common(kqvm_cpu_t* cpu, uint32_t native_id, int with_group) {
+    if (kqvm_cpu_blocking_resume(cpu, native_id)) {
         return 1;
     }
     kqvm_native_os_error_clear(cpu); /* the work's own cause comes with its result */
@@ -467,6 +473,13 @@ static int kqvm_native_proc_start(kqvm_cpu_t* cpu) {
     size_t d8;
     kqvm_val_t shell_v = kqvm_native_read_stack(cpu, off8, &d8);
     size_t delta = off8 + d8;
+    int new_group = 0;
+    if (with_group) {
+        size_t d9;
+        kqvm_val_t group_v = kqvm_native_read_stack(cpu, delta, &d9);
+        new_group = (group_v.as.i64 != 0);
+        delta += d9;
+    }
 
     kqvm_proc_start_ctx_t* ctx = (kqvm_proc_start_ctx_t*)malloc(sizeof(kqvm_proc_start_ctx_t));
     ctx->prog = (prog != NULL) ? prog : (char*)calloc(1, 1);
@@ -481,12 +494,21 @@ static int kqvm_native_proc_start(kqvm_cpu_t* cpu) {
     ctx->stdout_mode = (int32_t)stdout_v.as.i64;
     ctx->stderr_mode = (int32_t)stderr_v.as.i64;
     ctx->is_shell = (shell_v.as.i64 != 0);
+    ctx->new_group = new_group;
 
     free(args_joined);
     free(env_keys_joined);
     free(env_vals_joined);
 
-    return kqvm_cpu_blocking_start(cpu, KQVM_NATIVE_ID_PROC_START, 1, delta, kqvm_proc_start_work, ctx);
+    return kqvm_cpu_blocking_start(cpu, native_id, 1, delta, kqvm_proc_start_work, ctx);
+}
+
+static int kqvm_native_proc_start(kqvm_cpu_t* cpu) {
+    return kqvm_native_proc_start_common(cpu, KQVM_NATIVE_ID_PROC_START, 0);
+}
+
+static int kqvm_native_proc_start_group(kqvm_cpu_t* cpu) {
+    return kqvm_native_proc_start_common(cpu, KQVM_NATIVE_ID_PROC_START_GROUP, 1);
 }
 
 /* ---- Wait / try_wait ----------------------------------------------------
@@ -578,6 +600,73 @@ static int kqvm_native_proc_try_wait(kqvm_cpu_t* cpu) {
     ctx->c = c;
     ctx->timeout_ms = timeout_v.as.i64;
     return kqvm_cpu_blocking_start(cpu, KQVM_NATIVE_ID_PROC_TRY_WAIT, 1, delta, kqvm_proc_try_wait_work, ctx);
+}
+
+/* ---- Terminate ------------------------------------------------------------
+ * proc_terminate(handle, grace_ms) -> bool: SIGTERM to the child's process group
+ * (pal_process_terminate), then up to `grace_ms` for the whole group to end --
+ * the child is reaped meanwhile, so that its exit leaves only what it started
+ * to wait for -- and SIGKILL to the group past it (pal_process_kill). True once
+ * that is done; false when the SIGTERM could not be sent (the os error says why).
+ * Blocking: the grace is the caller's to choose.
+ */
+typedef struct {
+    kqvm_proc_child_t* c;
+    int64_t grace_ms;
+} kqvm_proc_terminate_ctx_t;
+
+static kqvm_val_t kqvm_proc_terminate_work(kqvm_cpu_t* cpu, void* raw_ctx, int* out_faulted) {
+    (void)cpu;
+    kqvm_proc_terminate_ctx_t* ctx = (kqvm_proc_terminate_ctx_t*)raw_ctx;
+    kqvm_proc_child_t* c = ctx->c;
+    int64_t grace_ms = ctx->grace_ms < 0 ? 0 : ctx->grace_ms;
+    pal_free(ctx);
+    *out_faulted = 0;
+
+    if (!pal_process_terminate(c->proc)) {
+        return kqvm_val_bool(0);   /* errno: kqvm_cpu_blocking_start reads it after this work */
+    }
+    uint64_t deadline = pal_time_monotonic_ns() + (uint64_t)grace_ms * 1000000ULL;
+    for (;;) {
+        int32_t code;
+        if (!c->reaped && pal_process_poll(c->proc, &code) == 1) {
+            c->reaped = 1;
+            c->exit_code = code;
+        }
+        if (!pal_process_group_alive(c->proc)) {
+            return kqvm_val_bool(1);
+        }
+        if (pal_time_monotonic_ns() >= deadline) {
+            break;
+        }
+        pal_sleep_ms(5);
+    }
+    (void)pal_process_kill(c->proc);   /* a group that ended meanwhile has nothing to kill */
+    return kqvm_val_bool(1);
+}
+
+static int kqvm_native_proc_terminate(kqvm_cpu_t* cpu) {
+    if (kqvm_cpu_blocking_resume(cpu, KQVM_NATIVE_ID_PROC_TERMINATE)) {
+        return 1;
+    }
+    kqvm_native_os_error_clear(cpu); /* the work's own cause comes with its result */
+    size_t d0;
+    kqvm_val_t handle_v = kqvm_native_read_stack(cpu, 0, &d0);
+    size_t d1;
+    kqvm_val_t grace_v = kqvm_native_read_stack(cpu, d0, &d1);
+    size_t delta = d0 + d1;
+
+    pal_mutex_lock(g_kqvm_proc_mutex);
+    kqvm_proc_child_t* c = kqvm_proc_table_get_locked(handle_v.as.i64);
+    pal_mutex_unlock(g_kqvm_proc_mutex);
+    if (c == NULL) {
+        kqvm_native_write_stack(cpu, delta, kqvm_val_bool(0));
+        return 1;
+    }
+    kqvm_proc_terminate_ctx_t* ctx = (kqvm_proc_terminate_ctx_t*)pal_alloc(sizeof(kqvm_proc_terminate_ctx_t));
+    ctx->c = c;
+    ctx->grace_ms = grace_v.as.i64;
+    return kqvm_cpu_blocking_start(cpu, KQVM_NATIVE_ID_PROC_TERMINATE, 1, delta, kqvm_proc_terminate_work, ctx);
 }
 
 /* ---- Kill / signal / pid (plain, never blocking) ------------------------ */
@@ -1115,6 +1204,8 @@ int kqvm_native_dispatch_process(kqvm_cpu_t* cpu, uint32_t native_id) {
         case KQVM_NATIVE_ID_PROC_TAKE_OUTPUT: return kqvm_native_proc_take_output(cpu);
         case KQVM_NATIVE_ID_PROC_PIPE_READY: return kqvm_native_proc_pipe_ready(cpu);
         case KQVM_NATIVE_ID_PROC_COMMUNICATE_TIMEOUT: return kqvm_native_proc_communicate_timeout(cpu);
+        case KQVM_NATIVE_ID_PROC_START_GROUP: return kqvm_native_proc_start_group(cpu);
+        case KQVM_NATIVE_ID_PROC_TERMINATE: return kqvm_native_proc_terminate(cpu);
         default:
             cpu->fault_opcode = KQVM_OP_CALLN;
             cpu->status = KQVM_STATUS_FAULTED;

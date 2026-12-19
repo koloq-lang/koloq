@@ -18,12 +18,16 @@
  * every actor owns its heap and no collection waits on another thread.
  * What it DOES have is a worker thread shared between actors: a socket
  * read that parks the worker stalls every other actor queued behind it.
- * So the same eight calls go through kqvm_cpu_blocking_start, which hands
- * the work to a background thread and yields the actor: the other
- * actors on that worker keep running. On a non-blocking socket
- * (set_blocking(false)) the six that can be told not to wait -- accept,
- * send, recv, peek, sendto, recvfrom -- run in the actor's thread instead, and one
- * that would have waited is no failure: net_socket_io_state says it.
+ * So the calls on a socket go through kqvm_cpu_io_start (io.h): where the
+ * system has a poller, the socket does not block in the system, and a call
+ * that would wait yields the actor until the VM's one reactor thread
+ * completes it; elsewhere it runs on a background thread of its own. Either
+ * way the other actors on that worker keep running. `getaddrinfo` has no
+ * such form and keeps its thread (kqvm_cpu_blocking_start). On a
+ * non-blocking socket (set_blocking(false)) the six that can be told not to
+ * wait -- accept, send, recv, peek, sendto, recvfrom -- run once in the
+ * actor's thread instead, and one that would have waited is no failure:
+ * net_socket_io_state says it.
  *
  * Failure handling is uniformly SOFT:
  * -1 for a handle-producing call, `false` for a predicate, an empty
@@ -41,6 +45,7 @@
 #include <string.h>
 
 #include "kqvm/cpu.h"
+#include "kqvm/io.h"
 #include "kqvm/memory.h"
 #include "kqvm/opcode.h"
 #include "kqvm/pal.h"
@@ -101,6 +106,8 @@ typedef struct kqvm_net_slot {
     int nonblocking;
     /* Whether the last receive, send or accept stopped because it would have waited. */
     int would_block;
+    /* set_timeout's limit, in milliseconds, for the calls that wait (0: none). */
+    int64_t timeout_ms;
     char peer_ip[KQVM_NET_MAX_IP_TEXT];
     uint16_t peer_port;
     uint32_t refs;   /* the objects that own the socket (gc.h): closed at the last */
@@ -112,6 +119,19 @@ static size_t g_kqvm_net_slot_count = 0;
 static size_t g_kqvm_net_slot_capacity = 0;
 
 static kqvm_net_slot_t* kqvm_net_slot_at_locked(int64_t handle);
+
+/* Where the VM waits on a reactor (io.h), a socket of this module does not block in the
+ * system, and the mode Koloq sees (set_blocking) is the slot's alone; elsewhere it blocks, as
+ * a new entry says. Set on every socket the table takes. */
+static void kqvm_net_system_mode(pal_socket_t fd) {
+    (void)pal_socket_set_blocking(fd, !kqvm_io_reactor_available());
+}
+
+/* Closes `fd`, the calls that wait on it aborted first. */
+static void kqvm_net_close_fd(pal_socket_t fd) {
+    kqvm_io_closing(fd);
+    pal_socket_close(fd);
+}
 
 /* A Socket, or one of its readers or writers (net.socket), owns the socket too (gc.h). */
 static void kqvm_net_retain(uint64_t handle) {
@@ -135,7 +155,7 @@ static void kqvm_net_release(uint64_t handle) {
     pal_mutex_lock(g_kqvm_net_mutex);
     kqvm_net_slot_t* slot = kqvm_net_slot_at_locked((int64_t)handle);
     if (slot != NULL && slot->refs > 0 && --slot->refs == 0 && slot->fd != PAL_SOCKET_INVALID) {
-        pal_socket_close(slot->fd);
+        kqvm_net_close_fd(slot->fd);
         slot->fd = PAL_SOCKET_INVALID;
     }
     pal_mutex_unlock(g_kqvm_net_mutex);
@@ -156,7 +176,7 @@ void kqvm_net_module_destroy(void) {
     pal_mutex_lock(g_kqvm_net_mutex);
     for (size_t i = 0; i < g_kqvm_net_slot_count; i++) {
         if (g_kqvm_net_slots[i].fd != PAL_SOCKET_INVALID) {
-            pal_socket_close(g_kqvm_net_slots[i].fd);
+            kqvm_net_close_fd(g_kqvm_net_slots[i].fd);
         }
     }
     free(g_kqvm_net_slots);
@@ -292,6 +312,17 @@ int kqvm_net_socket_nonblocking(int64_t handle) {
     return kqvm_net_is_nonblocking(handle);
 }
 
+int64_t kqvm_net_socket_timeout_ms(int64_t handle) {
+    if (g_kqvm_net_mutex == NULL) {
+        return 0;
+    }
+    pal_mutex_lock(g_kqvm_net_mutex);
+    kqvm_net_slot_t* slot = kqvm_net_get_locked(handle);
+    int64_t timeout_ms = slot != NULL ? slot->timeout_ms : 0;
+    pal_mutex_unlock(g_kqvm_net_mutex);
+    return timeout_ms;
+}
+
 /* Empties a slot WITHOUT closing its fd -- for `tls_close`, which closes the
  * socket itself through OpenSSL and would otherwise leave this module
  * holding a descriptor that is already gone (and closing it a second time at
@@ -410,6 +441,7 @@ static int kqvm_native_net_socket_create(kqvm_cpu_t* cpu) {
     }
     int64_t handle = -1;
     if (fd != PAL_SOCKET_INVALID) {
+        kqvm_net_system_mode(fd);
         pal_mutex_lock(g_kqvm_net_mutex);
         handle = kqvm_net_store_locked(fd, family);
         pal_mutex_unlock(g_kqvm_net_mutex);
@@ -502,7 +534,7 @@ static int kqvm_native_net_socket_close(kqvm_cpu_t* cpu) {
     pal_mutex_lock(g_kqvm_net_mutex);
     kqvm_net_slot_t* slot = kqvm_net_get_locked(fd_v.as.i64);
     if (slot != NULL) {
-        pal_socket_close(slot->fd);
+        kqvm_net_close_fd(slot->fd);
         slot->fd = PAL_SOCKET_INVALID;
         slot->recv_failed = 0;
         slot->peer_ip[0] = '\0';
@@ -526,7 +558,8 @@ static int kqvm_native_net_socket_set_blocking(kqvm_cpu_t* cpu) {
     int ok = 0;
     kqvm_native_os_error_begin(cpu);
     if (fd != PAL_SOCKET_INVALID) {
-        ok = KQVM_NET_CAUSE(cpu, pal_socket_set_blocking(fd, blocking_v.as.u64 != 0));
+        /* Over a reactor the socket stays non-blocking in the system: the mode is the slot's. */
+        ok = kqvm_io_reactor_available() || KQVM_NET_CAUSE(cpu, pal_socket_set_blocking(fd, blocking_v.as.u64 != 0));
     }
     if (ok) {
         pal_mutex_lock(g_kqvm_net_mutex);
@@ -553,6 +586,15 @@ static int kqvm_native_net_socket_set_timeout(kqvm_cpu_t* cpu) {
     if (fd != PAL_SOCKET_INVALID) {
         /* <= 0 means "no timeout" -- pal_socket_set_timeout_ms's own rule. */
         ok = KQVM_NET_CAUSE(cpu, pal_socket_set_timeout_ms(fd, millis_v.as.i64));
+    }
+    if (ok) {
+        /* Kept for the calls that wait on the reactor, where the system's limit never acts. */
+        pal_mutex_lock(g_kqvm_net_mutex);
+        kqvm_net_slot_t* slot = kqvm_net_get_locked(fd_v.as.i64);
+        if (slot != NULL) {
+            slot->timeout_ms = millis_v.as.i64 > 0 ? millis_v.as.i64 : 0;
+        }
+        pal_mutex_unlock(g_kqvm_net_mutex);
     }
     kqvm_native_write_stack(cpu, delta, kqvm_val_i64(KQVM_TYPE_BOOL, ok ? 1 : 0));
     return 1;
@@ -694,6 +736,7 @@ static int kqvm_native_net_socket_handle_text(kqvm_cpu_t* cpu) {
 /* A socket this process got (inherited, received) in the table: its handle, -1 when full. */
 static int64_t kqvm_net_adopt(pal_socket_t fd) {
     int family = pal_socket_family(fd);
+    kqvm_net_system_mode(fd);
     pal_mutex_lock(g_kqvm_net_mutex);
     int64_t handle = kqvm_net_store_locked(fd, family < 0 ? PAL_NET_INET : family);
     pal_mutex_unlock(g_kqvm_net_mutex);
@@ -747,12 +790,18 @@ static int kqvm_native_net_socket_family(kqvm_cpu_t* cpu) {
 }
 
 /* ---- Blocking natives ---------------------------------------------------
- * Each one runs its syscall on a background thread through
- * kqvm_cpu_blocking_start, so an actor waiting on the network never parks
- * the worker thread other actors are queued on. The shape is always the
- * same: resume-check first (before touching the arguments, which are still
- * on the stack exactly where the original call left them), read arguments,
- * build a heap context, hand it over.
+ * Each call that may wait is an attempt and an abort (io.h). Over a blocking socket the call
+ * goes through kqvm_cpu_io_start: where the system has a poller the socket does not block in
+ * the system, the attempt runs first in the actor's thread, and a call that would wait yields
+ * the actor until the reactor completes it -- no thread per waiting call; elsewhere the attempt
+ * blocks on a thread of its own, as before. Over a non-blocking socket (set_blocking(false))
+ * the attempt runs once, in the actor's thread, and one that would have waited is no failure:
+ * net_socket_io_state says it.
+ *
+ * The shape of a native is always the same: resume-check first (before touching the
+ * arguments, which are still on the stack exactly where the original call left them), read
+ * arguments, build a heap context, hand it over. The context is freed by the attempt or the
+ * abort that gives the call's value, never by one that would wait.
  */
 
 typedef struct kqvm_net_io_ctx {
@@ -764,9 +813,12 @@ typedef struct kqvm_net_io_ctx {
     char ip[KQVM_NET_MAX_IP_TEXT];
     uint8_t* payload;
     uint32_t payload_len;
+    uint32_t sent;     /* the bytes of `payload` gone already (a blocking send sends them all) */
+    int connecting;    /* a connect in progress: the next attempt reads its outcome */
     char host[256];
     int nonblocking;   /* the call runs in the actor's thread and must not wait */
     int peek;          /* a receive that leaves the bytes waiting (MSG_PEEK) */
+    int64_t timeout_ms;
 } kqvm_net_io_ctx_t;
 
 static kqvm_net_io_ctx_t* kqvm_net_ctx_new(void) {
@@ -784,44 +836,63 @@ static void kqvm_net_ctx_free(kqvm_net_io_ctx_t* ctx) {
     }
 }
 
-/* The call on a socket: handed to a worker when the socket blocks; on a non-blocking one, the
- * same work runs here, in the actor's thread -- it cannot wait, and a worker would cost more
- * than the call -- its cause taken as kqvm_cpu_blocking_start takes it. */
-static int kqvm_net_start(kqvm_cpu_t* cpu, uint32_t native_id, size_t delta,
-                          kqvm_blocking_work_fn work, kqvm_net_io_ctx_t* ctx) {
+/* The socket's mode, its time limit: read when the call starts. */
+static void kqvm_net_ctx_socket(kqvm_net_io_ctx_t* ctx, int64_t handle) {
+    ctx->handle = handle;
+    pal_mutex_lock(g_kqvm_net_mutex);
+    kqvm_net_slot_t* slot = kqvm_net_get_locked(handle);
+    ctx->nonblocking = slot != NULL ? slot->nonblocking : 0;
+    ctx->timeout_ms = slot != NULL ? slot->timeout_ms : 0;
+    pal_mutex_unlock(g_kqvm_net_mutex);
+}
+
+/* The call on a socket: through the reactor (or a thread) when the socket blocks; on a
+ * non-blocking one, its attempt once, here, in the actor's thread -- it cannot wait, and a
+ * worker would cost more than the call -- its cause taken as kqvm_cpu_io_start takes it. */
+static int kqvm_net_start(kqvm_cpu_t* cpu, uint32_t native_id, size_t delta, const kqvm_io_ops_t* ops,
+                          kqvm_net_io_ctx_t* ctx) {
     kqvm_net_set_would_block(ctx->handle, 0);
     if (!ctx->nonblocking) {
-        return kqvm_cpu_blocking_start(cpu, native_id, 1, delta, work, ctx);
+        return kqvm_cpu_io_start(cpu, native_id, 1, delta, ctx->fd, ctx->timeout_ms, ops, ctx);
     }
     int faulted = 0;
+    uint32_t again = 0;
     kqvm_native_os_error_begin(cpu);
-    kqvm_val_t value = work(cpu, ctx, &faulted);
+    kqvm_val_t value = ops->attempt(cpu, ctx, &again, &faulted);
     kqvm_native_os_error_capture(cpu);
     kqvm_native_write_stack(cpu, delta, value);
     return 1;
 }
 
-/* After a failed call: whether it only would have waited, which the socket then says. */
-static int kqvm_net_waits(kqvm_net_io_ctx_t* ctx) {
-    if (ctx->nonblocking && kqvm_net_would_have_waited()) {
-        kqvm_net_set_would_block(ctx->handle, 1);
-        return 1;
+/* After a failed call: whether it only would have waited. Over a non-blocking socket the
+ * socket then says it (no failure, no cause); over a blocking one the attempt waits for
+ * `interest` instead (*again). */
+static int kqvm_net_waits(kqvm_net_io_ctx_t* ctx, uint32_t interest, uint32_t* again) {
+    if (!kqvm_net_would_have_waited()) {
+        return 0;
     }
-    return 0;
+    if (ctx->nonblocking) {
+        kqvm_net_set_would_block(ctx->handle, 1);
+    } else {
+        *again = interest;
+    }
+    return 1;
 }
 
-static kqvm_val_t kqvm_net_accept_work(kqvm_cpu_t* cpu, void* raw, int* out_faulted) {
+static kqvm_val_t kqvm_net_accept_attempt(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
     kqvm_net_io_ctx_t* ctx = (kqvm_net_io_ctx_t*)raw;
     *out_faulted = 0;
     (void)cpu;
     int64_t handle = -1;
     pal_socket_t conn = pal_socket_accept(ctx->fd);
     if (conn == PAL_SOCKET_INVALID) {
-        (void)kqvm_net_waits(ctx);
+        if (kqvm_net_waits(ctx, KQVM_IO_READ, again) && *again != 0) {
+            return kqvm_val_i64(KQVM_TYPE_INT64, -1);
+        }
     } else {
-        /* A connection is blocking, whatever its listener: some systems give it the
-         * listener's mode, others not, and its entry says blocking. */
-        (void)pal_socket_set_blocking(conn, 1);
+        /* A connection's entry says blocking, whatever its listener: some systems give it the
+         * listener's mode, others not. */
+        kqvm_net_system_mode(conn);
         pal_mutex_lock(g_kqvm_net_mutex);
         handle = kqvm_net_store_locked(conn, ctx->family);
         pal_mutex_unlock(g_kqvm_net_mutex);
@@ -834,6 +905,33 @@ static kqvm_val_t kqvm_net_accept_work(kqvm_cpu_t* cpu, void* raw, int* out_faul
     return kqvm_val_i64(KQVM_TYPE_INT64, handle);
 }
 
+/* The value of a call that could not complete, for the calls whose failure is -1. */
+static kqvm_val_t kqvm_net_abort_i64(kqvm_cpu_t* cpu, void* raw, int reason, int* out_faulted) {
+    (void)cpu;
+    (void)reason;
+    *out_faulted = 0;
+    kqvm_net_ctx_free((kqvm_net_io_ctx_t*)raw);
+    return kqvm_val_i64(KQVM_TYPE_INT64, -1);
+}
+
+static kqvm_val_t kqvm_net_abort_i32(kqvm_cpu_t* cpu, void* raw, int reason, int* out_faulted) {
+    (void)cpu;
+    (void)reason;
+    *out_faulted = 0;
+    kqvm_net_ctx_free((kqvm_net_io_ctx_t*)raw);
+    return kqvm_val_i64(KQVM_TYPE_INT32, -1);
+}
+
+static kqvm_val_t kqvm_net_abort_bool(kqvm_cpu_t* cpu, void* raw, int reason, int* out_faulted) {
+    (void)cpu;
+    (void)reason;
+    *out_faulted = 0;
+    kqvm_net_ctx_free((kqvm_net_io_ctx_t*)raw);
+    return kqvm_val_i64(KQVM_TYPE_BOOL, 0);
+}
+
+static const kqvm_io_ops_t kqvm_net_accept_ops = {kqvm_net_accept_attempt, kqvm_net_abort_i64};
+
 static int kqvm_native_net_socket_accept(kqvm_cpu_t* cpu) {
     if (kqvm_cpu_blocking_resume(cpu, KQVM_NATIVE_ID_NET_SOCKET_ACCEPT)) {
         return 1;
@@ -843,34 +941,35 @@ static int kqvm_native_net_socket_accept(kqvm_cpu_t* cpu) {
     kqvm_val_t fd_v = kqvm_native_read_stack(cpu, 0, &d0);
     int family;
     pal_socket_t fd = kqvm_net_fd_of(fd_v.as.i64, &family);
-    if (fd == PAL_SOCKET_INVALID) {
-        kqvm_native_write_stack(cpu, d0, kqvm_val_i64(KQVM_TYPE_INT64, -1));
-        return 1;
-    }
-    kqvm_net_io_ctx_t* ctx = kqvm_net_ctx_new();
+    kqvm_net_io_ctx_t* ctx = fd != PAL_SOCKET_INVALID ? kqvm_net_ctx_new() : NULL;
     if (ctx == NULL) {
         kqvm_native_write_stack(cpu, d0, kqvm_val_i64(KQVM_TYPE_INT64, -1));
         return 1;
     }
     ctx->fd = fd;
     ctx->family = family;
-    ctx->handle = fd_v.as.i64;
-    ctx->nonblocking = kqvm_net_is_nonblocking(fd_v.as.i64);
-    return kqvm_net_start(cpu, KQVM_NATIVE_ID_NET_SOCKET_ACCEPT, d0, kqvm_net_accept_work, ctx);
+    kqvm_net_ctx_socket(ctx, fd_v.as.i64);
+    return kqvm_net_start(cpu, KQVM_NATIVE_ID_NET_SOCKET_ACCEPT, d0, &kqvm_net_accept_ops, ctx);
 }
 
-static kqvm_val_t kqvm_net_recv_socket_work(kqvm_cpu_t* cpu, void* raw, int* out_faulted) {
+static kqvm_val_t kqvm_net_recv_socket_attempt(kqvm_cpu_t* cpu, void* raw, uint32_t* again,
+                                               int* out_faulted) {
     kqvm_net_io_ctx_t* ctx = (kqvm_net_io_ctx_t*)raw;
     *out_faulted = 0;
     (void)cpu;
     pal_socket_t got = pal_socket_recv_socket(ctx->fd);
+    if (got == PAL_SOCKET_INVALID && kqvm_net_waits(ctx, KQVM_IO_READ, again) && *again != 0) {
+        return kqvm_val_i64(KQVM_TYPE_INT64, -1);
+    }
     int64_t handle = got != PAL_SOCKET_INVALID ? kqvm_net_adopt(got) : -1;
     kqvm_net_ctx_free(ctx);
     return kqvm_val_i64(KQVM_TYPE_INT64, handle);
 }
 
+static const kqvm_io_ops_t kqvm_net_recv_socket_ops = {kqvm_net_recv_socket_attempt, kqvm_net_abort_i64};
+
 /* net_socket_recv_socket(over) -> int64: a socket the peer of `over` passed, -1 on failure;
- * blocking, on a worker as accept is. */
+ * blocking, as accept is. */
 static int kqvm_native_net_socket_recv_socket(kqvm_cpu_t* cpu) {
     if (kqvm_cpu_blocking_resume(cpu, KQVM_NATIVE_ID_NET_SOCKET_RECV_SOCKET)) {
         return 1;
@@ -885,17 +984,38 @@ static int kqvm_native_net_socket_recv_socket(kqvm_cpu_t* cpu) {
         return 1;
     }
     ctx->fd = fd;
-    return kqvm_cpu_blocking_start(cpu, KQVM_NATIVE_ID_NET_SOCKET_RECV_SOCKET, 1, d0, kqvm_net_recv_socket_work, ctx);
+    kqvm_net_ctx_socket(ctx, fd_v.as.i64);
+    ctx->nonblocking = 0;   /* waits whatever the socket's mode, as it always has */
+    return kqvm_cpu_io_start(cpu, KQVM_NATIVE_ID_NET_SOCKET_RECV_SOCKET, 1, d0, fd, ctx->timeout_ms,
+                             &kqvm_net_recv_socket_ops, ctx);
 }
 
-static kqvm_val_t kqvm_net_connect_work(kqvm_cpu_t* cpu, void* raw, int* out_faulted) {
+static kqvm_val_t kqvm_net_connect_attempt(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
     kqvm_net_io_ctx_t* ctx = (kqvm_net_io_ctx_t*)raw;
     *out_faulted = 0;
     (void)cpu;
-    int ok = pal_socket_connect(ctx->fd, ctx->family, ctx->ip, ctx->port);
+    int ok;
+    if (ctx->connecting) {
+        ok = pal_socket_connect_finish(ctx->fd);
+    } else {
+        ok = pal_socket_connect(ctx->fd, ctx->family, ctx->ip, ctx->port);
+        if (!ok && !ctx->nonblocking) {
+            /* Under way in a socket that does not block in the system: done when it can be
+             * written to. (A local socket whose listener's queue is full says EAGAIN.) */
+            int kind = pal_os_error_take().kind;
+            if (kind == PAL_OSERR_EINPROGRESS || kind == PAL_OSERR_EAGAIN) {
+                pal_os_error_clear();
+                ctx->connecting = 1;
+                *again = KQVM_IO_WRITE;
+                return kqvm_val_i64(KQVM_TYPE_BOOL, 0);
+            }
+        }
+    }
     kqvm_net_ctx_free(ctx);
     return kqvm_val_i64(KQVM_TYPE_BOOL, ok ? 1 : 0);
 }
+
+static const kqvm_io_ops_t kqvm_net_connect_ops = {kqvm_net_connect_attempt, kqvm_net_abort_bool};
 
 static int kqvm_native_net_socket_connect(kqvm_cpu_t* cpu) {
     if (kqvm_cpu_blocking_resume(cpu, KQVM_NATIVE_ID_NET_SOCKET_CONNECT)) {
@@ -921,20 +1041,67 @@ static int kqvm_native_net_socket_connect(kqvm_cpu_t* cpu) {
     ctx->family = family;
     ctx->port = port;
     snprintf(ctx->ip, sizeof(ctx->ip), "%s", ip);
-    return kqvm_cpu_blocking_start(cpu, KQVM_NATIVE_ID_NET_SOCKET_CONNECT, 1, delta,
-                                   kqvm_net_connect_work, ctx);
+    kqvm_net_ctx_socket(ctx, fd_v.as.i64);
+    return kqvm_net_start(cpu, KQVM_NATIVE_ID_NET_SOCKET_CONNECT, delta, &kqvm_net_connect_ops, ctx);
 }
 
-static kqvm_val_t kqvm_net_send_work(kqvm_cpu_t* cpu, void* raw, int* out_faulted) {
+/* A send over a non-blocking socket is one call: the bytes that went (0 when it would have
+ * waited). Over a blocking one every byte goes before the call ends, as a blocking send
+ * does: the attempt goes on from what is gone, and waits only for room. */
+static kqvm_val_t kqvm_net_send_attempt(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
     kqvm_net_io_ctx_t* ctx = (kqvm_net_io_ctx_t*)raw;
     *out_faulted = 0;
     (void)cpu;
-    long sent = pal_socket_send(ctx->fd, ctx->payload, (size_t)ctx->payload_len);
-    if (sent < 0 && kqvm_net_waits(ctx)) {
-        sent = 0;
+    long result;
+    for (;;) {
+        long sent = pal_socket_send(ctx->fd, ctx->payload + ctx->sent, (size_t)(ctx->payload_len - ctx->sent));
+        if (sent < 0) {
+            if (kqvm_net_waits(ctx, KQVM_IO_WRITE, again)) {
+                if (*again != 0) {
+                    return kqvm_val_i64(KQVM_TYPE_INT32, -1);
+                }
+                result = 0;
+            } else {
+                result = ctx->sent > 0 ? (long)ctx->sent : -1;
+            }
+            break;
+        }
+        ctx->sent += (uint32_t)sent;
+        if (ctx->nonblocking || ctx->sent >= ctx->payload_len) {
+            result = ctx->nonblocking ? sent : (long)ctx->sent;
+            break;
+        }
     }
     kqvm_net_ctx_free(ctx);
-    return kqvm_val_i64(KQVM_TYPE_INT32, (sent < 0) ? -1 : (int64_t)sent);
+    return kqvm_val_i64(KQVM_TYPE_INT32, result);
+}
+
+/* A send that could not end: the bytes gone already, or -1. */
+static kqvm_val_t kqvm_net_send_abort(kqvm_cpu_t* cpu, void* raw, int reason, int* out_faulted) {
+    (void)cpu;
+    (void)reason;
+    *out_faulted = 0;
+    kqvm_net_io_ctx_t* ctx = (kqvm_net_io_ctx_t*)raw;
+    int64_t result = ctx->sent > 0 ? (int64_t)ctx->sent : -1;
+    kqvm_net_ctx_free(ctx);
+    return kqvm_val_i64(KQVM_TYPE_INT32, result);
+}
+
+static const kqvm_io_ops_t kqvm_net_send_ops = {kqvm_net_send_attempt, kqvm_net_send_abort};
+
+/* The payload is COPIED out of the VM heap before another thread touches it: the actor
+ * resumes only when the call ends, but its heap is not otherwise pinned, and a copy is
+ * cheaper to reason about than a lifetime rule. 0 when it could not be. */
+static int kqvm_net_ctx_payload(kqvm_net_io_ctx_t* ctx, const uint8_t* data, uint32_t len) {
+    ctx->payload_len = len;
+    if (len > 0) {
+        ctx->payload = (uint8_t*)malloc(len);
+        if (ctx->payload == NULL) {
+            return 0;
+        }
+        memcpy(ctx->payload, data, len);
+    }
+    return 1;
 }
 
 static int kqvm_native_net_socket_send(kqvm_cpu_t* cpu) {
@@ -954,31 +1121,17 @@ static int kqvm_native_net_socket_send(kqvm_cpu_t* cpu) {
 
     pal_socket_t fd = kqvm_net_fd_of(fd_v.as.i64, NULL);
     kqvm_net_io_ctx_t* ctx = (fd != PAL_SOCKET_INVALID) ? kqvm_net_ctx_new() : NULL;
-    if (ctx == NULL) {
+    if (ctx == NULL || !kqvm_net_ctx_payload(ctx, data, data_len)) {
+        kqvm_net_ctx_free(ctx);
         kqvm_native_write_stack(cpu, delta, kqvm_val_i64(KQVM_TYPE_INT32, -1));
         return 1;
     }
-    /* The payload is COPIED out of the VM heap before the background thread
-     * touches it: the actor resumes only when the work finishes, but its
-     * heap is not otherwise pinned, and a copy is cheaper to reason about
-     * than a lifetime rule. */
     ctx->fd = fd;
-    ctx->handle = fd_v.as.i64;
-    ctx->nonblocking = kqvm_net_is_nonblocking(fd_v.as.i64);
-    ctx->payload_len = data_len;
-    if (data_len > 0) {
-        ctx->payload = (uint8_t*)malloc(data_len);
-        if (ctx->payload == NULL) {
-            kqvm_net_ctx_free(ctx);
-            kqvm_native_write_stack(cpu, delta, kqvm_val_i64(KQVM_TYPE_INT32, -1));
-            return 1;
-        }
-        memcpy(ctx->payload, data, data_len);
-    }
-    return kqvm_net_start(cpu, KQVM_NATIVE_ID_NET_SOCKET_SEND, delta, kqvm_net_send_work, ctx);
+    kqvm_net_ctx_socket(ctx, fd_v.as.i64);
+    return kqvm_net_start(cpu, KQVM_NATIVE_ID_NET_SOCKET_SEND, delta, &kqvm_net_send_ops, ctx);
 }
 
-static kqvm_val_t kqvm_net_recv_work(kqvm_cpu_t* cpu, void* raw, int* out_faulted) {
+static kqvm_val_t kqvm_net_recv_attempt(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
     kqvm_net_io_ctx_t* ctx = (kqvm_net_io_ctx_t*)raw;
     *out_faulted = 0;
     uint32_t want = (ctx->max_len > 0) ? (uint32_t)ctx->max_len : 0;
@@ -991,12 +1144,30 @@ static kqvm_val_t kqvm_net_recv_work(kqvm_cpu_t* cpu, void* raw, int* out_faulte
      * is, unless it only would have waited. All three produce an empty array,
      * which is exactly why net_socket_recv_failed and net_socket_io_state
      * exist as separate calls. */
-    kqvm_net_set_recv_failed(ctx->handle, got < 0 && !kqvm_net_waits(ctx));
+    int waits = got < 0 && kqvm_net_waits(ctx, KQVM_IO_READ, again);
+    if (waits && *again != 0) {
+        free(buf);
+        return kqvm_val_i64(KQVM_TYPE_INT64, 0);
+    }
+    kqvm_net_set_recv_failed(ctx->handle, got < 0 && !waits);
     kqvm_val_t result = kqvm_net_make_bytes(cpu, buf, (got > 0) ? (uint32_t)got : 0);
     free(buf);
     kqvm_net_ctx_free(ctx);
     return result;
 }
+
+/* A receive that could not end -- its time limit passed, its socket was closed: failed, as a
+ * receive whose system time limit passes fails. */
+static kqvm_val_t kqvm_net_recv_abort(kqvm_cpu_t* cpu, void* raw, int reason, int* out_faulted) {
+    (void)reason;
+    *out_faulted = 0;
+    kqvm_net_io_ctx_t* ctx = (kqvm_net_io_ctx_t*)raw;
+    kqvm_net_set_recv_failed(ctx->handle, 1);
+    kqvm_net_ctx_free(ctx);
+    return kqvm_net_make_bytes(cpu, NULL, 0);
+}
+
+static const kqvm_io_ops_t kqvm_net_recv_ops = {kqvm_net_recv_attempt, kqvm_net_recv_abort};
 
 /* net_socket_recv(fd, max) and net_socket_peek(fd, max) -> array<uint8>: the bytes received,
  * or, for a peek, the bytes waiting, left for the next receive. `native_id` resumes the call. */
@@ -1019,11 +1190,10 @@ static int kqvm_net_receive(kqvm_cpu_t* cpu, uint32_t native_id, int peek) {
         return 1;
     }
     ctx->fd = fd;
-    ctx->handle = fd_v.as.i64;
-    ctx->nonblocking = kqvm_net_is_nonblocking(fd_v.as.i64);
+    kqvm_net_ctx_socket(ctx, fd_v.as.i64);
     ctx->max_len = (int32_t)max_v.as.i64;
     ctx->peek = peek;
-    return kqvm_net_start(cpu, native_id, delta, kqvm_net_recv_work, ctx);
+    return kqvm_net_start(cpu, native_id, delta, &kqvm_net_recv_ops, ctx);
 }
 
 static int kqvm_native_net_socket_recv(kqvm_cpu_t* cpu) {
@@ -1034,18 +1204,23 @@ static int kqvm_native_net_socket_peek(kqvm_cpu_t* cpu) {
     return kqvm_net_receive(cpu, KQVM_NATIVE_ID_NET_SOCKET_PEEK, 1);
 }
 
-static kqvm_val_t kqvm_net_sendto_work(kqvm_cpu_t* cpu, void* raw, int* out_faulted) {
+static kqvm_val_t kqvm_net_sendto_attempt(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
     kqvm_net_io_ctx_t* ctx = (kqvm_net_io_ctx_t*)raw;
     *out_faulted = 0;
     (void)cpu;
     long sent = pal_socket_sendto(ctx->fd, ctx->family, ctx->ip, ctx->port, ctx->payload,
                                   (size_t)ctx->payload_len);
-    if (sent < 0 && kqvm_net_waits(ctx)) {
+    if (sent < 0 && kqvm_net_waits(ctx, KQVM_IO_WRITE, again)) {
+        if (*again != 0) {
+            return kqvm_val_i64(KQVM_TYPE_INT32, -1);
+        }
         sent = 0;
     }
     kqvm_net_ctx_free(ctx);
     return kqvm_val_i64(KQVM_TYPE_INT32, (sent < 0) ? -1 : (int64_t)sent);
 }
+
+static const kqvm_io_ops_t kqvm_net_sendto_ops = {kqvm_net_sendto_attempt, kqvm_net_abort_i32};
 
 static int kqvm_native_net_socket_sendto(kqvm_cpu_t* cpu) {
     if (kqvm_cpu_blocking_resume(cpu, KQVM_NATIVE_ID_NET_SOCKET_SENDTO)) {
@@ -1069,7 +1244,8 @@ static int kqvm_native_net_socket_sendto(kqvm_cpu_t* cpu) {
     int family;
     pal_socket_t fd = kqvm_net_fd_of(fd_v.as.i64, &family);
     kqvm_net_io_ctx_t* ctx = (fd != PAL_SOCKET_INVALID) ? kqvm_net_ctx_new() : NULL;
-    if (ctx == NULL) {
+    if (ctx == NULL || !kqvm_net_ctx_payload(ctx, data, data_len)) {
+        kqvm_net_ctx_free(ctx);
         kqvm_native_write_stack(cpu, delta, kqvm_val_i64(KQVM_TYPE_INT32, -1));
         return 1;
     }
@@ -1077,22 +1253,11 @@ static int kqvm_native_net_socket_sendto(kqvm_cpu_t* cpu) {
     ctx->family = family;
     ctx->port = port;
     snprintf(ctx->ip, sizeof(ctx->ip), "%s", ip);
-    ctx->payload_len = data_len;
-    if (data_len > 0) {
-        ctx->payload = (uint8_t*)malloc(data_len);
-        if (ctx->payload == NULL) {
-            kqvm_net_ctx_free(ctx);
-            kqvm_native_write_stack(cpu, delta, kqvm_val_i64(KQVM_TYPE_INT32, -1));
-            return 1;
-        }
-        memcpy(ctx->payload, data, data_len);
-    }
-    ctx->handle = fd_v.as.i64;
-    ctx->nonblocking = kqvm_net_is_nonblocking(fd_v.as.i64);
-    return kqvm_net_start(cpu, KQVM_NATIVE_ID_NET_SOCKET_SENDTO, delta, kqvm_net_sendto_work, ctx);
+    kqvm_net_ctx_socket(ctx, fd_v.as.i64);
+    return kqvm_net_start(cpu, KQVM_NATIVE_ID_NET_SOCKET_SENDTO, delta, &kqvm_net_sendto_ops, ctx);
 }
 
-static kqvm_val_t kqvm_net_recvfrom_work(kqvm_cpu_t* cpu, void* raw, int* out_faulted) {
+static kqvm_val_t kqvm_net_recvfrom_attempt(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
     kqvm_net_io_ctx_t* ctx = (kqvm_net_io_ctx_t*)raw;
     *out_faulted = 0;
     uint32_t want = (ctx->max_len > 0) ? (uint32_t)ctx->max_len : 0;
@@ -1103,9 +1268,18 @@ static kqvm_val_t kqvm_net_recvfrom_work(kqvm_cpu_t* cpu, void* raw, int* out_fa
     long got = (want > 0 && buf != NULL)
                    ? pal_socket_recvfrom(ctx->fd, buf, want, from, sizeof(from), &from_port)
                    : 0;
+    uint32_t wait_for = 0;
+    int waits = got < 0 && kqvm_net_would_have_waited();
+    if (waits && !ctx->nonblocking) {
+        wait_for = KQVM_IO_READ;
+    }
+    if (wait_for != 0) {
+        free(buf);
+        *again = wait_for;
+        return kqvm_val_i64(KQVM_TYPE_INT64, 0);
+    }
     pal_mutex_lock(g_kqvm_net_mutex);
     kqvm_net_slot_t* slot = kqvm_net_slot_at_locked(ctx->handle);
-    int waits = got < 0 && ctx->nonblocking && kqvm_net_would_have_waited();
     if (slot != NULL) {
         slot->recv_failed = (got < 0) && !waits;
         slot->would_block = waits;
@@ -1120,6 +1294,8 @@ static kqvm_val_t kqvm_net_recvfrom_work(kqvm_cpu_t* cpu, void* raw, int* out_fa
     kqvm_net_ctx_free(ctx);
     return result;
 }
+
+static const kqvm_io_ops_t kqvm_net_recvfrom_ops = {kqvm_net_recvfrom_attempt, kqvm_net_recv_abort};
 
 static int kqvm_native_net_socket_recvfrom(kqvm_cpu_t* cpu) {
     if (kqvm_cpu_blocking_resume(cpu, KQVM_NATIVE_ID_NET_SOCKET_RECVFROM)) {
@@ -1140,10 +1316,9 @@ static int kqvm_native_net_socket_recvfrom(kqvm_cpu_t* cpu) {
         return 1;
     }
     ctx->fd = fd;
-    ctx->handle = fd_v.as.i64;
-    ctx->nonblocking = kqvm_net_is_nonblocking(fd_v.as.i64);
+    kqvm_net_ctx_socket(ctx, fd_v.as.i64);
     ctx->max_len = (int32_t)max_v.as.i64;
-    return kqvm_net_start(cpu, KQVM_NATIVE_ID_NET_SOCKET_RECVFROM, delta, kqvm_net_recvfrom_work, ctx);
+    return kqvm_net_start(cpu, KQVM_NATIVE_ID_NET_SOCKET_RECVFROM, delta, &kqvm_net_recvfrom_ops, ctx);
 }
 
 /* The resolved addresses, '\n'-joined and de-duplicated as they arrive from
