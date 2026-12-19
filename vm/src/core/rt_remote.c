@@ -246,7 +246,7 @@ static void moved_free(kqvm_remote_moved_t* m) {
 
 /* The node an identity of `len` bytes left for, into `node` (`cap` bytes): "" when none is noted;
  * under g_mutex. */
-static void moved_node_locked(const uint8_t* url, size_t len, char* node, size_t cap) {
+static void moved_node_locked(const char* url, size_t len, char* node, size_t cap) {
     node[0] = '\0';
     for (kqvm_remote_moved_t* m = g_moved; m != NULL; m = m->next) {
         if (strlen(m->url) == len && memcmp(m->url, url, len) == 0) {

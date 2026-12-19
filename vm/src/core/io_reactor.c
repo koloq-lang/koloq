@@ -270,9 +270,11 @@ int kqvm_io_reactor_available(void) {
     int expected = 0;
     if (state == 0 && __atomic_compare_exchange_n(&g_reactor_state, &expected, 2, 0, __ATOMIC_ACQ_REL,
                                                   __ATOMIC_ACQUIRE)) {
-        /* This thread starts it; the others wait the few calls it takes. */
+        /* This thread starts it; the others wait the few calls it takes. KQVM_NO_IO_REACTOR
+         * runs the process as a system without a poller does (each wait in a thread of its own),
+         * for the tests of that path on a system that has one. */
         state = -1;
-        g_reactor.poller = pal_poller_open();
+        g_reactor.poller = getenv("KQVM_NO_IO_REACTOR") == NULL ? pal_poller_open() : NULL;
         g_reactor.mutex = g_reactor.poller != NULL ? pal_mutex_create() : NULL;
         if (g_reactor.mutex != NULL && pal_thread_create_detached(reactor_main, NULL)) {
             state = 1;
