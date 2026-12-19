@@ -519,6 +519,10 @@ bin/test_pal: tests/test_pal.c $(PAL_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
 
+bin/test_poller: tests/test_poller.c $(PAL_SRC) $(KQVM_HEADERS)
+	@mkdir -p bin
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+
 bin/test_rtti_facts: tests/test_rtti_facts.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
@@ -578,9 +582,10 @@ bin/test_frozen: tests/test_frozen.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 # own reader test) from its source directory, baked in as an absolute path for
 # the same reason as KQVM_TEST_UNICODE_DATA_DIR above.
 
-test: bin/test_launcher_posix bin/test_confine_posix bin/test_pal bin/test_rtti_facts bin/test_value bin/test_gc bin/test_gc_trace bin/test_gc_roots bin/test_gc_sweep bin/test_gc_collect bin/test_gc_compact bin/test_gc_wiring bin/test_actor bin/test_mem_shared bin/test_frozen bin/test_vm_core bin/test_vm_loader bin/test_vm_objects bin/test_vm_gc bin/test_vm_gc_stress bin/test_vm_objects_stress bin/test_vm_exceptions bin/test_vm_actors bin/test_vm_actors_sched bin/test_vm_actors_timers bin/test_vm_actors_pool bin/test_vm_actors_supervision bin/test_vm_actors_hooks bin/test_vm_streams bin/test_frames bin/test_link bin/test_vm_proxies bin/test_vm_remote bin/test_vm_gc_compactstress bin/test_vm_objects_compactstress $(KQVM_ASAN_TESTS) bin/test_vm_views bin/test_vm_views_compactstress bin/test_vm_modules
+test: bin/test_launcher_posix bin/test_confine_posix bin/test_pal bin/test_poller bin/test_rtti_facts bin/test_value bin/test_gc bin/test_gc_trace bin/test_gc_roots bin/test_gc_sweep bin/test_gc_collect bin/test_gc_compact bin/test_gc_wiring bin/test_actor bin/test_mem_shared bin/test_frozen bin/test_vm_core bin/test_vm_loader bin/test_vm_objects bin/test_vm_gc bin/test_vm_gc_stress bin/test_vm_objects_stress bin/test_vm_exceptions bin/test_vm_actors bin/test_vm_actors_sched bin/test_vm_actors_timers bin/test_vm_actors_pool bin/test_vm_actors_supervision bin/test_vm_actors_hooks bin/test_vm_streams bin/test_frames bin/test_link bin/test_vm_proxies bin/test_vm_remote bin/test_vm_gc_compactstress bin/test_vm_objects_compactstress $(KQVM_ASAN_TESTS) bin/test_vm_views bin/test_vm_views_compactstress bin/test_vm_modules
 	./tools/gen_native_ids.sh --check
 	./bin/test_pal
+	./bin/test_poller
 	./bin/test_rtti_facts
 	./bin/test_value
 	./bin/test_gc

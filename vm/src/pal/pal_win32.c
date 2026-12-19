@@ -974,6 +974,39 @@ void pal_socket_shutdown(pal_socket_t sock) {
     (void)shutdown((SOCKET)sock, SD_BOTH);
 }
 
+/* No poller on Windows yet: pal_poller_open returns NULL and the caller keeps a thread per
+ * blocking call. */
+struct pal_poller {
+    int unused;
+};
+
+pal_poller_t* pal_poller_open(void) {
+    return NULL;
+}
+
+int pal_poller_add(pal_poller_t* p, pal_socket_t sock, uint32_t interest, void* token) {
+    (void)p, (void)sock, (void)interest, (void)token;
+    return 0;
+}
+
+int pal_poller_remove(pal_poller_t* p, pal_socket_t sock) {
+    (void)p, (void)sock;
+    return 0;
+}
+
+int pal_poller_wait(pal_poller_t* p, pal_poll_event_t* out, int cap, int64_t timeout_ms) {
+    (void)p, (void)out, (void)cap, (void)timeout_ms;
+    return -1;
+}
+
+void pal_poller_wake(pal_poller_t* p) {
+    (void)p;
+}
+
+void pal_poller_close(pal_poller_t* p) {
+    (void)p;
+}
+
 int pal_random_bytes(void* out, size_t n) {
     return n <= 0xFFFFFFFFu &&
            BCryptGenRandom(NULL, (PUCHAR)out, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
