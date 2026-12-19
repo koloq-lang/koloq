@@ -46,6 +46,7 @@ uint32_t kqvm_native_class_of(uint32_t id) {
         case 0x1Au: return KQVM_NATIVE_SYSTEM;      /* tls */
         case 0x1Cu: return KQVM_NATIVE_SERVICE;     /* log */
         case 0x1Du: return KQVM_NATIVE_PROCESS;     /* net.link: the links of the node */
+        case 0x1Fu: return KQVM_NATIVE_PROCESS;     /* lang.vm: the heaps and actors of the process */
         default: return KQVM_NATIVE_PURE;
     }
 }
@@ -86,6 +87,7 @@ const char* kqvm_native_family(uint32_t id) {
         case 0x1Au: return "net.tls";
         case 0x1Bu: return "unicode";
         case 0x1Cu: return "log";
+        case 0x1Fu: return "lang.vm";
         default: return "?";
     }
 }

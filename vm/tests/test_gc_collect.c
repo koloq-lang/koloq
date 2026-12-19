@@ -315,6 +315,35 @@ static void test_collect_all_keeps_reachable_objects_promoted_by_its_own_sweep(v
     kqvm_mem_destroy(&mem);
 }
 
+/* A young collection that goes on into the mature and old generations is one stop of the
+ * program: the pause counters count it once, and its time covers all three.
+ */
+static void test_cascade_is_one_pause(void) {
+    kqvm_mem_t mem;
+    assert(kqvm_mem_init(&mem, 65536, 4096));
+    kqvm_rtti_table_t rtti;
+    assert(kqvm_rtti_init(&rtti, 16));
+
+    kqvm_cpu_t cpu;
+    init_isolated_cpu(&cpu, &mem, &rtti);
+    mem.gc.mature_gc_threshold = 1;
+    mem.gc.old_gc_threshold = 1;
+
+    kqvm_gc_collect_young(&cpu);
+    assert(mem.gc.stats.gc_young_count == 1);
+    assert(mem.gc.stats.gc_mature_count == 1);
+    assert(mem.gc.stats.gc_old_count == 1);
+    assert(mem.gc.stats.pause_count == 1);
+    assert(mem.gc.pause_depth == 0);
+    assert(mem.gc.stats.pause_max_ns <= mem.gc.stats.pause_total_ns);
+
+    kqvm_gc_collect_all(&cpu);
+    assert(mem.gc.stats.pause_count == 2);
+    assert(mem.gc.stats.pause_max_ns <= mem.gc.stats.pause_total_ns);
+
+    kqvm_rtti_destroy(&rtti);
+    kqvm_mem_destroy(&mem);
+}
 
 int main(void) {
     test_collect_young_frees_unreachable_keeps_reachable();
@@ -324,5 +353,6 @@ int main(void) {
     test_collect_mature_cascades_into_old();
     test_collect_all_sweeps_every_generation_and_resets_counters();
     test_collect_all_keeps_reachable_objects_promoted_by_its_own_sweep();
+    test_cascade_is_one_pause();
     return 0;
 }

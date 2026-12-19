@@ -14,6 +14,13 @@ What the next published build brings, gathered here until it is cut.
   node, and the caller's reference goes there by its link and sends the message again: the call
   answers, after a delay. Before, the answer never named a node and the call failed with
   `ActorUnreachableException` (guide chapter 141.3).
+- **A program reads its own VM metrics**: the new module `lang.vm` gives, in one call
+  (`lang.vm.metrics()`), the size and the use of every heap held, the collections since the
+  start with their total time and the longest pause, the actors alive and the messages
+  waiting in their mailboxes -- what only `koloq-prof` showed; `lang.vm.own()` the calling
+  actor's share. A young collection that goes on into the older generations counts as one
+  pause, and the collections of an actor stopped stay counted. New natives `vm_metrics`
+  (`0x1F01`) and `vm_own` (`0x1F02`); guide chapter 144, demo `vm_metrics`.
 - **A heap the machine cannot reserve is named, with the way out**: `KQVM-E010` now says
   `this machine cannot reserve a heap of 2G: give a smaller one`, with the option and the
   variables that set it, instead of a bare `out of memory`. The appendix J of the guide
