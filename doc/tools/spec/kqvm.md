@@ -65,7 +65,7 @@ kqvm --abi | --accepts-abi <identity> | --version | --help
 | `-h`, `--help` | — | print the usage and each option on standard output, and exit 0 *(tested by `vm/vm_option_help`)* |
 
 *(the sizes by `vm/heap_flag`, `vm/heap_variable`, `vm/heap_declared`,
-`vm/heap_declared_under_a_larger_flag`, `vm/heap_given_under_the_declared_flag`,
+`vm/heap_declared_under_a_larger_flag`, `vm/heap_given_under_the_declared_flag`, `vm/heap_the_machine_cannot_reserve`,
 `vm/heap_given_under_the_declared_variable`;
 `--workers` by `vm/vm_option_malformed_workers`; `--deterministic` and `--seed` by the
 `deterministic_*` cases of `tests/vm/cases`; `--host` by `vm/actor_host_failure`; `--node` by `modules/net.link/two_nodes` and `tls_nodes`; `--type-table` by
@@ -276,7 +276,7 @@ fatal errors, `KQVM-E4xx` the refusals of `kqvm-confine`, which starts `kqvm` co
 | `KQVM-E007` | a malformed code section | `malformed TEXT section` | rebuild the program |
 | `KQVM-E008` | a malformed header | `malformed header or metadata section` | rebuild the program |
 | `KQVM-E009` | another ABI | `ABI mismatch: the file was built for <identity>, this VM is <identity>` | rebuild with the toolchain of this VM, or run the VM of the program's (`kqvm --abi`) |
-| `KQVM-E010` | memory | `out of memory` | give the VM more memory (`--heap-size`), or the machine |
+| `KQVM-E010` | memory | `out of memory`; when the machine refuses to reserve the program's memory, followed by `: this machine cannot reserve a heap of <size>: give a smaller one (--heap-size or KOLOQ_VM_HEAP_SIZE; a command of the kit: KOLOQ_<COMMAND>_HEAP_SIZE)` | a smaller heap where the machine refuses the reservation (Linux under `vm.overcommit_memory = 2`, a `ulimit -v`); otherwise more memory for the machine |
 
 ### 6.2 The load-time verifier
 
