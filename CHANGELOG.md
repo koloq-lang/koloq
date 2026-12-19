@@ -9,6 +9,14 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A program reads its own VM metrics**: the new module `lang.vm` gives, in one call
+  (`lang.vm.metrics()`), the size and the use of every heap held, the collections since the
+  start with their total time and the longest pause, the actors alive and the messages
+  waiting in their mailboxes -- what only `koloq-prof` showed; `lang.vm.own()` the calling
+  actor's share. A young collection that goes on into the older generations counts as one
+  pause, and the collections of an actor stopped stay counted. New natives `vm_metrics`
+  (`0x1F01`) and `vm_own` (`0x1F02`); guide chapter 144, demo `vm_metrics`.
+
 - **Metrics and health probes**: the new module `metrics` gives a program its counters,
   gauges and histograms, with or without labels, and writes them in the Prometheus text
   exposition format 0.0.4 (`metrics.text()`). Their values live in the VM, so a metric held in

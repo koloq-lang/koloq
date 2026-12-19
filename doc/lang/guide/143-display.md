@@ -85,4 +85,4 @@ A complete, runnable demonstrator program is available in [`doc/lang/demo/displa
 
 ---
 
-Continue to [`metrics`](145-metrics.md).
+Continue to [`lang.vm`](144-lang.vm.md).

@@ -343,7 +343,7 @@ The program stops, with status 1: `kqvm: error[<code>]: <message>`.
 | `KQVM-E304` | another instruction's fault (§3 rule 5) | `fault at opcode <op> in <function> at word <w> (<file>)` | a defect: report it with the program |
 | `KQVM-E305` | an actor's fatal error | `fatal actor error (actor <n>): <what>` | as its message says; under `--host`, the actor stops alone (§1) |
 | `KQVM-E306` | the runtime configuration | `<file>:<line>: <what>` ([runtime-config.md](runtime-config.md)) | fix the file |
-| `KQVM-E307` | the actors' runtime does not start | `failed to start the actor scheduler` (or its timer manager, its restart scheduler) | the machine's threads or memory |
+| `KQVM-E307` | the actors' runtime does not start | `failed to start the actor scheduler`; when the system refuses a thread, followed by `: the system refused a thread (EAGAIN or ENOMEM, with <n> workers): give a smaller heap or fewer threads (--heap-size or KOLOQ_VM_HEAP_SIZE; --workers N)` (the timer manager and restart scheduler: the first part alone) | a smaller `--heap-size`, or fewer threads (`--workers N`): each thread reserves its stack and a malloc arena, which a limit on the address space (`ulimit -v`) can leave too little for |
 | `KQVM-E308` | the stack cannot hold the first frame | `the stack is too small for a frame` | `--stack-size` |
 
 The exceptions a program raises -- `ActorException`, `TypeCastException`,
@@ -437,7 +437,7 @@ A mask refuses **classes of natives**, and natives more or fewer by number:
 | `pure` (never refused) | nothing outside the process | text, collections, `math`, `crypto`, `hash`, `regex`, `compress`, `serialize`, `unicode`, `convert`, `lang.rtti`, `lang.reflect` but `set_global` |
 | `service` | what a host always grants | the time (`sys` time, sleep, time zones), `random`, `crypto`'s random bytes, `log`, `metrics` and its health |
 | `system` | the system | `io` (the console and files), `fs`, `os` (arguments, the environment), `sys` (the machine), `process`, `os.signal`, `net`, `net.tls`, `term` |
-| `process` | the whole process | `os.exit`, `lang.dynlib`, `lang.ffi`, the collector's control (`lang.gc`), the administration of the actors (`lang.actor`'s registry, list, supervision, pools, an actor's image), `lang.actor.find`, `lang.reflect.set_global`, the host's log |
+| `process` | the whole process | `os.exit`, `lang.dynlib`, `lang.ffi`, the collector's control (`lang.gc`), the VM's metrics (`lang.vm`), the administration of the actors (`lang.actor`'s registry, list, supervision, pools, an actor's image), `lang.actor.find`, `lang.reflect.set_global`, the host's log |
 
 ### 7.2 What a limited actor is refused
 

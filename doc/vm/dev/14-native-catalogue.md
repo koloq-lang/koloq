@@ -42,6 +42,7 @@
 0x0801–0x0802  random
 0x0901–0x0907  os
 0x0A01–0x0A1D  fs  (of which 0x0A13–0x0A16: fs.watch)
+0x1F01–0x1F02  lang.vm
 0x2001–0x2009  metrics, metrics.health
 ```
 
@@ -1213,7 +1214,26 @@ executable (`kqvm_bind_libraries`).
   the next allocation (the instance created by `CREATE`, the value returned by
   `INVOKE` before its `Any` is allocated).
 
-## 14.30 `metrics`
+## 14.30 `lang.vm`
+
+Range `0x1F01`–`0x1F02`, `src/native/vm_natives.c`. Reads only; class `process` of the mask
+(`kqvm.md` 7.1), as the administration of the actors.
+
+| id | name | role |
+|---|---|---|
+| `0x1F01` | `VM_METRICS` | the program's heaps, collections, actors and mailboxes: 9 fields joined by `\|` |
+| `0x1F02` | `VM_OWN` | the same 9 fields for the calling actor alone (`kqvm_vm_metrics_own`) |
+
+- `VM_METRICS`: `heap_size | heap_used | gc_count | gc_time_total | gc_pause_max | actors |
+  heaps_held | mailbox_total | mailbox_max`, the order `vm.kq` reads back; the two durations
+  in seconds. `kqvm_vm_metrics_collect` (`src/core/rt_admin.c`) adds up the root's heap and
+  each actor's, every actor read under its `mailbox_mutex` after a copy of the registry's
+  list (the order of `heaps_held`'s reader).
+- A collection is one stop of its heap (`kqvm_gc_stats_t.pause_*`, `src/gc/trace.c`): a young
+  collection that goes on into the mature and old generations counts once, timed from its
+  start to its end. An actor whose heap is given back keeps its statistics
+  (`released_stats`): `gc_count` and `gc_time_total` never go down.
+## 14.31 `metrics`
 
 Range `0x2001`–`0x2009`, `src/native/metrics_natives.c`. Class `service` of the mask
 (`kqvm.md` 7.1), as `log`. The store of the whole process: the families (a name, a kind, its
@@ -1242,7 +1262,7 @@ whole store. Nothing is freed before the process ends: the store holds 4096 fami
   order they were made; a whole number under 2^53 in full, another in the shortest form that
   reads back the same. A histogram's buckets are kept per bound and cumulated when written.
 
-## 14.31 Invariants to preserve
+## 14.32 Invariants to preserve
 
 - **A published identifier never changes and is never reused**: an identifier without
   a native (`0x1707`, `0x0010`, `0x0204`) stays a hole.

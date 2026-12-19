@@ -174,6 +174,12 @@ it declares too: see "The heap of a program" in J.4); `--stack-size` and `--work
 it more than it declares, never less. The C libraries it uses are looked for
 first; each missing one is named, with the command that installs it (see below).
 
+**Under a memory limit** (`ulimit -v`, a container), the heap is reserved first and each
+worker thread then reserves its stack and a malloc arena. A heap that fits alone can leave
+too little for the threads: the VM stops with `KQVM-E307 failed to start the actor
+scheduler: the system refused a thread (EAGAIN, …)`. Give a smaller `--heap-size`, or fewer
+threads with `--workers N` (`--workers 2` for instance).
+
 **For an editor or a debugger**, `--print` shows how kqapp would run the program instead
 of running it; `--print --json` writes it as an object (the VM, its options, the program,
 its arguments, the variables, a secret as `<secret>`). The VS Code extension uses it to
