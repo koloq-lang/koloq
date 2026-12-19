@@ -254,6 +254,19 @@ static uint64_t kqvm_parse_size(const char* s) {
     return kqvm_parse_size_text(s, strlen(s));
 }
 
+/* A size as --heap-size takes it: in G, M or K when it is a whole number of them, else in bytes. */
+static void kqvm_format_size(size_t bytes, char* out, size_t cap) {
+    static const struct { size_t unit; const char* suffix; } units[] = {
+        {(size_t)1024u * 1024u * 1024u, "G"}, {(size_t)1024u * 1024u, "M"}, {1024u, "K"}};
+    for (size_t i = 0; i < sizeof units / sizeof units[0]; i++) {
+        if (bytes >= units[i].unit && bytes % units[i].unit == 0) {
+            snprintf(out, cap, "%llu%s", (unsigned long long)(bytes / units[i].unit), units[i].suffix);
+            return;
+        }
+    }
+    snprintf(out, cap, "%llu bytes", (unsigned long long)bytes);
+}
+
 /* KOLOQ_VM_HEAP_SIZE / KOLOQ_VM_STACK_SIZE when no flag set the size (main.c): 1 kept or set,
  * 0 malformed (reported: a deployment's typo must not run on the default in silence). */
 static int kqvm_size_from_env(const char* name, size_t* size) {
@@ -661,7 +674,15 @@ static int kqvm_run(int argc, char** argv) {
             kqvm_dap_launch_result(0, msg);     /* the client's `launch` fails with the reason (main.c) */
         }
 #endif
-        fprintf(stderr, "kqvm: %s: %s\n", path, kqvm_load_error(st));
+        if (st == KQVM_LOAD_ERR_OUT_OF_MEMORY && program.refused_heap > 0) {
+            /* the machine would not reserve the heap: a smaller one is the way out, not a larger one */
+            char size[32];
+            kqvm_format_size(program.refused_heap, size, sizeof size);
+            fprintf(stderr, "kqvm: %s: %s: this machine cannot reserve a heap of %s: give a smaller one "
+                            "(--heap-size or KOLOQ_VM_HEAP_SIZE; a command of the kit: KOLOQ_<COMMAND>_HEAP_SIZE)\n", path, kqvm_load_error(st), size);
+        } else {
+            fprintf(stderr, "kqvm: %s: %s\n", path, kqvm_load_error(st));
+        }
         kqvm_modules_destroy();
         return 1;
     }

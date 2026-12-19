@@ -169,8 +169,9 @@ its status is the command's. kqapp starts from your environment, then:
    kqapp: error: notes 1.0.0: needs DATABASE_URL (sqlite: The database to connect to, as a URL): set it, or --env DATABASE_URL=…
    ```
 
-A **secret** variable is never shown. `--heap-size`, `--stack-size` and `--workers` give
-the program more than it declares, never less. The C libraries it uses are looked for
+A **secret** variable is never shown. `--heap-size` sets the program's heap (smaller than
+it declares too: see "The heap of a program" in J.4); `--stack-size` and `--workers` give
+it more than it declares, never less. The C libraries it uses are looked for
 first; each missing one is named, with the command that installs it (see below).
 
 **Under a memory limit** (`ulimit -v`, a container), the heap is reserved first and each
@@ -440,6 +441,49 @@ The manager is `brew` on macOS, `apt-get` or `dnf` on Linux, `winget` on Windows
 `sudo` itself: run it as root, or type the command it gives. A library the application names
 no package for is left to you (`install it by hand`). `kqapp info` shows the same command.
 
+### The heap of a program, and small machines
+
+Each actor of a program has its own heap, which `kqvm` reserves when the actor starts and
+fills as the program allocates: a heap of 2G costs the memory the program really uses, not
+2G. Its size, the same for every actor unless an actor's descriptor (`runtime/*.actor`)
+gives another, comes from, in this order:
+
+1. `kqvm --heap-size <size>`;
+2. else the variable `KOLOQ_VM_HEAP_SIZE`;
+3. else the heap the program declares: `heap-size` in the `[package]` of its `koloq.toml`;
+4. else 1M.
+
+A size given by 1 or 2 is the heap, smaller than the declared one too. A size is a number
+of bytes, or a number followed by `K`, `M` or `G` (`512M`, `2G`).
+
+**Where to set it.**
+
+| What runs | Its heap | Set it with |
+|---|---|---|
+| An application kqapp installed | the one given to `install`, else `KOLOQ_VM_HEAP_SIZE` where it runs, else the declared one | `kqapp install <app> --heap-size 512M`: written into its launcher, kept by `update`; `kqapp run <app> --heap-size 512M` for one run |
+| A program run by `kqvm` | as above | `kqvm --heap-size 512M prog.kqx`, or `KOLOQ_VM_HEAP_SIZE=512M` |
+| A command of the kit (`koloq`, `kqc`, `koloq-lsp`, `kqapp`…) | the one in `bin/<command>.launch` (`heap=2G` for `koloq` and `kqc`) | `KOLOQ_<COMMAND>_HEAP_SIZE`, the command's name upper-cased with `-` as `_`: `KOLOQ_KOLOQ_HEAP_SIZE`, `KOLOQ_KQC_HEAP_SIZE`, `KOLOQ_KOLOQ_LSP_HEAP_SIZE` |
+
+A command of the kit passes its heap with `--heap-size`, so `KOLOQ_VM_HEAP_SIZE` does not
+change it: use its own variable. `koloq` runs the compiler inside itself, so a build takes
+`KOLOQ_KOLOQ_HEAP_SIZE`; with `KOLOQ_COMPILE_MODE=subprocess`, the compiler is `kqc` and
+takes `KOLOQ_KQC_HEAP_SIZE`.
+
+**On a small machine.** On Linux, `kqvm` reserves a heap without counting it against the
+machine's memory, so a heap of 2G starts on a machine of 2G without swap. Two settings
+count it all the same, and then a heap larger than what the machine can give is refused
+before the program starts:
+
+- the strict overcommit, `vm.overcommit_memory = 2` (`cat /proc/sys/vm/overcommit_memory`);
+- a limit on the address space, `ulimit -v`.
+
+```
+kqvm: …/kqx/koloq.kqx: error[KQVM-E010]: out of memory: this machine cannot reserve a heap of 2G: give a smaller one (--heap-size or KOLOQ_VM_HEAP_SIZE; a command of the kit: KOLOQ_<COMMAND>_HEAP_SIZE)
+```
+
+Give a smaller heap there (`KOLOQ_KOLOQ_HEAP_SIZE=1G koloq build`). A program that needs
+more than its heap fails later, with `KQVM-E302: out of heap`: give it a larger one.
+
 ---
 
 ## J.5 Before you trust an application: `search`, `info` and `verify`
@@ -627,6 +671,8 @@ interrupted; with `run`, the program's own status.
 | `KOLOQ_SFTP` | another SFTP client than `sftp` (tests) |
 | `HTTPS_PROXY`, `NO_PROXY` | a proxy (`http://` proxies only) |
 | `GH_TOKEN`, `GITHUB_TOKEN` | your GitHub token, else `gh auth token` |
+| `KOLOQ_VM_HEAP_SIZE` | the heap of a program `kqvm` runs without `--heap-size` (J.4, "The heap of a program") |
+| `KOLOQ_<COMMAND>_HEAP_SIZE` | the heap of a command of the kit: `KOLOQ_KOLOQ_HEAP_SIZE`, `KOLOQ_KQC_HEAP_SIZE`, `KOLOQ_KQAPP_HEAP_SIZE`… |
 
 | File | What |
 |---|---|
@@ -651,6 +697,11 @@ An installed command runs the `kqvm` of your `PATH`, looked up at each start. Th
 it started from has none: put the runtime's `bin` on your `PATH` (under Windows, the folder
 of `kqvm.exe`, in your account's variables), or run it where your Koloq environment is
 active.
+
+**`error[KQVM-E010]: out of memory: this machine cannot reserve a heap of 2G: give a smaller one …`**
+The machine counts reserved memory (Linux with `vm.overcommit_memory = 2`, or a
+`ulimit -v`) and has less than the heap asked for. Give a smaller heap: `--heap-size` for
+an application, `KOLOQ_KOLOQ_HEAP_SIZE=1G` for `koloq` (J.4, "The heap of a program").
 
 **`… a library, not an application`**
 The archive has no program: it is a dependency for a project, used through koloq.
