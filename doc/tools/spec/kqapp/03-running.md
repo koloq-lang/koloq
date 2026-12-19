@@ -121,8 +121,8 @@ From the caller's, in this order:
 
 `-l <dir>` (the graph's `.kqd`, `koloq` 9.1 rule 2), and `--dynlib-allow` with the `.kqd`
 of `<dir>`: the program loads no other dynamic library. The heap and stack the program
-declares are in its `.kqx` (`koloq` 2.2); `--heap-size`, `--stack-size` and `--workers`
-give more, never less. No other option.
+declares are in its `.kqx` (`koloq` 2.2); `--heap-size` is the heap, smaller than the declared
+one too (`kqvm` 1); `--stack-size` and `--workers` give more, never less. No other option.
 
 The VM also looks for a `.kqd` beside the executable;
 `-l <dir>` names that same directory and stays, so that what is loaded does not depend on
