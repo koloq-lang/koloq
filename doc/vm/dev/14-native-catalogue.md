@@ -21,6 +21,7 @@
   name of the function in the `.kq` module (the `natives.kq` catalogue writes it in
   lowercase: `regex_compile`, `crypto_sha256`).
 - **Blocking**: goes through `kqvm_cpu_blocking_start` ([13.6](13-natives.md#136-blocking-natives)).
+- **Reactor**: may wait on its socket; goes through `kqvm_cpu_io_start`, the I/O reactor ([13.6](13-natives.md#socket-calls-the-io-reactor)).
 - **Pure**: may be replayed after a collection or a compaction (`kqvm_native_is_pure`, [13.5](13-natives.md#135-writing-a-new-native)).
 - **Soft failure** everywhere unless stated otherwise: invalid data gives a sentinel
   (`-1`, `""`, `false`, empty array) that the `.kq` module turns into an exception;
@@ -35,7 +36,7 @@
 0x0410–0x041B  sys             0x0E01         net (resolve)     0x1701–0x170D  lang.ffi
 0x0501–0x0507  actor           0x0E10–0x0E2A  net.socket        0x1801–0x1803  datetime/tz
    (except 0x0503: root)       0x0F01–0x0F63  crypto.*          0x1901–0x1907  term
-0x0510–0x0519  root (map)      0x1001–0x100F  process           0x1A01–0x1A12  net.tls
+0x0510–0x0519  root (map)      0x1001–0x100F  process           0x1A01–0x1A1B  net.tls
 0x0520–0x0525  root (language) 0x1101–0x1104  signal            0x1B01–0x1B0E  unicode
 0x0601–0x0608  convert         0x1201–0x1208  lang.dynlib
 0x0701–0x0711  text            0x1301–0x1308  regex
@@ -1045,17 +1046,17 @@ those that remain).
 | `0x0E10` | `NET_SOCKET_CREATE` | create a TCP or UDP socket |
 | `0x0E11` | `NET_SOCKET_BIND` | bind to an address |
 | `0x0E12` | `NET_SOCKET_LISTEN` | listen |
-| `0x0E13` | `NET_SOCKET_ACCEPT` | accept a connection, **blocking** |
-| `0x0E14` | `NET_SOCKET_CONNECT` | connect, **blocking** |
-| `0x0E15` | `NET_SOCKET_SEND` | send, **blocking** |
-| `0x0E16` | `NET_SOCKET_RECV` | receive, **blocking** |
+| `0x0E13` | `NET_SOCKET_ACCEPT` | accept a connection, **reactor** |
+| `0x0E14` | `NET_SOCKET_CONNECT` | connect, **reactor** |
+| `0x0E15` | `NET_SOCKET_SEND` | send, **reactor** |
+| `0x0E16` | `NET_SOCKET_RECV` | receive, **reactor** |
 | `0x0E17` | `NET_SOCKET_SETOPT` | socket option |
 | `0x0E18` | `NET_SOCKET_CLOSE` | close |
 | `0x0E19` | `NET_SOCKET_SET_BLOCKING` | blocking or non-blocking mode |
 | `0x0E1A` | `NET_SOCKET_SET_TIMEOUT` | timeout |
 | `0x0E1B` | `NET_SOCKET_RECV_FAILED` | the last `recv` failed (and did not reach end of stream) |
-| `0x0E1C` | `NET_SOCKET_SENDTO` | send a datagram, **blocking** |
-| `0x0E1D` | `NET_SOCKET_RECVFROM` | receive a datagram, **blocking** |
+| `0x0E1C` | `NET_SOCKET_SENDTO` | send a datagram, **reactor** |
+| `0x0E1D` | `NET_SOCKET_RECVFROM` | receive a datagram, **reactor** |
 | `0x0E1E` | `NET_SOCKET_RECVFROM_IP` | address of the sender of the last datagram |
 | `0x0E1F` | `NET_SOCKET_RECVFROM_PORT` | port of that sender |
 | `0x0E20` | `NET_SOCKET_LOCAL_PORT` | local port (`getsockname`: the one the system chose for a `bind` to port 0); 0 if the socket is unknown or not bound |
@@ -1064,10 +1065,10 @@ those that remain).
 | `0x0E23` | `NET_SOCKET_HANDLE_TEXT` | the socket's handle as text, for a child |
 | `0x0E24` | `NET_SOCKET_FROM_TEXT` | a socket from an inherited handle's text |
 | `0x0E25` | `NET_SOCKET_SEND_SOCKET` | send a socket over a local socket |
-| `0x0E26` | `NET_SOCKET_RECV_SOCKET` | receive a socket over a local socket, **blocking** |
+| `0x0E26` | `NET_SOCKET_RECV_SOCKET` | receive a socket over a local socket, **reactor** |
 | `0x0E27` | `NET_SOCKET_FAMILY` | the socket's family (`AddressFamily`'s ordinal) |
 | `0x0E28` | `NET_SOCKET_IO_STATE` | whether the last call would have waited, and the blocking mode |
-| `0x0E29` | `NET_SOCKET_PEEK` | the bytes waiting, left for the next receive (`MSG_PEEK`), **blocking** |
+| `0x0E29` | `NET_SOCKET_PEEK` | the bytes waiting, left for the next receive (`MSG_PEEK`), **reactor** |
 | `0x0E2A` | `NET_SOCKET_PEER_ADDR` | the connected peer's address (`getpeername`): its port, a bar, its IP; empty when it cannot be read |
 
 - Nine blocking natives (`RESOLVE` and eight of `net.socket`), all because they wait on
@@ -1078,7 +1079,7 @@ those that remain).
 
 ## 14.27 `net.tls`
 
-Range `0x1A01`–`0x1A12`, `src/native/tls_natives.c`. Dependencies: OpenSSL, and
+Range `0x1A01`–`0x1A1B`, `src/native/tls_natives.c`. Dependencies: OpenSSL, and
 `net.socket`. State: two tables (contexts, sessions).
 
 | id | name | role |
@@ -1090,17 +1091,26 @@ Range `0x1A01`–`0x1A12`, `src/native/tls_natives.c`. Dependencies: OpenSSL, an
 | `0x1A05` | `TLS_CONTEXT_SET_ALPN` | ALPN protocols |
 | `0x1A06` | `TLS_CONTEXT_SET_CIPHERS` | cipher suites |
 | `0x1A07` | `TLS_WRAP_SOCKET` | wrap a `net.socket` socket |
-| `0x1A08` | `TLS_HANDSHAKE` | handshake, **blocking** |
-| `0x1A09` | `TLS_SEND` | send, **blocking** |
-| `0x1A0A` | `TLS_RECV` | receive, **blocking** |
+| `0x1A08` | `TLS_HANDSHAKE` | handshake, **reactor** |
+| `0x1A09` | `TLS_SEND` | send, **reactor** |
+| `0x1A0A` | `TLS_RECV` | receive, **reactor** |
 | `0x1A0B` | `TLS_GET_PEER_CERT` | description of the peer's certificate |
 | `0x1A0C` | `TLS_GET_ALPN` | negotiated protocol |
 | `0x1A0D` | `TLS_GET_CIPHER` | negotiated suite |
 | `0x1A0E` | `TLS_GET_VERSION` | negotiated version |
-| `0x1A0F` | `TLS_SHUTDOWN` | TLS shutdown, **blocking** |
+| `0x1A0F` | `TLS_SHUTDOWN` | TLS shutdown, **reactor** |
 | `0x1A10` | `TLS_CLOSE` | free the session |
 | `0x1A11` | `TLS_RECV_FAILED` | the last `recv` failed |
 | `0x1A12` | `TLS_CONTEXT_SET_MIN_VERSION` | minimum version |
+| `0x1A13` | `TLS_CONTEXT_CREATE_WITHOUT_ROOTS` | client context trusting only the anchors added to it |
+| `0x1A14` | `TLS_CONTEXT_ADD_ANCHORS_PEM` | add PEM certificates as trusted authorities |
+| `0x1A15` | `TLS_CONTEXT_USE_PEM` | the context's own certificate chain and key, from PEM bytes |
+| `0x1A16` | `TLS_GET_PEER_CERT_DER` | the peer's certificate in DER |
+| `0x1A17` | `TLS_IO_STATE` | whether the last call would have waited, and for what |
+| `0x1A18` | `TLS_RECV_TEXT` | receive bytes that never end inside a UTF-8 character, **reactor** |
+| `0x1A19` | `TLS_CONTEXT_ADD_CRL` | add a revocation list |
+| `0x1A1A` | `TLS_CONTEXT_SET_CRL_CHECK` | revocation check: none, leaf or chain |
+| `0x1A1B` | `TLS_VERIFY_ERROR` | why the peer's certificate was refused |
 
 - `TLS_WRAP_SOCKET` receives the `net.socket` **handle**, not a descriptor. When the TLS
   layer closes the descriptor, it empties the entry with `kqvm_net_socket_drop`:
