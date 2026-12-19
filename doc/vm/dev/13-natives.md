@@ -526,7 +526,17 @@ flowchart TB
   is the slot's `timeout_ms`, the job's deadline. A socket handed to another language
   (`net.link`'s plain lane, `kqvm_link_take`) is put back to blocking first.
 - **TLS** runs `SSL_*` in the attempt: `WANT_READ` / `WANT_WRITE` become `*again`. The
-  encryption of every waiting session runs on the reactor thread.
+  encryption of every waiting session runs on the reactor thread. A session's reader and
+  writer can be in two actors, and OpenSSL takes one caller at a time: each call into an
+  `SSL` holds the session's own lock (`io_lock`), taken before the table's mutex, and never
+  across a wait. For that the socket under a session never blocks in the system, reactor or
+  not (`kqvm_tls_start` sets it non-blocking again at each call where there is no reactor),
+  so a call that would wait returns, lets the lock go, and waits in `kqvm_cpu_io_start`.
+  A close, a shutdown or a link taking the session empty its slot under that lock; a call
+  that then finds the slot empty ends as for a closed socket.
+- **`KQVM_NO_IO_REACTOR`** (set to anything) makes `kqvm_io_reactor_available` answer 0: the
+  process runs as on a system without a poller, each wait in a thread of its own. The tests
+  of that path use it (`net.tls/reader_and_writer_no_reactor`).
 
 ## 13.7 `cast` to `STRING`
 

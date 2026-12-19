@@ -126,9 +126,13 @@
  * Two of them, contexts and sessions, both 1-based dense and never
  * reclaimed -- the same shape as `net.socket`'s and for the same reason
  * (the Koloq side holds a handle across calls and must never find someone
- * else's object behind it). One mutex covers both: the tables are touched
- * only at create/destroy boundaries, never in the I/O path, where the
- * `SSL*` is copied out first and used unlocked.
+ * else's object behind it). One mutex covers both tables, held only for a
+ * lookup or a change of a slot. The calls into a session's SSL hold that
+ * session's own lock instead (io_lock): a TlsSocket's reader and writer can
+ * be in two actors, and OpenSSL takes one caller at a time. That lock is
+ * never held across a wait -- the socket never blocks in the system, and the
+ * wait is kqvm_cpu_io_start's -- so a reader waiting for its peer does not
+ * keep a writer out.
  */
 typedef struct kqvm_tls_ctx_slot {
     SSL_CTX* ctx;          /* NULL when free */
@@ -159,6 +163,10 @@ typedef struct kqvm_tls_sess_slot {
     uint8_t held[4];
     uint32_t held_len;
     uint32_t refs;         /* the objects that own the session: TlsSocket, its readers and writers (gc.h) */
+    /* Taken around every call into the SSL, never across a wait: a TlsSocket's reader and
+     * writer are separate objects, so two actors can call into the one session at once, and
+     * OpenSSL allows a single caller at a time. Created with the slot, freed with the table. */
+    pal_mutex_t* io_lock;
 } kqvm_tls_sess_slot_t;
 
 static pal_mutex_t* g_kqvm_tls_mutex = NULL;
@@ -190,6 +198,10 @@ void kqvm_tls_module_destroy(void) {
         if (g_kqvm_tls_sessions[i].ssl != NULL) {
             SSL_free(g_kqvm_tls_sessions[i].ssl);
             g_kqvm_tls_sessions[i].ssl = NULL;
+        }
+        if (g_kqvm_tls_sessions[i].io_lock != NULL) {
+            pal_mutex_destroy(g_kqvm_tls_sessions[i].io_lock);
+            g_kqvm_tls_sessions[i].io_lock = NULL;
         }
     }
     /* The descriptors themselves belong to net.socket's table, which closes
@@ -250,8 +262,13 @@ static int64_t kqvm_tls_store_session_locked(SSL* ssl, int64_t sock_handle, pal_
         g_kqvm_tls_sessions = grown;
         g_kqvm_tls_session_capacity = new_cap;
     }
+    pal_mutex_t* io_lock = pal_mutex_create();
+    if (io_lock == NULL) {
+        return 0;
+    }
     kqvm_tls_sess_slot_t* slot = &g_kqvm_tls_sessions[g_kqvm_tls_session_count];
     memset(slot, 0, sizeof(*slot));
+    slot->io_lock = io_lock;
     slot->ssl = ssl;
     slot->sock_handle = sock_handle;
     slot->fd = fd;
@@ -345,6 +362,54 @@ static SSL* kqvm_tls_ssl_of(int64_t handle, pal_socket_t* out_fd) {
     }
     pal_mutex_unlock(g_kqvm_tls_mutex);
     return ssl;
+}
+
+/* The session's own lock, for a call into its SSL: taken, and returned, only while the slot
+ * still holds `ssl` -- NULL (nothing taken) once a close, a shutdown or a link took it. The
+ * lock is taken before the table's and never the other way round. */
+static pal_mutex_t* kqvm_tls_io_lock(int64_t handle, SSL* ssl) {
+    if (g_kqvm_tls_mutex == NULL) {
+        return NULL;
+    }
+    pal_mutex_lock(g_kqvm_tls_mutex);
+    kqvm_tls_sess_slot_t* slot = kqvm_tls_session_at_locked(handle);
+    pal_mutex_t* lock = (slot != NULL) ? slot->io_lock : NULL;
+    pal_mutex_unlock(g_kqvm_tls_mutex);
+    if (lock == NULL) {
+        return NULL;
+    }
+    pal_mutex_lock(lock);
+    pal_mutex_lock(g_kqvm_tls_mutex);
+    slot = kqvm_tls_session_at_locked(handle);
+    int live = slot != NULL && slot->ssl != NULL && (ssl == NULL || slot->ssl == ssl);
+    pal_mutex_unlock(g_kqvm_tls_mutex);
+    if (!live) {
+        pal_mutex_unlock(lock);
+        return NULL;
+    }
+    return lock;
+}
+
+/* The session's lock, live session or not: for the calls that take the SSL out of the slot,
+ * so that none does while another is inside it. NULL for a handle never issued. */
+static pal_mutex_t* kqvm_tls_io_lock_any(int64_t handle) {
+    if (g_kqvm_tls_mutex == NULL) {
+        return NULL;
+    }
+    pal_mutex_lock(g_kqvm_tls_mutex);
+    kqvm_tls_sess_slot_t* slot = kqvm_tls_session_at_locked(handle);
+    pal_mutex_t* lock = (slot != NULL) ? slot->io_lock : NULL;
+    pal_mutex_unlock(g_kqvm_tls_mutex);
+    if (lock != NULL) {
+        pal_mutex_lock(lock);
+    }
+    return lock;
+}
+
+static void kqvm_tls_io_unlock(pal_mutex_t* lock) {
+    if (lock != NULL) {
+        pal_mutex_unlock(lock);
+    }
 }
 
 static void kqvm_tls_set_recv_failed(int64_t handle, int failed) {
@@ -1229,6 +1294,13 @@ static int kqvm_tls_start(kqvm_cpu_t* cpu, uint32_t native_id, size_t delta, con
                           kqvm_tls_io_ctx_t* ctx) {
     kqvm_tls_set_waits(ctx->handle, 0);
     if (!ctx->nonblocking) {
+        /* The socket never blocks in the system, reactor or not: an SSL call that would wait
+         * returns, its lock is let go, and the wait is kqvm_cpu_io_start's -- a reader waiting
+         * for the peer never keeps a writer out of the session. Without a reactor, set again
+         * at each call: net.socket's set_blocking changes the system's mode there. */
+        if (!kqvm_io_reactor_available()) {
+            (void)pal_socket_set_blocking(ctx->fd, 0);
+        }
         return kqvm_cpu_io_start(cpu, native_id, 1, delta, ctx->fd, ctx->timeout_ms, ops, ctx);
     }
     int faulted = 0;
@@ -1282,15 +1354,6 @@ static int kqvm_tls_call_waits(kqvm_tls_io_ctx_t* ctx, int ret) {
     return 1;
 }
 
-/* The socket timeout, set on the descriptor -- OpenSSL has none of
- * its own, it inherits whatever the descriptor carries. 0 or less means
- * "block indefinitely", which is a zeroed timeval. */
-static void kqvm_tls_apply_timeout(pal_socket_t fd, int64_t timeout_ms) {
-    /* The timeval-versus-DWORD difference lives in the PAL: both
-     * platforms take "milliseconds, 0 = forever" from here. */
-    (void)pal_socket_set_timeout_ms(fd, timeout_ms);
-}
-
 /* Whether a failed SSL call failed in the socket, with the system's cause. Read through the PAL:
  * a Winsock failure (a read whose time limit passed, WSAETIMEDOUT) sets WSAGetLastError and
  * never errno. Every SSL call is preceded by pal_os_error_clear. */
@@ -1312,7 +1375,24 @@ static void kqvm_tls_keep_socket_cause(SSL* ssl, int ret) {
     pal_os_error_clear();
 }
 
-static kqvm_val_t kqvm_tls_handshake_attempt(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
+/* An attempt with the session's lock held around its SSL calls (kqvm_tls_io_lock). A session
+ * closed meanwhile ends the call as a closed socket ends it (KQVM_IO_ABORT_CLOSED). */
+typedef kqvm_val_t (*kqvm_tls_attempt_fn)(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted);
+typedef kqvm_val_t (*kqvm_tls_abort_fn)(kqvm_cpu_t* cpu, void* raw, int reason, int* out_faulted);
+
+static kqvm_val_t kqvm_tls_locked(kqvm_tls_attempt_fn call, kqvm_tls_abort_fn abort_call, kqvm_cpu_t* cpu,
+                                  void* raw, uint32_t* again, int* out_faulted) {
+    kqvm_tls_io_ctx_t* ctx = (kqvm_tls_io_ctx_t*)raw;
+    pal_mutex_t* lock = kqvm_tls_io_lock(ctx->handle, ctx->ssl);
+    if (lock == NULL) {
+        return abort_call(cpu, raw, KQVM_IO_ABORT_CLOSED, out_faulted);
+    }
+    kqvm_val_t value = call(cpu, raw, again, out_faulted);
+    kqvm_tls_io_unlock(lock);
+    return value;
+}
+
+static kqvm_val_t kqvm_tls_handshake_call(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
     kqvm_tls_io_ctx_t* ctx = (kqvm_tls_io_ctx_t*)raw;
     *out_faulted = 0;
     (void)cpu;
@@ -1363,6 +1443,10 @@ static kqvm_val_t kqvm_tls_abort_i32(kqvm_cpu_t* cpu, void* raw, int reason, int
     return kqvm_val_i64(KQVM_TYPE_INT32, -1);
 }
 
+static kqvm_val_t kqvm_tls_handshake_attempt(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
+    return kqvm_tls_locked(kqvm_tls_handshake_call, kqvm_tls_abort_i32, cpu, raw, again, out_faulted);
+}
+
 static const kqvm_io_ops_t kqvm_tls_handshake_ops = {kqvm_tls_handshake_attempt, kqvm_tls_abort_i32};
 
 /* tls_handshake(ssl_handle: int64, timeout_ms: int64) -> int32: 0 done, 1 the peer's certificate
@@ -1391,14 +1475,10 @@ static int kqvm_native_tls_handshake(kqvm_cpu_t* cpu) {
     ctx->ssl = ssl;
     ctx->fd = fd;
     ctx->timeout_ms = timeout_v.as.i64 > 0 ? timeout_v.as.i64 : 0;
-    if (!ctx->nonblocking) {
-        /* Where the socket blocks in the system (no reactor), its own limit ends the wait. */
-        kqvm_tls_apply_timeout(fd, ctx->timeout_ms);
-    }
     return kqvm_tls_start(cpu, KQVM_NATIVE_ID_TLS_HANDSHAKE, delta, &kqvm_tls_handshake_ops, ctx);
 }
 
-static kqvm_val_t kqvm_tls_send_attempt(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
+static kqvm_val_t kqvm_tls_send_call(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
     kqvm_tls_io_ctx_t* ctx = (kqvm_tls_io_ctx_t*)raw;
     *out_faulted = 0;
     (void)cpu;
@@ -1422,6 +1502,10 @@ static kqvm_val_t kqvm_tls_send_attempt(kqvm_cpu_t* cpu, void* raw, uint32_t* ag
     }
     kqvm_tls_io_ctx_free(ctx);
     return kqvm_val_i64(KQVM_TYPE_INT32, (sent < 0) ? -1 : (int64_t)sent);
+}
+
+static kqvm_val_t kqvm_tls_send_attempt(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
+    return kqvm_tls_locked(kqvm_tls_send_call, kqvm_tls_abort_i32, cpu, raw, again, out_faulted);
 }
 
 static const kqvm_io_ops_t kqvm_tls_send_ops = {kqvm_tls_send_attempt, kqvm_tls_abort_i32};
@@ -1518,7 +1602,7 @@ static uint32_t kqvm_tls_take_held(int64_t handle, uint8_t* out, uint32_t cap) {
     return n;
 }
 
-static kqvm_val_t kqvm_tls_recv_attempt(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
+static kqvm_val_t kqvm_tls_recv_call(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
     kqvm_tls_io_ctx_t* ctx = (kqvm_tls_io_ctx_t*)raw;
     *out_faulted = 0;
     uint32_t want = (ctx->max_len > 0) ? (uint32_t)ctx->max_len : 0;
@@ -1565,6 +1649,10 @@ static kqvm_val_t kqvm_tls_recv_abort(kqvm_cpu_t* cpu, void* raw, int reason, in
     kqvm_tls_set_recv_failed(ctx->handle, 1);
     kqvm_tls_io_ctx_free(ctx);
     return kqvm_tls_make_bytes(cpu, NULL, 0);
+}
+
+static kqvm_val_t kqvm_tls_recv_attempt(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
+    return kqvm_tls_locked(kqvm_tls_recv_call, kqvm_tls_recv_abort, cpu, raw, again, out_faulted);
 }
 
 static const kqvm_io_ops_t kqvm_tls_recv_ops = {kqvm_tls_recv_attempt, kqvm_tls_recv_abort};
@@ -1642,7 +1730,7 @@ static void kqvm_tls_text_read(kqvm_tls_io_ctx_t* ctx, int ret, uint32_t* len, i
  * there; a character still not complete (its bytes not come yet) is kept in the session for the
  * next read, so the bytes given never end inside one -- but at the end of the stream, which
  * gives them all. */
-static kqvm_val_t kqvm_tls_recv_text_attempt(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
+static kqvm_val_t kqvm_tls_recv_text_call(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
     kqvm_tls_io_ctx_t* ctx = (kqvm_tls_io_ctx_t*)raw;
     *out_faulted = 0;
     uint32_t want = (ctx->max_len > 0) ? (uint32_t)ctx->max_len : 0;
@@ -1704,6 +1792,10 @@ static kqvm_val_t kqvm_tls_recv_text_attempt(kqvm_cpu_t* cpu, void* raw, uint32_
     free(buf);
     kqvm_tls_io_ctx_free(ctx);
     return result;
+}
+
+static kqvm_val_t kqvm_tls_recv_text_attempt(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
+    return kqvm_tls_locked(kqvm_tls_recv_text_call, kqvm_tls_recv_abort, cpu, raw, again, out_faulted);
 }
 
 static const kqvm_io_ops_t kqvm_tls_recv_text_ops = {kqvm_tls_recv_text_attempt, kqvm_tls_recv_abort};
@@ -1781,8 +1873,10 @@ static int kqvm_native_tls_io_state(kqvm_cpu_t* cpu) {
 static int kqvm_native_tls_verify_error(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t sess_v = kqvm_native_read_stack(cpu, 0, &d0);
-    SSL* ssl = kqvm_tls_ssl_of(sess_v.as.i64, NULL);
+    pal_mutex_t* lock = kqvm_tls_io_lock(sess_v.as.i64, NULL);   /* no close frees it meanwhile */
+    SSL* ssl = (lock != NULL) ? kqvm_tls_ssl_of(sess_v.as.i64, NULL) : NULL;
     long err = (ssl != NULL) ? SSL_get_verify_result(ssl) : X509_V_OK;
+    kqvm_tls_io_unlock(lock);
     const char* text = "";
     switch (err) {
         case X509_V_OK: break;
@@ -1802,8 +1896,10 @@ static int kqvm_native_tls_get_peer_cert(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t sess_v = kqvm_native_read_stack(cpu, 0, &d0);
 
-    SSL* ssl = kqvm_tls_ssl_of(sess_v.as.i64, NULL);
-    X509* cert = (ssl != NULL) ? SSL_get1_peer_certificate(ssl) : NULL;
+    pal_mutex_t* lock = kqvm_tls_io_lock(sess_v.as.i64, NULL);   /* no close frees it meanwhile */
+    SSL* ssl = (lock != NULL) ? kqvm_tls_ssl_of(sess_v.as.i64, NULL) : NULL;
+    X509* cert = (ssl != NULL) ? SSL_get1_peer_certificate(ssl) : NULL;   /* a reference of its own */
+    kqvm_tls_io_unlock(lock);
     if (cert == NULL) {
         kqvm_tls_write_string(cpu, d0, "", 0);
         return 1;
@@ -1851,8 +1947,10 @@ static int kqvm_native_tls_get_peer_cert(kqvm_cpu_t* cpu) {
 static int kqvm_native_tls_get_peer_cert_der(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t sess_v = kqvm_native_read_stack(cpu, 0, &d0);
-    SSL* ssl = kqvm_tls_ssl_of(sess_v.as.i64, NULL);
+    pal_mutex_t* lock = kqvm_tls_io_lock(sess_v.as.i64, NULL);   /* no close frees it meanwhile */
+    SSL* ssl = (lock != NULL) ? kqvm_tls_ssl_of(sess_v.as.i64, NULL) : NULL;
     X509* cert = (ssl != NULL) ? SSL_get1_peer_certificate(ssl) : NULL;
+    kqvm_tls_io_unlock(lock);
     uint8_t* der = NULL;
     int der_len = (cert != NULL) ? i2d_X509(cert, &der) : 0;
     X509_free(cert);
@@ -1875,13 +1973,15 @@ static int kqvm_native_tls_get_peer_cert_der(kqvm_cpu_t* cpu) {
 static int kqvm_native_tls_get_alpn(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t sess_v = kqvm_native_read_stack(cpu, 0, &d0);
-    SSL* ssl = kqvm_tls_ssl_of(sess_v.as.i64, NULL);
+    pal_mutex_t* lock = kqvm_tls_io_lock(sess_v.as.i64, NULL);   /* no close frees it meanwhile */
+    SSL* ssl = (lock != NULL) ? kqvm_tls_ssl_of(sess_v.as.i64, NULL) : NULL;
     const unsigned char* proto = NULL;
     unsigned int proto_len = 0;
     if (ssl != NULL) {
         SSL_get0_alpn_selected(ssl, &proto, &proto_len);
     }
     kqvm_tls_write_string(cpu, d0, (const char*)proto, (proto != NULL) ? proto_len : 0);
+    kqvm_tls_io_unlock(lock);   /* after the copy: the name lives in the SSL */
     return 1;
 }
 
@@ -1889,7 +1989,8 @@ static int kqvm_native_tls_get_alpn(kqvm_cpu_t* cpu) {
 static int kqvm_native_tls_get_cipher(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t sess_v = kqvm_native_read_stack(cpu, 0, &d0);
-    SSL* ssl = kqvm_tls_ssl_of(sess_v.as.i64, NULL);
+    pal_mutex_t* lock = kqvm_tls_io_lock(sess_v.as.i64, NULL);   /* no close frees it meanwhile */
+    SSL* ssl = (lock != NULL) ? kqvm_tls_ssl_of(sess_v.as.i64, NULL) : NULL;
     const char* name = NULL;
     /* Before the handshake there is no negotiated suite, so
      * the answer is empty there, whatever OpenSSL would report. */
@@ -1899,6 +2000,7 @@ static int kqvm_native_tls_get_cipher(kqvm_cpu_t* cpu) {
     }
     kqvm_tls_write_string(cpu, d0, (name != NULL) ? name : "",
                           (name != NULL) ? strlen(name) : 0);
+    kqvm_tls_io_unlock(lock);
     return 1;
 }
 
@@ -1906,7 +2008,8 @@ static int kqvm_native_tls_get_cipher(kqvm_cpu_t* cpu) {
 static int kqvm_native_tls_get_version(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t sess_v = kqvm_native_read_stack(cpu, 0, &d0);
-    SSL* ssl = kqvm_tls_ssl_of(sess_v.as.i64, NULL);
+    pal_mutex_t* lock = kqvm_tls_io_lock(sess_v.as.i64, NULL);   /* no close frees it meanwhile */
+    SSL* ssl = (lock != NULL) ? kqvm_tls_ssl_of(sess_v.as.i64, NULL) : NULL;
     const char* version = NULL;
     /* Same guard as the cipher: SSL_get_version reports the method's own
      * idea of a version before anything is negotiated; the answer is
@@ -1916,6 +2019,7 @@ static int kqvm_native_tls_get_version(kqvm_cpu_t* cpu) {
     }
     kqvm_tls_write_string(cpu, d0, (version != NULL) ? version : "",
                           (version != NULL) ? strlen(version) : 0);
+    kqvm_tls_io_unlock(lock);
     return 1;
 }
 
@@ -1986,7 +2090,11 @@ static int kqvm_native_tls_shutdown(kqvm_cpu_t* cpu) {
     int nonblocking = kqvm_tls_is_nonblocking(sess_v.as.i64);
     int64_t timeout_ms = kqvm_tls_socket_timeout(sess_v.as.i64);
     /* The slot is emptied BEFORE the work runs, so a second shutdown on the
-     * same handle cannot reach an SSL the first one is about to free. */
+     * same handle cannot reach an SSL the first one is about to free.
+     * Under the session's lock: a call another actor is making into it ends first, and the
+     * next finds it closed. The SSL is this call's alone after that.
+     */
+    pal_mutex_t* lock = kqvm_tls_io_lock_any(sess_v.as.i64);
     pal_mutex_lock(g_kqvm_tls_mutex);
     kqvm_tls_sess_slot_t* slot = kqvm_tls_session_locked(sess_v.as.i64);
     SSL* ssl = (slot != NULL) ? slot->ssl : NULL;
@@ -1997,6 +2105,7 @@ static int kqvm_native_tls_shutdown(kqvm_cpu_t* cpu) {
         slot->handshaken = 0;
     }
     pal_mutex_unlock(g_kqvm_tls_mutex);
+    kqvm_tls_io_unlock(lock);
 
     kqvm_tls_io_ctx_t* ctx = (ssl != NULL) ? kqvm_tls_ctx_new() : NULL;
     if (ctx == NULL) {
@@ -2023,6 +2132,8 @@ static int kqvm_native_tls_close(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t sess_v = kqvm_native_read_stack(cpu, 0, &d0);
 
+    /* Emptied under the session's lock, as shutdown does: a call inside the SSL ends first. */
+    pal_mutex_t* lock = kqvm_tls_io_lock_any(sess_v.as.i64);
     pal_mutex_lock(g_kqvm_tls_mutex);
     kqvm_tls_sess_slot_t* slot = kqvm_tls_session_locked(sess_v.as.i64);
     SSL* ssl = (slot != NULL) ? slot->ssl : NULL;
@@ -2037,6 +2148,7 @@ static int kqvm_native_tls_close(kqvm_cpu_t* cpu) {
         slot->handshaken = 0;
     }
     pal_mutex_unlock(g_kqvm_tls_mutex);
+    kqvm_tls_io_unlock(lock);
 
     if (ssl != NULL) {
         SSL_shutdown(ssl);
@@ -2065,6 +2177,7 @@ int kqvm_tls_session_take(int64_t handle, void** out_ssl, pal_socket_t* out_fd) 
     if (g_kqvm_tls_mutex == NULL) {
         return 0;
     }
+    pal_mutex_t* lock = kqvm_tls_io_lock_any(handle);   /* as shutdown: a call inside ends first */
     pal_mutex_lock(g_kqvm_tls_mutex);
     kqvm_tls_sess_slot_t* slot = kqvm_tls_session_locked(handle);
     SSL* ssl = NULL;
@@ -2080,6 +2193,7 @@ int kqvm_tls_session_take(int64_t handle, void** out_ssl, pal_socket_t* out_fd) 
         slot->handshaken = 0;
     }
     pal_mutex_unlock(g_kqvm_tls_mutex);
+    kqvm_tls_io_unlock(lock);
     if (ssl == NULL) {
         return 0;
     }
