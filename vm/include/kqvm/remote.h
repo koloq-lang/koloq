@@ -52,6 +52,12 @@ int kqvm_remote_bind(kqvm_actor_registry_t* reg, uint64_t actor_id, const char* 
  * no actor was bound to it. */
 int kqvm_remote_unbind(const char* url);
 
+/* The actor of the identity `url` is on the node `node` now (net.link.moved): unbound here when it
+ * was, and a MESSAGE for `url` is answered NOT-HERE naming `node`, which its caller's proxy follows
+ * (4.8 r. 13 bis, 13 ter). A later kqvm_remote_bind of `url` forgets it; the last node said wins.
+ * 0 when out of memory, or before kqvm_remote_start. */
+int kqvm_remote_moved(const char* url, const char* node);
+
 /* The identity of the actor `id` -- one bound on this node (kqvm_remote_bind), or a proxy's -- in
  * `url` (`cap` bytes) and *epoch: 1. 0 when it has none: an actor spawned and never bound, whose
  * reference does not leave its node (3.1 r. 10; 3.4 r. 13). */

@@ -230,6 +230,7 @@ set(KQVM_CORE_SOURCES
   src/native/log_natives.c
   src/native/resource_natives.c
   src/native/vm_natives.c
+  src/native/metrics_natives.c
   src/native/fs_natives.c
   src/native/fs_watch_natives.c
   src/native/compress_natives.c

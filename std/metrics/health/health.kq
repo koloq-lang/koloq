@@ -1,0 +1,180 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Sub-module `metrics.health` — what a supervisor asks a program: is it alive (liveness: else,
+restart it), and is it ready to serve (readiness: else, send it no traffic yet). Explicit
+import: `import metrics.health`.
+
+Each part of the program says its own state when it changes: the database pool once it is
+connected, the cache once it is warm. The states live in the VM, as the metrics do, so an
+actor sets them and the HTTP server's actors read them. `mount` answers the probes on a
+`net.http.Server`, with the metrics:
+
+- `GET /livez`: `200` while the program has not said it is broken (`set_live(false, ...)`);
+  `503` and the reason after.
+- `GET /readyz`: `200` when every component declared is ready (none declared: ready);
+  `503` and the components not ready, with their reasons.
+- `GET /metrics`: `metrics.text()`.
+@since 1.0
+#/
+module metrics.health
+
+#require(library="base.kqs")
+import root
+import stdext
+import metrics
+import net.http
+
+#native(function="health_set", id=0x2008)
+fn __health_set(probe : int32, component : string, ok : bool, reason : string)
+
+#native(function="health_report", id=0x2009)
+fn __health_report(probe : int32) -> string
+
+const __READY : int32 = 0
+const __LIVE : int32 = 1
+
+/#
+The state of one component, for a probe.
+@field component  Its name, as `set_ready` gave it.
+@field ok         Whether it is ready (or, for liveness, alive).
+@field reason     What its last change said; often "" when ok.
+@since 1.0
+#/
+export struct Check {
+    component : string,
+    ok : bool,
+    reason : string
+}
+
+fn __checks(probe : int32) -> array<struct Check> {
+    var out : array<struct Check> = []
+    var lines : array<string> = __health_report(probe).split("\n")
+    var i : int32 = 0
+    while i < lines.len() {
+        var fields : array<string> = lines[i].split("\t")
+        if fields.len() == 3 {
+            var c : struct Check = { component: fields[1], ok: fields[0] == "1", reason: fields[2] }
+            out.append(c)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/#
+Says whether `component` is ready to serve. A component declared once counts until the end
+of the program; the last state set holds, from any actor.
+@param component  Its name (`"db"`, `"cache"`).
+@param ready      Whether it is ready.
+@param reason     Why not, or what it is waiting for; shown by `/readyz` and `report`.
+@since 1.0
+#/
+export fn set_ready(component : string, ready : bool, reason : string = "") {
+    __health_set(__READY, component, ready, reason)
+}
+
+/#
+Says whether the program is alive: `false` when it is broken past repair (a supervisor that
+reads `/livez` then restarts it); `true` again if it repaired itself.
+@param live    Whether it is alive.
+@param reason  What broke it.
+@since 1.0
+#/
+export fn set_live(live : bool, reason : string = "") {
+    __health_set(__LIVE, "", live, reason)
+}
+
+/# The components declared by `set_ready`, in the order they were first declared. @since 1.0 #/
+export fn readiness() -> array<struct Check> {
+    return __checks(__READY)
+}
+
+/# Whether every component declared is ready; true with none. @since 1.0 #/
+export fn is_ready() -> bool {
+    var checks : array<struct Check> = __checks(__READY)
+    var i : int32 = 0
+    while i < checks.len() {
+        if not checks[i].ok {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/# Whether the program is alive: true until `set_live(false, ...)`. @since 1.0 #/
+export fn is_live() -> bool {
+    var checks : array<struct Check> = __checks(__LIVE)
+    return checks.len() == 0 or checks[0].ok
+}
+
+/#
+The readiness as text, one line per component: `ready <component>`, or
+`not ready <component>: <reason>`.
+@returns  The lines, each ending with a line break; "" with no component.
+@since 1.0
+#/
+export fn report() -> string {
+    var out : string = ""
+    var checks : array<struct Check> = __checks(__READY)
+    var i : int32 = 0
+    while i < checks.len() {
+        var c : struct Check = checks[i]
+        if c.ok {
+            out = out + "ready {c.component}\n"
+        } else if c.reason == "" {
+            out = out + "not ready {c.component}\n"
+        } else {
+            out = out + "not ready {c.component}: {c.reason}\n"
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
+
+fn __answer(status : int32, content_type : string, body : string) -> net.http.Response {
+    var resp : net.http.Response = net.http.Response(status)
+    resp.headers().set("Content-Type", content_type)
+    resp.headers().set("Cache-Control", "no-store")
+    resp.set_body(body.bytes())
+    return resp
+}
+
+fn __livez(req : net.http.Request) -> net.http.Response {
+    var checks : array<struct Check> = __checks(__LIVE)
+    if checks.len() == 0 or checks[0].ok {
+        return __answer(200, "text/plain; charset=utf-8", "ok\n")
+    }
+    var reason : string = checks[0].reason
+    return __answer(503, "text/plain; charset=utf-8", reason == "" ? "not live\n" : "not live: {reason}\n")
+}
+
+fn __readyz(req : net.http.Request) -> net.http.Response {
+    var lines : string = report()
+    if is_ready() {
+        return __answer(200, "text/plain; charset=utf-8", "ready\n" + lines)
+    }
+    return __answer(503, "text/plain; charset=utf-8", lines)
+}
+
+fn __metrics(req : net.http.Request) -> net.http.Response {
+    return __answer(200, metrics.CONTENT_TYPE, metrics.text())
+}
+
+/#
+Adds the routes `GET <prefix>/livez`, `GET <prefix>/readyz` and `GET <prefix>/metrics` to
+`server`, before its `listen`. Their answers say `Cache-Control: no-store`.
+@param server  The server.
+@param prefix  What comes before each path (`"/_"` gives `/_/livez`); none by default.
+@since 1.0
+#/
+export fn mount(var server : net.http.Server, prefix : string = "") {
+    server.route(net.http.Method.GET, prefix + "/livez", __livez)
+    server.route(net.http.Method.GET, prefix + "/readyz", __readyz)
+    server.route(net.http.Method.GET, prefix + "/metrics", __metrics)
+}

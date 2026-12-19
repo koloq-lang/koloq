@@ -1242,6 +1242,9 @@ int kqvm_native_call(kqvm_cpu_t* cpu, uint32_t native_id) {
             if (native_id >= KQVM_NATIVE_ID_VM_MIN && native_id <= KQVM_NATIVE_ID_VM_MAX) {
                 return kqvm_native_dispatch_vm(cpu, native_id);
             }
+            if (native_id >= KQVM_NATIVE_ID_METRICS_MIN && native_id <= KQVM_NATIVE_ID_METRICS_MAX) {
+                return kqvm_native_dispatch_metrics(cpu, native_id);
+            }
 #if KQVM_ENABLE_NET
             if (native_id >= KQVM_NATIVE_ID_LINK_MIN && native_id <= KQVM_NATIVE_ID_LINK_MAX) {
                 return kqvm_native_dispatch_link(cpu, native_id);

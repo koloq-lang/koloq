@@ -44,6 +44,7 @@
 0x0901–0x0907  os
 0x0A01–0x0A1D  fs  (of which 0x0A13–0x0A16: fs.watch)
 0x1F01–0x1F02  lang.vm
+0x2001–0x200A  metrics, metrics.health
 ```
 
 Holes in a range, refused by the module's `switch`: `math` `0x0010`, `io`
@@ -1242,8 +1243,37 @@ Range `0x1F01`–`0x1F02`, `src/native/vm_natives.c`. Reads only; class `process
   collection that goes on into the mature and old generations counts once, timed from its
   start to its end. An actor whose heap is given back keeps its statistics
   (`released_stats`): `gc_count` and `gc_time_total` never go down.
+## 14.31 `metrics`
 
-## 14.31 Invariants to preserve
+Range `0x2001`–`0x200A`, `src/native/metrics_natives.c`. Class `service` of the mask
+(`kqvm.md` 7.1), as `log`. The store of the whole process: the families (a name, a kind, its
+help, its label names, a histogram's bounds) and their series (the label values and the
+value). It lives outside every heap, so that every actor updates the same series: Koloq
+holds only the number of a family or a series, plain data. One `pal_mutex_t`, made by the
+first call (a compare-and-swap: two actors may race, the loser frees its own), guards the
+whole store. Nothing is freed before the process ends: the store holds 4096 families and
+65536 series.
+
+| id | name | role |
+|---|---|---|
+| `0x2001` | `METRICS_REGISTER` | `(name, kind, help, label_names, bounds) -> int64`: the family, made if new; `-1` the name taken by another kind, other labels or other bounds, `-2` the store full |
+| `0x2002` | `METRICS_SERIES` | `(family, label_values) -> int64`: the series, made if new; `-4` not one value per label |
+| `0x2003` | `METRICS_ADD` | `(series, delta)`: a counter's or a gauge's value plus `delta` |
+| `0x2004` | `METRICS_SET` | `(series, value)` |
+| `0x2005` | `METRICS_OBSERVE` | `(series, value)`: a histogram's bucket, sum and count |
+| `0x2006` | `METRICS_VALUE` | `(series) -> float64`: the value; a histogram's count |
+| `0x2007` | `METRICS_TEXT` | `() -> string`: every family in the text exposition format 0.0.4 |
+| `0x2008` | `HEALTH_SET` | `(probe, component, ok, reason)`: probe 0 readiness, 1 liveness; the last state set holds |
+| `0x2009` | `HEALTH_REPORT` | `(probe) -> string`: one line per component, `1`/`0`, tab, component, tab, reason |
+| `0x200A` | `METRICS_FIND` | `(name) -> int64`: the family `name`, `-1` when none; makes nothing (`text()` asks whether `register_vm` was called) |
+
+- The names, label names and bounds are checked by `metrics.kq` before they come here; the C
+  side trusts them. A series number no series has is ignored.
+- `METRICS_TEXT` writes the families in the order they were registered, the series in the
+  order they were made; a whole number under 2^53 in full, another in the shortest form that
+  reads back the same. A histogram's buckets are kept per bound and cumulated when written.
+
+## 14.32 Invariants to preserve
 
 - **A published identifier never changes and is never reused**: an identifier without
   a native (`0x1707`, `0x0010`, `0x0204`) stays a hole.

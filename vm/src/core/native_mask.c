@@ -39,6 +39,7 @@ uint32_t kqvm_native_class_of(uint32_t id) {
         case 0x10u: return KQVM_NATIVE_SYSTEM;      /* process */
         case 0x11u: return KQVM_NATIVE_SYSTEM;      /* signal */
         case 0x1Eu: return KQVM_NATIVE_SERVICE;     /* resources served by the host: the package's own files */
+        case 0x20u: return KQVM_NATIVE_SERVICE;     /* metrics: the process's counters and health */
         case 0x12u: return KQVM_NATIVE_PROCESS;     /* dynlib */
         case 0x17u: return KQVM_NATIVE_PROCESS;     /* ffi */
         case 0x18u: return KQVM_NATIVE_SERVICE;     /* tz: the time zones */
@@ -88,6 +89,7 @@ const char* kqvm_native_family(uint32_t id) {
         case 0x1Bu: return "unicode";
         case 0x1Cu: return "log";
         case 0x1Fu: return "lang.vm";
+        case 0x20u: return "metrics";
         default: return "?";
     }
 }
