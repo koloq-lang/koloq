@@ -393,4 +393,5 @@ The rest, by need (one chapter each, `doc/stdlib/guide/`): `cli` (arguments), `t
 `regex`, `collections`, `iter`, `sort`, `datetime`, `net.http` (client and server),
 `net.websocket`, `db`, `process`, `log`, `config`, `encoding.csv/toml/yaml/xml`, `crypto`, `crypto.jwt` (tokens), `net.oauth` (OAuth 2.1: an API that accepts tokens, a client that obtains them),
 `hash`, `uuid`, `random`, `math`, `appdata` (where a program keeps its files), `display`
-(HTML, Markdown and images in a notebook, plain text elsewhere), `test`.
+(HTML, Markdown and images in a notebook, plain text elsewhere), `lang.vm` (the program's own
+heaps, collections, actors and mailboxes, for a health check), `test`.

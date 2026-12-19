@@ -110,6 +110,12 @@ typedef struct kqvm_gc_stats {
     uint64_t objects_young;
     uint64_t objects_mature;
     uint64_t objects_old;
+    /* The heap's stops for a collection: a young collection that goes on into the mature and
+     * old generations is one stop, timed from its start to its end. Stored relaxed by the
+     * heap's own thread (kqvm_gc_pause_end), read by another (the program's metrics). */
+    uint64_t pause_count;
+    uint64_t pause_total_ns;
+    uint64_t pause_max_ns;
 } kqvm_gc_stats_t;
 
 /* Generational bookkeeping state, one per heap (kqvm_mem_t embeds this).
@@ -173,6 +179,10 @@ typedef struct kqvm_gc {
     uint32_t mark_count;
     uint32_t mark_cap;
     uint32_t mark_depth;
+    /* The collections running on this heap, one inside another (a young one starts a mature
+     * one), and when the outermost began: one stop of the program (stats.pause_*). */
+    uint32_t pause_depth;
+    uint64_t pause_start_ns;
 } kqvm_gc_t;
 
 /* gc_survived's high bit: the object is in its heap's remembered set. The survival count is
