@@ -1,6 +1,6 @@
 /* Copyright (c) 2026 Koloq contributors
  * SPDX-License-Identifier: MIT OR Apache-2.0 */
-/* `net.link` (11 ids, 0x1D01-0x1D0B): a link to another node given its two connections
+/* `net.link` (12 ids, 0x1D01-0x1D0C): a link to another node given its two connections
  * (link.h); an actor of this node bound to its identity, and a reference to an actor by its
  * identity (remote.h). `adopt` takes the connections out of `net.socket`'s or `net.tls`'s table
  * -- they are the link's from then on, refused or not -- and makes the handshake on a background
@@ -35,6 +35,7 @@
 #define KQVM_NATIVE_ID_LINK_BIND    0x1D09u
 #define KQVM_NATIVE_ID_LINK_UNBIND  0x1D0Au
 #define KQVM_NATIVE_ID_LINK_REMOTE  0x1D0Bu
+#define KQVM_NATIVE_ID_LINK_MOVED   0x1D0Cu
 
 static void kqvm_link_read_text(kqvm_cpu_t* cpu, uint64_t str_addr, char* out, size_t cap) {
     uint32_t len = 0;
@@ -243,6 +244,38 @@ static int kqvm_native_link_unbind(kqvm_cpu_t* cpu) {
     return 1;
 }
 
+/* link_moved(url : string, node : string) -> int32: 0 noted; 1 not a node; 3 the identity empty or
+ * too long; 5 out of memory; 7 the node empty or too long; 8 the node is this one. */
+static int kqvm_native_link_moved(kqvm_cpu_t* cpu) {
+    size_t d0, d1;
+    kqvm_val_t url_v = kqvm_native_read_stack(cpu, 0, &d0);
+    kqvm_val_t node_v = kqvm_native_read_stack(cpu, d0, &d1);
+    char url[KQVM_REMOTE_URL_MAX];
+    char node[KQVM_LINK_NODE_MAX + 1];
+    uint32_t node_len = 0;
+    const uint8_t* node_bytes = kqvm_string_bytes(cpu->mem, node_v.as.u64, &node_len);
+    int64_t result = 0;
+    if (!kqvm_link_in_node(cpu)) {
+        result = 1;
+    } else if (!kqvm_link_read_url(cpu, url_v.as.u64, url)) {
+        result = 3;
+    } else if (node_bytes == NULL || node_len == 0 || node_len > KQVM_LINK_NODE_MAX ||
+               memchr(node_bytes, 0, node_len) != NULL) {
+        result = 7;
+    } else {
+        memcpy(node, node_bytes, node_len);
+        node[node_len] = '\0';
+        if (strcmp(node, kqvm_link_node()) == 0) {
+            result = 8;
+        } else {
+            kqvm_remote_start(cpu);
+            result = kqvm_remote_moved(url, node) ? 0 : 5;
+        }
+    }
+    kqvm_native_write_stack(cpu, d0 + d1, kqvm_val_i64(KQVM_TYPE_INT32, result));
+    return 1;
+}
+
 /* link_remote<I>(h : int64, url : string, epoch : uint64, probe : array<I>) -> I: a reference,
  * typed by the contract I (an actor class or an actor interface), to the actor `url` at `epoch`
  * -- the actor bound to it here, or its proxy, which goes by the link `h` when it had no link.
@@ -296,6 +329,7 @@ int kqvm_native_dispatch_link(kqvm_cpu_t* cpu, uint32_t native_id) {
         case KQVM_NATIVE_ID_LINK_BIND: return kqvm_native_link_bind(cpu);
         case KQVM_NATIVE_ID_LINK_UNBIND: return kqvm_native_link_unbind(cpu);
         case KQVM_NATIVE_ID_LINK_REMOTE: return kqvm_native_link_remote(cpu);
+        case KQVM_NATIVE_ID_LINK_MOVED: return kqvm_native_link_moved(cpu);
         default: break;
     }
     cpu->fault_opcode = KQVM_OP_CALLN;
