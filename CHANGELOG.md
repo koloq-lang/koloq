@@ -9,6 +9,11 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **An actor that moved to another node is followed**: `net.link.moved(url, node)` tells a node
+  that the actor of `url` is on `node` now. A message for it is answered `NOT-HERE` naming that
+  node, and the caller's reference goes there by its link and sends the message again: the call
+  answers, after a delay. Before, the answer never named a node and the call failed with
+  `ActorUnreachableException` (guide chapter 141.3).
 - **A program reads its own VM metrics**: the new module `lang.vm` gives, in one call
   (`lang.vm.metrics()`), the size and the use of every heap held, the collections since the
   start with their total time and the longest pause, the actors alive and the messages
