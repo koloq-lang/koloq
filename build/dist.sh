@@ -36,7 +36,7 @@
 # --runtime assembles Koloq Runtime instead, for running programs only:
 # <out-dir>/koloq-runtime-<version>-<target>/ -- bin/kqvm, bin/kqapp (and bin/kqx/kqapp.kqx),
 # lib/root.kqs (the mark the VM finds its toolchain by), lib/unicode_names.dat, lib/resources/,
-# the licenses, VERSION. A program carries its standard library, linked in: the runtime
+# the licenses, VERSION (its version, its target and its ABI identity). A program carries its standard library, linked in: the runtime
 # holds only the data files unicode, datetime and locale read. Checked by the `kit` stage
 # in its runtime mode; no .common.sha256.
 #
@@ -226,7 +226,9 @@ if [ -n "$NATIVE" ]; then
         [ -e "$dll" ] && cp "$dll" "$KIT/bin/"
     done
 fi
-printf 'koloq %s\ntarget %s\n' "$SHOW" "$TARGET" >"$KIT/VERSION"
+# The ABI identity its kqvm carries (`kqvm --abi`): what kqapp export reads, for a target whose
+# VM it cannot run.
+printf 'koloq %s\ntarget %s\nabi %s\n' "$SHOW" "$TARGET" "$(bash "$REPO/build/version.sh" abi)" >"$KIT/VERSION"
 
 # Nothing outside the layout.
 extra="$(cd "$KIT" && ls -A | grep -v -x -E 'bin|lib|doc|LICENSE-MIT|LICENSE-APACHE|THIRD_PARTY_LICENSES|AUTHORS|VERSION' || true)"

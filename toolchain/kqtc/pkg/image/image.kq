@@ -1,0 +1,684 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+A container image made with no daemon and no Dockerfile (`kqapp` spec 2.14): a base image
+pulled from a registry or read from an OCI layout, its layers kept byte for byte, one layer
+added from files, the whole written as an OCI image layout in one tar archive that
+`docker load` and `podman load` read. The same input always gives the same bytes: the
+layer's entries sorted, at time 0, owned by 0, its gzip fixed, the configuration without a
+date.
+@since 1.0
+#/
+module kqtc.pkg.image
+
+import root
+import stdext
+import fs
+import io.file
+import encoding.json
+import net.http
+import kqtc.pkg.config
+import kqtc.pkg.errors
+import kqtc.pkg.kqp
+import kqtc.pkg.oci
+import kqtc.pkg.util
+
+/# The media type of a gzip-compressed layer. #/
+export const MEDIA_LAYER : string = "application/vnd.oci.image.layer.v1.tar+gzip"
+/# The media type of an image's configuration. #/
+export const MEDIA_CONFIG : string = "application/vnd.oci.image.config.v1+json"
+/# The annotation Docker reads an image's name from, in an index entry. #/
+export const ANNOTATION_IMAGE_NAME : string = "io.containerd.image.name"
+/# The annotation naming the base image. #/
+export const ANNOTATION_BASE_NAME : string = "org.opencontainers.image.base.name"
+/# The annotation giving the base image's digest. #/
+export const ANNOTATION_BASE_DIGEST : string = "org.opencontainers.image.base.digest"
+
+const _DOCKER_LAYER : string = "application/vnd.docker.image.rootfs.diff.tar.gzip"
+const _DOCKER_CONFIG : string = "application/vnd.docker.container.image.v1+json"
+const _LAYOUT_FILE : string = "{{\"imageLayoutVersion\":\"1.0.0\"}}"
+
+/# The system and the processor an image runs on, as OCI names them. #/
+export class Platform {
+    /# `linux`. #/
+    var os : string
+    /# `amd64` or `arm64`. #/
+    var architecture : string
+
+    /# A platform. @param os The system. @param architecture The processor. #/
+    fn init(os : string, architecture : string) var {
+        self.os = os
+        self.architecture = architecture
+    }
+}
+
+/#
+The platform of a Koloq target: `linux-x86_64` is `linux/amd64`, `linux-arm64` is
+`linux/arm64`, with or without `-musl`.
+@param target  The target.
+@returns       Its platform.
+@throws kqtc.pkg.errors.CliException  A target no container image runs on.
+#/
+export fn platform_of(target : string) -> Platform {
+    var t : string = target
+    if t.ends_with("-musl") {
+        t = t.substring(0, t.len() - 5)
+    }
+    if t == "linux-x86_64" {
+        return Platform("linux", "amd64")
+    }
+    if t == "linux-arm64" {
+        return Platform("linux", "arm64")
+    }
+    kqtc.pkg.errors.cli_error("image: --target {target}: a container image runs Linux: linux-x86_64 or linux-arm64 (-musl for a musl Runtime)", "")
+    return Platform("", "")
+}
+
+/# A base image, pulled: its layers on disk and what its configuration gives. #/
+export class Base {
+    /# The address as it was given. #/
+    var location : string
+    /# Its name as an image reference, `<registry>/<repository>[:<tag>]`; "" for a layout on disk. #/
+    var name : string
+    /# The digest of its manifest for the platform. #/
+    var digest : string
+    /# Its layers' descriptors, in order. #/
+    var layers : array<kqtc.pkg.oci.Descriptor, 0>
+    /# The file holding each layer. #/
+    var files : array<string, 0>
+    /# Each layer's digest before compression. #/
+    var diff_ids : array<string, 0>
+    /# Its environment, `NAME=VALUE`. #/
+    var env : array<string, 0>
+    /# Its history, a JSON array (empty when it has none). #/
+    var history : encoding.json.JsonValue
+
+    /# Empty. #/
+    fn init() var {
+        self.location = ""
+        self.name = ""
+        self.digest = ""
+        self.layers = []
+        self.files = []
+        self.diff_ids = []
+        self.env = []
+        self.history = encoding.json.json_array()
+    }
+}
+
+/# Where a base comes from: a registry or a layout on disk. #/
+class _Source {
+    var reg : array<kqtc.pkg.oci.Registry, 0>
+    var layout : array<kqtc.pkg.oci.Layout, 0>
+    var r : kqtc.pkg.oci.Reference
+
+    fn init(r : kqtc.pkg.oci.Reference, cfg : kqtc.pkg.config.Config, client : net.http.Client) var {
+        self.r = r
+        self.reg = []
+        self.layout = []
+        if r.layout {
+            self.layout.append(kqtc.pkg.oci.Layout(r.repository))
+        } else {
+            self.reg.append(kqtc.pkg.oci.Registry(r, cfg, client))
+        }
+    }
+
+    /# The manifest or index the address names. #/
+    fn top(location : string) var -> kqtc.pkg.oci.Manifest {
+        if self.layout.len() > 0 {
+            return self.layout[0].resolve(self.r)
+        }
+        var found : array<kqtc.pkg.oci.Manifest> = self.reg[0].manifest(self.r.reference(), false)
+        if found.len() == 0 {
+            kqtc.pkg.errors.source_error("{location}: no such tag", "")
+        }
+        return found[0]
+    }
+
+    /# The manifest `digest`. #/
+    fn manifest(digest : string, location : string) var -> kqtc.pkg.oci.Manifest {
+        if self.layout.len() > 0 {
+            return self.layout[0].manifest(digest, location)
+        }
+        var found : array<kqtc.pkg.oci.Manifest> = self.reg[0].manifest(digest, false)
+        if found.len() == 0 {
+            kqtc.pkg.errors.source_error("{location}: the manifest {digest} its index names is missing", "")
+        }
+        return found[0]
+    }
+
+    /# The blob `digest` written into `dest`, its digest checked. #/
+    fn pull(digest : string, limit : int64, dest : string, location : string) var {
+        if self.layout.len() > 0 {
+            var path : string = self.layout[0].blob_path(digest)
+            if not fs.is_file(path) {
+                kqtc.pkg.errors.source_error("{location}: blob {digest} is missing", "")
+            }
+            fs.copy(path, dest)
+            if kqtc.pkg.oci.digest_of_file(dest) != digest {
+                fs.remove(dest)
+                kqtc.pkg.errors.source_error("{location}: blob {digest} holds other bytes", "")
+            }
+            return
+        }
+        var problem : string = self.reg[0].pull_blob(digest, limit, dest)
+        if problem.len() > 0 {
+            kqtc.pkg.errors.source_error(problem, "")
+        }
+    }
+}
+
+fn _json(bytes : array<uint8>, what : string) -> encoding.json.JsonValue {
+    var value : encoding.json.JsonValue = encoding.json.json_null()
+    try {
+        value = encoding.json.parse(bytes.from_utf8())
+    } catch (e : encoding.json.JsonException) {
+        kqtc.pkg.errors.source_error("{what}: not JSON: {e.message}", "")
+    }
+    if not value.is_object() {
+        kqtc.pkg.errors.source_error("{what}: not a JSON object", "")
+    }
+    return value
+}
+
+fn _text(value : encoding.json.JsonValue, key : string) -> string {
+    if value.is_object() and value.has(key) and value[key].is_string() {
+        return value[key].as_string()
+    }
+    return ""
+}
+
+fn _strings(value : encoding.json.JsonValue, key : string) -> array<string, 0> {
+    var out : array<string, 0> = []
+    if value.is_object() and value.has(key) and value[key].is_array() {
+        var list : encoding.json.JsonValue = value[key]
+        var i : int32 = 0
+        while i < list.len() {
+            if list[i].is_string() {
+                out.append(list[i].as_string())
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+/# The digest of the entry of the index `top` for the platform `p`. #/
+fn _platform_entry(top : kqtc.pkg.oci.Manifest, p : Platform, location : string) -> string {
+    var value : encoding.json.JsonValue = _json(top.bytes, location)
+    var seen : array<string, 0> = []
+    if value.has("manifests") and value["manifests"].is_array() {
+        var list : encoding.json.JsonValue = value["manifests"]
+        var i : int32 = 0
+        while i < list.len() {
+            var entry : encoding.json.JsonValue = list[i]
+            if entry.is_object() and entry.has("platform") {
+                val os : string = _text(entry["platform"], "os")
+                val arch : string = _text(entry["platform"], "architecture")
+                if os == p.os and arch == p.architecture {
+                    return _text(entry, "digest")
+                }
+                if os != "unknown" {
+                    seen.append("{os}/{arch}")
+                }
+            }
+            i = i + 1
+        }
+    }
+    kqtc.pkg.errors.source_error("{location}: no image for {p.os}/{p.architecture} (it has {seen.join(", ")})", "")
+    return ""
+}
+
+/#
+Pulls the base image `location` names for the platform `p`: its index's entry for `p`, its
+configuration, its layers into `dir`, each checked against its digest.
+@param location  An `oci://` address, or an `oci-layout:<dir>:<tag>` read with no network.
+@param p         The platform.
+@param cfg       The machine's configuration (its registry credentials).
+@param client    The HTTP client.
+@param limit     The size limit of a layer, in bytes.
+@param dir       Where the layers are written.
+@returns         The base.
+@throws kqtc.pkg.errors.SourceException  An address, a refusal, a network failure, a blob missing or other bytes, no image for `p`.
+#/
+export fn pull_base(location : string, p : Platform, cfg : kqtc.pkg.config.Config, client : net.http.Client, limit : int64, dir : string) -> Base {
+    var r : kqtc.pkg.oci.Reference = kqtc.pkg.oci.Reference()
+    if kqtc.pkg.oci.is_layout(location) {
+        r = kqtc.pkg.oci.parse_layout(location, "")
+    } else if kqtc.pkg.oci.is_oci(location) {
+        r = kqtc.pkg.oci.parse(location)
+    } else {
+        kqtc.pkg.errors.source_error("--base {location}: an oci://<registry>/<repository>:<tag> address, or oci-layout:<dir>:<tag>", "")
+    }
+    var src : _Source = _Source(r, cfg, client)
+    var b : Base = Base()
+    b.location = location
+    if not r.layout {
+        b.name = r.registry + "/" + r.repository
+        if r.tag.len() > 0 {
+            b.name = b.name + ":" + r.tag
+        }
+    }
+    var m : kqtc.pkg.oci.Manifest = src.top(location)
+    if m.is_index() {
+        m = src.manifest(_platform_entry(m, p, location), location)
+    }
+    b.digest = m.digest
+    var value : encoding.json.JsonValue = _json(m.bytes, location)
+    if not value.has("config") or not value["config"].is_object() {
+        kqtc.pkg.errors.source_error("{location}: an image manifest has a config", "")
+    }
+    val config_digest : string = kqtc.pkg.oci.descriptor_of(value["config"], location).digest
+    fs.mkdir_all(dir)
+    val config_file : string = kqtc.pkg.util.join(dir, "config.json")
+    src.pull(config_digest, 4194304, config_file, location)
+    var config : encoding.json.JsonValue = _json(io.file.read_bytes(config_file), location)
+    fs.remove(config_file)
+    val os : string = _text(config, "os")
+    val arch : string = _text(config, "architecture")
+    if (os.len() > 0 and os != p.os) or (arch.len() > 0 and arch != p.architecture) {
+        kqtc.pkg.errors.source_error("{location}: an image for {os}/{arch}, not {p.os}/{p.architecture}", "")
+    }
+    if config.has("config") and config["config"].is_object() {
+        b.env = _strings(config["config"], "Env")
+    }
+    if config.has("rootfs") and config["rootfs"].is_object() {
+        b.diff_ids = _strings(config["rootfs"], "diff_ids")
+    }
+    if config.has("history") and config["history"].is_array() {
+        b.history = config["history"]
+    }
+    if b.diff_ids.len() != m.layers.len() {
+        kqtc.pkg.errors.source_error("{location}: {m.layers.len()} layers but {b.diff_ids.len()} diff_ids", "")
+    }
+    for var d in m.layers {
+        val file : string = kqtc.pkg.util.join(dir, d.digest.substring(7, d.digest.len()))
+        if d.size > limit {
+            kqtc.pkg.errors.source_error("{location}: a layer of {d.size / 1048576} MB, above the limit of {limit / 1048576} MB (KOLOQ_MAX_DOWNLOAD)", "")
+        }
+        src.pull(d.digest, limit, file, location)
+        b.layers.append(d)
+        b.files.append(file)
+    }
+    return b
+}
+
+/# The entries of a layer: names, contents and modes, in the order of the archive. #/
+export class LayerFiles {
+    /# The entries' names; a directory's ends with `/`. #/
+    var names : array<string, 0>
+    /# Their bytes (empty for a directory). #/
+    var contents : array<array<uint8, 0>, 0>
+    /# Their modes. #/
+    var modes : array<int64, 0>
+
+    /# Empty. #/
+    fn init() var {
+        self.names = []
+        self.contents = []
+        self.modes = []
+    }
+}
+
+/#
+The files `names` (relative paths, `/`-separated) placed under the absolute directory
+`root` of the image, with every directory that leads to them (0755), sorted in code-point
+order.
+@param root      The directory of the image (`/opt/koloq`).
+@param names     The files, relative to it.
+@param contents  Their bytes.
+@param modes     Their modes.
+@returns         The layer's entries.
+#/
+export fn rooted(root : string, names : array<string, 0>, contents : array<array<uint8, 0>, 0>, modes : array<int64, 0>) -> LayerFiles {
+    var base : string = root
+    while base.starts_with("/") {
+        base = base.substring(1, base.len())
+    }
+    while base.ends_with("/") {
+        base = base.substring(0, base.len() - 1)
+    }
+    var paths : array<string, 0> = []
+    var dirs : array<string, 0> = []
+    for var n in names {
+        var full : string = n
+        if base.len() > 0 {
+            full = base + "/" + n
+        }
+        paths.append(full)
+        var parts : array<string> = full.split("/")
+        var prefix : string = ""
+        var i : int32 = 0
+        while i + 1 < parts.len() {
+            prefix = prefix + parts[i] + "/"
+            if not dirs.contains(prefix) {
+                dirs.append(prefix)
+            }
+            i = i + 1
+        }
+    }
+    var all : array<string, 0> = []
+    for var d in dirs {
+        all.append(d)
+    }
+    for var p in paths {
+        all.append(p)
+    }
+    var out : LayerFiles = LayerFiles()
+    for var name in kqtc.pkg.util.sorted_strings(all) {
+        out.names.append(name)
+        if name.ends_with("/") {
+            out.contents.append([])
+            out.modes.append(493)
+        } else {
+            var k : int32 = 0
+            while paths[k] != name {
+                k = k + 1
+            }
+            out.contents.append(contents[k])
+            out.modes.append(modes[k])
+        }
+    }
+    return out
+}
+
+/# What the image runs, and the configuration it carries. #/
+export class ImageConfig {
+    /# The command run (`Entrypoint`). #/
+    var entrypoint : array<string, 0>
+    /# Its environment, `NAME=VALUE`: the base's, then these, a name given again replacing it. #/
+    var env : array<string, 0>
+    /# The labels' keys, in order. #/
+    var label_keys : array<string, 0>
+    /# Their values. #/
+    var label_values : array<string, 0>
+    /# The working directory. #/
+    var working_dir : string
+    /# What the history entry of the added layer says. #/
+    var comment : string
+
+    /# Empty. #/
+    fn init() var {
+        self.entrypoint = []
+        self.env = []
+        self.label_keys = []
+        self.label_values = []
+        self.working_dir = "/"
+        self.comment = ""
+    }
+
+    /# Adds a label. @param key The key. @param value The value. #/
+    fn label(key : string, value : string) var {
+        self.label_keys.append(key)
+        self.label_values.append(value)
+    }
+}
+
+/# The image written: its manifest and configuration digests, and the archive. #/
+export class Written {
+    /# The manifest's digest. #/
+    var manifest : string
+    /# The configuration's digest: the image's id for Docker and Podman. #/
+    var config : string
+    /# The archive's size in bytes. #/
+    var size : int64
+
+    /# Empty. #/
+    fn init() var {
+        self.manifest = ""
+        self.config = ""
+        self.size = 0
+    }
+}
+
+/# `env` after `added`: a name given again keeps its place and takes the new value. #/
+fn _merged_env(env : array<string, 0>, added : array<string, 0>) -> array<string, 0> {
+    var out : array<string, 0> = []
+    for var e in env {
+        out.append(e)
+    }
+    for var a in added {
+        var eq : int32 = a.find("=")
+        var name : string = a
+        if eq >= 0 {
+            name = a.substring(0, eq)
+        }
+        var replaced : bool = false
+        var i : int32 = 0
+        while i < out.len() {
+            if out[i] == name or out[i].starts_with(name + "=") {
+                out[i] = a
+                replaced = true
+                break
+            }
+            i = i + 1
+        }
+        if not replaced {
+            out.append(a)
+        }
+    }
+    return out
+}
+
+fn _string_array(items : array<string, 0>) -> encoding.json.JsonValue {
+    var a : encoding.json.JsonValue = encoding.json.json_array()
+    for var s in items {
+        a.push(encoding.json.json_string(s))
+    }
+    return a
+}
+
+/#
+The name Docker gives `reference` (`zlog:1.4.0`): with no registry, Docker Hub's
+`docker.io/library/` (one component) or `docker.io/`.
+#/
+export fn full_name(reference : string) -> string {
+    var slash : int32 = reference.find("/")
+    if slash < 0 {
+        return "docker.io/library/" + reference
+    }
+    var first : string = reference.substring(0, slash)
+    if first.contains(".") or first.contains(":") or first == "localhost" {
+        return reference
+    }
+    return "docker.io/" + reference
+}
+
+/#
+Checks `reference`, the name and tag the image is loaded as: `<repository>:<tag>`, the
+repository in lowercase.
+@param reference  The name.
+@throws kqtc.pkg.errors.CliException  A name without a tag, or not a repository name.
+#/
+export fn check_reference(reference : string) {
+    var colon : int32 = -1
+    var i : int32 = reference.len() - 1
+    while i >= 0 {
+        val c : string = reference.substring(i, i + 1)
+        if c == "/" {
+            break
+        }
+        if c == ":" {
+            colon = i
+            break
+        }
+        i = i - 1
+    }
+    if colon <= 0 {
+        kqtc.pkg.errors.cli_error("image: --tag {reference}: <name>:<tag> (zlog:1.4.0)", "")
+    }
+    var repository : string = reference.substring(0, colon)
+    val slash : int32 = repository.find("/")
+    if slash > 0 {
+        val first : string = repository.substring(0, slash)
+        if first.contains(".") or first.contains(":") or first == "localhost" {
+            repository = repository.substring(slash + 1, repository.len())
+        }
+    }
+    if not kqtc.pkg.oci.is_repository(repository) or not kqtc.pkg.oci.is_tag(reference.substring(colon + 1, reference.len())) {
+        kqtc.pkg.errors.cli_error("image: --tag {reference}: a repository in lowercase letters, digits and . _ - /, then :<tag>", "")
+    }
+}
+
+/#
+Writes the image: `base`'s layers as they are, then the layer of `files`, under the
+configuration `c`, into the archive `out` -- an OCI image layout (`oci-layout`,
+`index.json`, `blobs/sha256/`) with Docker's `manifest.json` beside it, so that
+`docker load` and `podman load` read it, as `reference`.
+@param base       The base image.
+@param p          The platform.
+@param files      The added layer's entries.
+@param c          The configuration.
+@param reference  The name and tag (`zlog:1.4.0`).
+@param out        The archive to write, through a temporary file.
+@returns          What was written.
+#/
+export fn write_image(base : Base, p : Platform, files : LayerFiles, c : ImageConfig, reference : string, out : string) -> Written {
+    val layer_tar : array<uint8, 0> = kqtc.pkg.kqp.tar(files.names, files.contents, files.modes)
+    val diff_id : string = kqtc.pkg.oci.digest_of(layer_tar)
+    val layer : array<uint8, 0> = kqtc.pkg.kqp.gzip_fixed(layer_tar)
+    val layer_digest : string = kqtc.pkg.oci.digest_of(layer)
+
+    var inner : encoding.json.JsonValue = encoding.json.json_object()
+    inner.set("Env", _string_array(_merged_env(base.env, c.env)))
+    inner.set("Entrypoint", _string_array(c.entrypoint))
+    inner.set("WorkingDir", encoding.json.json_string(c.working_dir))
+    var labels : encoding.json.JsonValue = encoding.json.json_object()
+    var k : int32 = 0
+    while k < c.label_keys.len() {
+        labels.set(c.label_keys[k], encoding.json.json_string(c.label_values[k]))
+        k = k + 1
+    }
+    inner.set("Labels", labels)
+    var diff_ids : array<string, 0> = []
+    for var d in base.diff_ids {
+        diff_ids.append(d)
+    }
+    diff_ids.append(diff_id)
+    var rootfs : encoding.json.JsonValue = encoding.json.json_object()
+    rootfs.set("type", encoding.json.json_string("layers"))
+    rootfs.set("diff_ids", _string_array(diff_ids))
+    var history : encoding.json.JsonValue = encoding.json.json_array()
+    var h : int32 = 0
+    while h < base.history.len() {
+        history.push(base.history[h])
+        h = h + 1
+    }
+    var added : encoding.json.JsonValue = encoding.json.json_object()
+    added.set("created_by", encoding.json.json_string("kqapp image"))
+    added.set("comment", encoding.json.json_string(c.comment))
+    history.push(added)
+    var config : encoding.json.JsonValue = encoding.json.json_object()
+    config.set("architecture", encoding.json.json_string(p.architecture))
+    config.set("os", encoding.json.json_string(p.os))
+    config.set("config", inner)
+    config.set("rootfs", rootfs)
+    config.set("history", history)
+    val config_bytes : array<uint8, 0> = encoding.json.stringify(config).encode_utf8()
+    val config_digest : string = kqtc.pkg.oci.digest_of(config_bytes)
+
+    var layers : encoding.json.JsonValue = encoding.json.json_array()
+    for var d in base.layers {
+        var media : string = d.media_type
+        if media == _DOCKER_LAYER {
+            media = MEDIA_LAYER
+        }
+        layers.push(kqtc.pkg.oci.Descriptor(media, d.digest, d.size).to_json())
+    }
+    layers.push(kqtc.pkg.oci.Descriptor(MEDIA_LAYER, layer_digest, cast<int64>(layer.len())).to_json())
+    var manifest : encoding.json.JsonValue = encoding.json.json_object()
+    manifest.set("schemaVersion", encoding.json.json_int(2))
+    manifest.set("mediaType", encoding.json.json_string(kqtc.pkg.oci.MEDIA_MANIFEST))
+    manifest.set("config", kqtc.pkg.oci.Descriptor(MEDIA_CONFIG, config_digest, cast<int64>(config_bytes.len())).to_json())
+    manifest.set("layers", layers)
+    var notes : encoding.json.JsonValue = encoding.json.json_object()
+    if base.name.len() > 0 {
+        notes.set(ANNOTATION_BASE_NAME, encoding.json.json_string(base.name))
+    }
+    notes.set(ANNOTATION_BASE_DIGEST, encoding.json.json_string(base.digest))
+    manifest.set("annotations", notes)
+    val manifest_bytes : array<uint8, 0> = encoding.json.stringify(manifest).encode_utf8()
+    val manifest_digest : string = kqtc.pkg.oci.digest_of(manifest_bytes)
+
+    var i : int32 = reference.len() - 1
+    while i >= 0 and reference.substring(i, i + 1) != ":" {
+        i = i - 1
+    }
+    val tag : string = reference.substring(i + 1, reference.len())
+    var entry : kqtc.pkg.oci.Descriptor = kqtc.pkg.oci.Descriptor(kqtc.pkg.oci.MEDIA_MANIFEST, manifest_digest, cast<int64>(manifest_bytes.len()))
+    entry.annotate(ANNOTATION_IMAGE_NAME, full_name(reference))
+    entry.annotate(kqtc.pkg.oci.ANNOTATION_REF_NAME, tag)
+    var entries : encoding.json.JsonValue = encoding.json.json_array()
+    entries.push(entry.to_json())
+    var index : encoding.json.JsonValue = encoding.json.json_object()
+    index.set("schemaVersion", encoding.json.json_int(2))
+    index.set("mediaType", encoding.json.json_string(kqtc.pkg.oci.MEDIA_INDEX))
+    index.set("manifests", entries)
+
+    // Docker's own manifest, which every `docker load` reads.
+    var layer_paths : array<string, 0> = []
+    for var d in base.layers {
+        layer_paths.append(_blob_name(d.digest))
+    }
+    layer_paths.append(_blob_name(layer_digest))
+    var docker : encoding.json.JsonValue = encoding.json.json_object()
+    docker.set("Config", encoding.json.json_string(_blob_name(config_digest)))
+    docker.set("RepoTags", _string_array([reference]))
+    docker.set("Layers", _string_array(layer_paths))
+    var docker_list : encoding.json.JsonValue = encoding.json.json_array()
+    docker_list.push(docker)
+
+    var blob_names : array<string, 0> = []
+    var blob_contents : array<array<uint8, 0>, 0> = []
+    var k2 : int32 = 0
+    while k2 < base.layers.len() {
+        _add_blob(blob_names, blob_contents, base.layers[k2].digest, io.file.read_bytes(base.files[k2]))
+        k2 = k2 + 1
+    }
+    _add_blob(blob_names, blob_contents, layer_digest, layer)
+    _add_blob(blob_names, blob_contents, config_digest, config_bytes)
+    _add_blob(blob_names, blob_contents, manifest_digest, manifest_bytes)
+
+    var names : array<string, 0> = ["blobs/", "blobs/sha256/"]
+    var contents : array<array<uint8, 0>, 0> = [[], []]
+    var modes : array<int64, 0> = [493, 493]
+    for var n in kqtc.pkg.util.sorted_strings(blob_names) {
+        var j : int32 = 0
+        while blob_names[j] != n {
+            j = j + 1
+        }
+        names.append(n)
+        contents.append(blob_contents[j])
+        modes.append(420)
+    }
+    names.append("index.json")
+    contents.append(encoding.json.stringify(index).encode_utf8())
+    modes.append(420)
+    names.append("manifest.json")
+    contents.append(encoding.json.stringify(docker_list).encode_utf8())
+    modes.append(420)
+    names.append("oci-layout")
+    contents.append(_LAYOUT_FILE.encode_utf8())
+    modes.append(420)
+    val archive : array<uint8, 0> = kqtc.pkg.kqp.tar(names, contents, modes)
+    fs.write_bytes_atomic(out, archive)
+    var w : Written = Written()
+    w.manifest = manifest_digest
+    w.config = config_digest
+    w.size = cast<int64>(archive.len())
+    return w
+}
+
+fn _blob_name(digest : string) -> string {
+    return "blobs/sha256/" + digest.substring(7, digest.len())
+}
+
+/# Adds the blob `digest` once: a base may hold the same layer twice. #/
+fn _add_blob(var names : array<string, 0>, var contents : array<array<uint8, 0>, 0>, digest : string, data : array<uint8, 0>) {
+    val name : string = _blob_name(digest)
+    if names.contains(name) {
+        return
+    }
+    names.append(name)
+    contents.append(data)
+}

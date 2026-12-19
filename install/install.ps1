@@ -7,6 +7,7 @@
 #   & ([scriptblock]::Create((irm https://koloq.org/install.ps1))) -Version b18 -Runtime
 #   install.ps1 [-Version <b<N>|latest> | -Pre] [-Runtime] [-NoUse] [-NoModifyPath] [-From <dir>] [-Force]
 #               [-Skills | -NoSkills]
+#   install.ps1 -App <source> [-Signer ed25519:<hex> | -Checksum sha256:<hex>] [-Version ...]
 #   install.ps1 -Use <version> | -List | -Uninstall <version>
 #
 # What it does:
@@ -30,6 +31,16 @@
 #      outside it; -Skills links them anyway, -NoSkills never.
 # A toolchain needs no variable: its VM finds its files from its own path, junctions resolved.
 #
+# -App <source> installs an application on a machine without Koloq: Koloq Runtime as with
+# -Runtime (steps 1 to 4), then its kqapp installs the application -- `kqapp install <source>`,
+# <source> anything kqapp takes: a .kqp file, an https:// or ssh:// URL, a delivery folder, a
+# GitHub release, a package of the index -- with -Signer or -Checksum given to it (a URL needs
+# one: an application runs code on this machine). The application's command goes into
+# ~\.koloq\bin (or $env:KOLOQ_INSTALL_ROOT\bin), where the runtime's kqapp then updates it
+# (kqapp update), takes it back to the version before (kqapp rollback) or removes it. An
+# application that names its own Koloq Runtime (koloq pack --runtime) gets that one, which
+# kqapp installs into ~\.koloq\runtimes.
+#
 # -Use <version> points ~\.koloq\toolchain, and the skills that come from an installed
 # version, at an installed version; -List shows the installed builds; -Uninstall <version>
 # removes one (and the junction when it was the one in use; the skills that came from it then
@@ -50,6 +61,9 @@ param(
     [string]$Version = $(if ($env:KOLOQ_VERSION) { $env:KOLOQ_VERSION } else { 'latest' }),
     [switch]$Pre,
     [switch]$Runtime,
+    [string]$App = '',
+    [string]$Signer = '',
+    [string]$Checksum = '',
     [switch]$NoUse,
     [switch]$NoModifyPath,
     [string]$From = '',
@@ -77,6 +91,11 @@ $PathDirs = @((Join-Path $Link 'bin'), $Bin)
 
 function Say([string]$m) { Write-Host "koloq: $m" }
 function Fail([string]$m) { throw "koloq install: error: $m" }
+
+# -App installs Koloq Runtime first: its kqapp installs the application.
+if ($App) { $Runtime = [switch]$true }
+if (($Signer -or $Checksum) -and -not $App) { Fail '-Signer and -Checksum go with -App' }
+if ($Signer -and $Checksum) { Fail '-Signer or -Checksum, not both' }
 
 function Get-CurrentVersion {
     if (Test-Path -LiteralPath $CurrentFile) { (Get-Content -LiteralPath $CurrentFile -TotalCount 1).Trim() } else { '' }
@@ -466,6 +485,20 @@ try {
             Say 'KOLOQ_HOME is set: no file written outside it, the skills for coding agents are not linked (-Skills links them into ~\.claude\skills and ~\.agents\skills)'
         }
         Add-ToPath
+    }
+
+    # -App: the runtime's kqapp installs the application; its command goes into the root's bin.
+    if ($App) {
+        $root = if ($env:KOLOQ_INSTALL_ROOT) { $env:KOLOQ_INSTALL_ROOT } else { $HomeDir }
+        $appArgs = @('install', $App, '--root', $root)
+        if ($Signer) { $appArgs += @('--signer', $Signer) }
+        if ($Checksum) { $appArgs += @('--checksum', $Checksum) }
+        # kqapp finds the runtime's kqvm on PATH: the one just installed, first.
+        $savedPath = $env:PATH
+        $env:PATH = "$(Join-Path $dest 'bin');$env:PATH"
+        try { & (Join-Path $dest 'bin\kqapp.exe') @appArgs } finally { $env:PATH = $savedPath }
+        if ($LASTEXITCODE -ne 0) { Fail "kqapp could not install $App (the runtime stays installed: $(Join-Path $dest 'bin\kqapp.exe') install retries it)" }
+        Say "$App installed: its command is in $(Join-Path $root 'bin')"
     }
 } finally {
     Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue

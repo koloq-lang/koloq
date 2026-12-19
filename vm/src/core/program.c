@@ -737,6 +737,9 @@ kqvm_load_status_t kqvm_load_kqx_bytes(kqvm_program_t* prog, const uint8_t* data
                             h.bss_size, dynlib_size, kqvm_frozen_region_size(), heap_size, stack_size);
     if (st != KQVM_LOAD_OK) {
         kqvm_program_destroy(prog);
+        if (st == KQVM_LOAD_ERR_OUT_OF_MEMORY) {
+            prog->refused_heap = heap_size; /* the message says which heap the machine refused */
+        }
         return st;
     }
     if (dynlib_size > 0) {

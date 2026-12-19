@@ -222,8 +222,14 @@ root's `[patch]` (in a workspace, the workspace root's) applies.
 
 1. `[native]`: the C libraries the package uses through `lang.ffi` (language
    specification, chapter 13). `lib = ">=1.2"` or `lib = { version = ">=1.2" }` requires a
-   version range; `lib = {}` requires presence only. Another key in the table is an error. `build` warns, `env doctor` fails, when one is missing (6.11,
-   6.19).
+   version range; `lib = {}` requires presence only. `system` names, for each package
+   manager, the system package that brings the library: `sqlite3 = { version = ">=3.40",
+   system = { apt = "libsqlite3-0", dnf = "sqlite-libs", brew = "sqlite", winget = "…" } }`;
+   the managers are `apt`, `dnf`, `brew` and `winget`, each name one word (another manager:
+   `[native].z.system: unknown manager pacman (one of apt, brew, dnf, winget)`). `kqapp`
+   gives, or runs, the command that installs a missing library with them (`kqapp` 3.8).
+   Another key in the table is an error. `build` warns, `env doctor` fails, when one is
+   missing (6.11, 6.19).
 2. `[resources]`: the files the program reads at run time. `dir` (default `"resources"`,
    inside the package; `""` for none), `include` (default `["**"]`) and `exclude`
    (default `[]`), with gitignore-style patterns. Without the table, a `resources/`

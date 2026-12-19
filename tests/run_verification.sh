@@ -319,7 +319,7 @@ elif due c; then
         ko=$((ko+1)); echo "  KO: the native ids table: run vm/tools/gen_native_ids.sh"
     fi
     if [ "$HAVE_ASAN" = 1 ]; then
-        echo "C tests ok=$ok ko=$ko            (expected: ok=40 ko=0)"
+        echo "C tests ok=$ok ko=$ko            (expected: ok=41 ko=0)"
     else
         echo "asan: $ASAN_SKIP: test_vm_gc_asan, test_vm_objects_asan"
         echo "C tests ok=$ok ko=$ko            (expected: ok=38 ko=0, the two ASan tests skipped)"
