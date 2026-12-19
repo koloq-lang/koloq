@@ -210,12 +210,6 @@ static int kqvm_cpu_blocking_run_det(kqvm_cpu_t* cpu, int has_reply, size_t repl
     return 1;
 }
 
-/* Sentinel `await_reply_delta` value meaning "this blocking call had no
- * reply" (a void-returning native like `sys_sleep`) -- `await_reply_delta`
- * is otherwise always a real, small stack offset, so this reuses the
- * field rather than adding a dedicated flag to kqvm_actor_t.
- */
-#define KQVM_BLOCKING_NO_REPLY ((size_t)-1)
 
 
 int kqvm_cpu_blocking_resume(kqvm_cpu_t* cpu, uint32_t native_id) {

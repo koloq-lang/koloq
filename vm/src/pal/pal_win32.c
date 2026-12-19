@@ -872,6 +872,19 @@ int pal_socket_connect(pal_socket_t sock, int family, const char* addr, uint16_t
     return 0;
 }
 
+int pal_socket_connect_finish(pal_socket_t sock) {
+    int err = 0;
+    int len = (int)sizeof(err);
+    if (getsockopt((SOCKET)sock, SOL_SOCKET, SO_ERROR, (char*)&err, &len) != 0) {
+        return 0;
+    }
+    if (err != 0) {
+        SetLastError((DWORD)err);
+        return 0;
+    }
+    return 1;
+}
+
 static int pal_win32_io_len(size_t len) {
     return (len > 0x7FFFFFFF) ? 0x7FFFFFFF : (int)len;
 }

@@ -357,6 +357,8 @@ void kqvm_net_socket_drop(int64_t handle);
 /* Whether the socket is non-blocking now (set_blocking(false)): its TLS session's calls then run
  * in the actor's thread and do not wait. */
 int kqvm_net_socket_nonblocking(int64_t handle);
+/* The socket's time limit for a call that waits (set_timeout), in milliseconds; 0: none. */
+int64_t kqvm_net_socket_timeout_ms(int64_t handle);
 /* A TLS session owns its socket (gc.h, finalisers): one owner more, one fewer (the socket closed at the last). */
 void kqvm_net_socket_retain(int64_t handle);
 void kqvm_net_socket_release(int64_t handle);

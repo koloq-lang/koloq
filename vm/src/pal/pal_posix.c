@@ -780,6 +780,19 @@ int pal_socket_connect(pal_socket_t sock, int family, const char* addr, uint16_t
            connect(sock, (struct sockaddr*)&sa, sa_len) == 0;
 }
 
+int pal_socket_connect_finish(pal_socket_t sock) {
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &err, &len) != 0) {
+        return 0;
+    }
+    if (err != 0) {
+        errno = err;
+        return 0;
+    }
+    return 1;
+}
+
 long pal_socket_send(pal_socket_t sock, const void* data, size_t len) {
     ssize_t n = send(sock, data, len, 0);
     return (n < 0) ? -1 : (long)n;

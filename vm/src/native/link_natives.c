@@ -62,7 +62,7 @@ static int kqvm_link_take(int64_t handle, int tls, kqvm_link_conn_t* out) {
     out->tls = NULL;
 #if KQVM_ENABLE_NET_TLS && KQVM_ENABLE_CRYPTO
     if (tls) {
-        return kqvm_tls_session_take(handle, &out->tls, &out->fd);
+        return kqvm_tls_session_take(handle, &out->tls, &out->fd);   /* the link sets its mode */
     }
 #else
     if (tls) {
@@ -74,6 +74,9 @@ static int kqvm_link_take(int64_t handle, int tls, kqvm_link_conn_t* out) {
         return 0;
     }
     kqvm_net_socket_drop(handle);   /* emptied, not closed: the link holds it */
+    /* A plain lane reads and writes blocking; the table may have left the socket non-blocking
+     * in the system, for the reactor. */
+    (void)pal_socket_set_blocking(fd, 1);
     out->fd = fd;
     return 1;
 }

@@ -747,6 +747,9 @@ int pal_socket_bind(pal_socket_t sock, int family, const char* addr, uint16_t po
 int pal_socket_listen(pal_socket_t sock, int backlog);
 pal_socket_t pal_socket_accept(pal_socket_t sock);
 int pal_socket_connect(pal_socket_t sock, int family, const char* addr, uint16_t port);
+/* After a connect on a non-blocking socket that failed with PAL_OSERR_EINPROGRESS and then
+ * became writable: 1 connected, or 0 with the connection's own cause (pal_os_error_take). */
+int pal_socket_connect_finish(pal_socket_t sock);
 
 /* Byte counts, 0 for end of stream (receive), -1 on failure. */
 long pal_socket_send(pal_socket_t sock, const void* data, size_t len);

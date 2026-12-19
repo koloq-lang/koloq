@@ -177,6 +177,7 @@ set(KQVM_CORE_SOURCES
   src/core/debuginfo.c
   src/core/deepcopy.c
   src/core/runtime.c
+  src/core/io_reactor.c
   src/core/rt_values.c
   src/core/rt_objects.c
   src/core/rt_actors.c
