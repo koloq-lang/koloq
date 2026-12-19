@@ -2163,6 +2163,7 @@ pal_thread_t* pal_thread_create(void (*entry)(void* arg), void* arg) {
     if (rc != 0) {
         free(trampoline_args);
         free(thread);
+        errno = rc;   /* the system's reason (EAGAIN, ENOMEM), for the caller's message */
         return NULL;
     }
     return thread;
