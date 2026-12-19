@@ -815,8 +815,8 @@ static int kqvm_run(int argc, char** argv) {
         if (reason != NULL) {
             fprintf(stderr,
                     "kqvm: error[KQVM-E307]: failed to start the actor scheduler: the system refused a thread "
-                    "(%s, not enough memory or address space for %zu workers) -- use a smaller --heap-size, "
-                    "or fewer threads (--workers N)\n",
+                    "(%s, with %zu workers): give a smaller heap or fewer threads "
+                    "(--heap-size or KOLOQ_VM_HEAP_SIZE; --workers N)\n",
                     reason, worker_count);
         } else {
             fprintf(stderr, "kqvm: error[KQVM-E307]: failed to start the actor scheduler\n");

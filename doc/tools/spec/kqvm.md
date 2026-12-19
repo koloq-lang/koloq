@@ -343,7 +343,7 @@ The program stops, with status 1: `kqvm: error[<code>]: <message>`.
 | `KQVM-E304` | another instruction's fault (§3 rule 5) | `fault at opcode <op> in <function> at word <w> (<file>)` | a defect: report it with the program |
 | `KQVM-E305` | an actor's fatal error | `fatal actor error (actor <n>): <what>` | as its message says; under `--host`, the actor stops alone (§1) |
 | `KQVM-E306` | the runtime configuration | `<file>:<line>: <what>` ([runtime-config.md](runtime-config.md)) | fix the file |
-| `KQVM-E307` | the actors' runtime does not start | `failed to start the actor scheduler: the system refused a thread (EAGAIN\|ENOMEM, …)` (or its timer manager, its restart scheduler, without the reason) | a smaller `--heap-size`, or fewer threads (`--workers N`): each thread reserves its stack and a malloc arena, which a limit on the address space (`ulimit -v`) can leave too little for |
+| `KQVM-E307` | the actors' runtime does not start | `failed to start the actor scheduler`; when the system refuses a thread, followed by `: the system refused a thread (EAGAIN or ENOMEM, with <n> workers): give a smaller heap or fewer threads (--heap-size or KOLOQ_VM_HEAP_SIZE; --workers N)` (the timer manager and restart scheduler: the first part alone) | a smaller `--heap-size`, or fewer threads (`--workers N`): each thread reserves its stack and a malloc arena, which a limit on the address space (`ulimit -v`) can leave too little for |
 | `KQVM-E308` | the stack cannot hold the first frame | `the stack is too small for a frame` | `--stack-size` |
 
 The exceptions a program raises -- `ActorException`, `TypeCastException`,
