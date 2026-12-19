@@ -18,7 +18,9 @@ client then asks it, as a supervisor and Prometheus would.
    `200` once it is.
 5. **Liveness**: `set_live(false, ...)` turns `/livez` to `503`, for a supervisor to restart the
    service.
-6. **The text format**: `/metrics` answers what Prometheus scrapes, with its content type.
+6. **The VM's metrics**: `metrics.register_vm()` adds the heaps, collections, actors and
+   mailboxes of `lang.vm`, read again at each scrape.
+7. **The text format**: `/metrics` answers what Prometheus scrapes, with its content type.
 
 The latency buckets depend on the machine: some counts may differ from one run to the next.
 

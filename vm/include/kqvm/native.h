@@ -163,7 +163,7 @@ int kqvm_native_dispatch_vm(kqvm_cpu_t* cpu, uint32_t native_id);
 /* `metrics`: the counters, gauges and histograms of the process, and its health
  * (src/native/metrics_natives.c) */
 #define KQVM_NATIVE_ID_METRICS_MIN 0x2001u
-#define KQVM_NATIVE_ID_METRICS_MAX 0x2009u
+#define KQVM_NATIVE_ID_METRICS_MAX 0x200Au
 int kqvm_native_dispatch_metrics(kqvm_cpu_t* cpu, uint32_t native_id);
 /* For the natives that read a resource themselves (`datetime`'s tzdata.dat): whether a host is
  * attached, and up to `length` bytes of a file of a package from `offset` -- the count, -1

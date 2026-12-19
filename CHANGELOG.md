@@ -23,7 +23,8 @@ What the next published build brings, gathered here until it is cut.
   a module `val` is updated by every actor without a message and without losing an update.
   `metrics.health` says whether the program is alive and ready (`set_live`, `set_ready`), and
   `mount(server, prefix)` serves `/livez`, `/readyz` and `/metrics` on a `net.http.Server`.
-  New natives `0x2001`-`0x2009`, class `service`; guide chapter 145, demo `metrics`.
+  `metrics.register_vm()` adds the VM's metrics of `lang.vm`, read again at each `text()`.
+  New natives `0x2001`-`0x200A`, class `service`; guide chapter 145, demo `metrics`.
 
 - **A heap the machine cannot reserve is named, with the way out**: `KQVM-E010` now says
   `this machine cannot reserve a heap of 2G: give a smaller one`, with the option and the

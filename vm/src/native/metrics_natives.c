@@ -1,6 +1,6 @@
 /* Copyright (c) 2026 Koloq contributors
  * SPDX-License-Identifier: MIT OR Apache-2.0 */
-/* `metrics` (0x2001-0x2009): the counters, gauges and histograms of the process, and its
+/* `metrics` (0x2001-0x200A): the counters, gauges and histograms of the process, and its
  * health. They live here, outside every heap, so that each actor updates the same series: a
  * Koloq handle is only the number of a family or of a series, plain data an actor may hold
  * in a module `val` or receive in a message. One lock guards the whole store; an update holds
@@ -25,6 +25,7 @@
 #define KQVM_NATIVE_ID_METRICS_TEXT 0x2007u
 #define KQVM_NATIVE_ID_HEALTH_SET 0x2008u
 #define KQVM_NATIVE_ID_HEALTH_REPORT 0x2009u
+#define KQVM_NATIVE_ID_METRICS_FIND 0x200Au
 
 /* The kinds, as metrics.kq numbers them. */
 #define KQVM_METRIC_COUNTER 0
@@ -520,6 +521,28 @@ static int kqvm_native_metrics_series(kqvm_cpu_t* cpu) {
     return 1;
 }
 
+/* metrics_find(name: string) -> int64: the family `name`, -1 when none was registered; makes
+ * nothing. */
+static int kqvm_native_metrics_find(kqvm_cpu_t* cpu) {
+    size_t d0;
+    kqvm_val_t name_v = kqvm_native_read_stack(cpu, 0, &d0);
+    int64_t result = -1;
+    char* name = kqvm_metrics_copy_string(cpu, name_v.as.u64);
+    if (name != NULL) {
+        pal_mutex_t* m = kqvm_metrics_lock();
+        for (uint32_t i = 0; i < g_family_count; i++) {
+            if (strcmp(g_families[i].name, name) == 0) {
+                result = (int64_t)i;
+                break;
+            }
+        }
+        pal_mutex_unlock(m);
+    }
+    pal_free(name);
+    kqvm_metrics_write_i64(cpu, d0, result);
+    return 1;
+}
+
 /* The series `id` under the lock, NULL for a number no series has. */
 static kqvm_metric_series_t* kqvm_metrics_series_at(int64_t id) {
     if (id < 0 || (uint64_t)id >= g_series_count) {
@@ -673,6 +696,7 @@ int kqvm_native_dispatch_metrics(kqvm_cpu_t* cpu, uint32_t native_id) {
         case KQVM_NATIVE_ID_METRICS_TEXT: return kqvm_native_metrics_text(cpu);
         case KQVM_NATIVE_ID_HEALTH_SET: return kqvm_native_health_set(cpu);
         case KQVM_NATIVE_ID_HEALTH_REPORT: return kqvm_native_health_report(cpu);
+        case KQVM_NATIVE_ID_METRICS_FIND: return kqvm_native_metrics_find(cpu);
         default:
             cpu->fault_opcode = KQVM_OP_CALLN;
             cpu->status = KQVM_STATUS_FAULTED;

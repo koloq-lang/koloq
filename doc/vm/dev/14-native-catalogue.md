@@ -43,7 +43,7 @@
 0x0901–0x0907  os
 0x0A01–0x0A1D  fs  (of which 0x0A13–0x0A16: fs.watch)
 0x1F01–0x1F02  lang.vm
-0x2001–0x2009  metrics, metrics.health
+0x2001–0x200A  metrics, metrics.health
 ```
 
 Holes in a range, refused by the module's `switch`: `math` `0x0010`, `io`
@@ -1235,7 +1235,7 @@ Range `0x1F01`–`0x1F02`, `src/native/vm_natives.c`. Reads only; class `process
   (`released_stats`): `gc_count` and `gc_time_total` never go down.
 ## 14.31 `metrics`
 
-Range `0x2001`–`0x2009`, `src/native/metrics_natives.c`. Class `service` of the mask
+Range `0x2001`–`0x200A`, `src/native/metrics_natives.c`. Class `service` of the mask
 (`kqvm.md` 7.1), as `log`. The store of the whole process: the families (a name, a kind, its
 help, its label names, a histogram's bounds) and their series (the label values and the
 value). It lives outside every heap, so that every actor updates the same series: Koloq
@@ -1255,6 +1255,7 @@ whole store. Nothing is freed before the process ends: the store holds 4096 fami
 | `0x2007` | `METRICS_TEXT` | `() -> string`: every family in the text exposition format 0.0.4 |
 | `0x2008` | `HEALTH_SET` | `(probe, component, ok, reason)`: probe 0 readiness, 1 liveness; the last state set holds |
 | `0x2009` | `HEALTH_REPORT` | `(probe) -> string`: one line per component, `1`/`0`, tab, component, tab, reason |
+| `0x200A` | `METRICS_FIND` | `(name) -> int64`: the family `name`, `-1` when none; makes nothing (`text()` asks whether `register_vm` was called) |
 
 - The names, label names and bounds are checked by `metrics.kq` before they come here; the C
   side trusts them. A series number no series has is ignored.

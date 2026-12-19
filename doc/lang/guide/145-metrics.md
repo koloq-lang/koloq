@@ -115,6 +115,17 @@ val exposition : string = metrics.text()
 io.println("{exposition.len() > 0}")
 ```
 
+**The VM's metrics.** `metrics.register_vm()` adds those of [`lang.vm`](144-lang.vm.md), read
+again at each `text()`: `koloq_vm_heap_size_bytes` and `koloq_vm_heap_used_bytes`,
+`koloq_vm_gc_total`, `koloq_vm_gc_seconds_total` and `koloq_vm_gc_pause_max_seconds`,
+`koloq_vm_actors`, `koloq_vm_heaps_held`, `koloq_vm_mailbox_messages` and
+`koloq_vm_mailbox_max_messages`. Called again, it changes nothing.
+
+```koloq
+metrics.register_vm()
+io.println("{metrics.text().contains("koloq_vm_heap_used_bytes")}")   // true
+```
+
 Over HTTP, it is answered with `Content-Type: metrics.CONTENT_TYPE`
 (`text/plain; version=0.0.4; charset=utf-8`). `metrics.health.mount` (145.6) does that.
 
@@ -189,8 +200,8 @@ readinessProbe: { httpGet: { path: /readyz, port: 8080 } }
 ## Example Demonstrator
 
 A fully runnable program, built and run with `koloq run`, demonstrates this module end to
-end: an HTTP server that counts and times its requests, says when it is ready, and is probed
-by its own client.
+end: an HTTP server that counts and times its requests, adds the VM's metrics, says when it is
+ready, and is probed by its own client.
 
 - [`src/main.kq`](../demo/metrics/src/main.kq)
 - [`README.md`](../demo/metrics/README.md)
