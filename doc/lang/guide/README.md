@@ -182,7 +182,7 @@ comments (see [Appendix F](appendix-f-koloq-doc.md)).
 96. [`log`](96-log.md)
 97. [`cli`](97-cli.md)
 98. [`term`](98-term.md)
-   — see also Part XXII: [`test.bench`](116-test.bench.md) (micro-benchmarks), [`shell`](120-shell.md) (interactive shell framework), [`tui`](121-tui.md) (terminal user interface)
+   — see also Part XXII: [`test.bench`](116-test.bench.md) (micro-benchmarks), [`shell`](120-shell.md) (interactive shell framework), [`tui`](121-tui.md) (terminal user interface), [`metrics`](145-metrics.md) (metrics and health probes)
 
 ### Part XXII — Standard Library: Extended Modules
 Additional standard modules, each imported explicitly. Grouped here rather than
@@ -229,6 +229,7 @@ renumbered into their thematic Parts above.
 140. [`kqp`](140-kqp.md) — a built package (`.kqp`) read from a program: its name and version, who signed it, the C libraries it needs (Tooling)
 141. [`net.link`](141-net.link.md) — the links of a node of a cluster: two connections given to the virtual machine, which holds them; only in `kqvm --host --node` (Networking)
 143. [`display`](143-display.md) — rich output (HTML, Markdown, images) rendered by a host such as a Jupyter notebook, plain text elsewhere (I/O)
+145. [`metrics`](145-metrics.md) — counters, gauges and histograms in the Prometheus text format, shared by every actor; the liveness and readiness probes, served over HTTP (`metrics.health`) (Tooling)
 
 ### Appendices
 - [Appendix A — Grammar](appendix-a-grammar.md)

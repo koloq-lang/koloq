@@ -9,6 +9,14 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **Metrics and health probes**: the new module `metrics` gives a program its counters,
+  gauges and histograms, with or without labels, and writes them in the Prometheus text
+  exposition format 0.0.4 (`metrics.text()`). Their values live in the VM, so a metric held in
+  a module `val` is updated by every actor without a message and without losing an update.
+  `metrics.health` says whether the program is alive and ready (`set_live`, `set_ready`), and
+  `mount(server, prefix)` serves `/livez`, `/readyz` and `/metrics` on a `net.http.Server`.
+  New natives `0x2001`-`0x2009`, class `service`; guide chapter 145, demo `metrics`.
+
 - **A heap the machine cannot reserve is named, with the way out**: `KQVM-E010` now says
   `this machine cannot reserve a heap of 2G: give a smaller one`, with the option and the
   variables that set it, instead of a bare `out of memory`. The appendix J of the guide

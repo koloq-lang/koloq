@@ -85,4 +85,4 @@ A complete, runnable demonstrator program is available in [`doc/lang/demo/displa
 
 ---
 
-Continue to the appendices, from [Appendix A](appendix-a-grammar.md).
+Continue to [`metrics`](145-metrics.md).

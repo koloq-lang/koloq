@@ -435,7 +435,7 @@ A mask refuses **classes of natives**, and natives more or fewer by number:
 | class | what its natives touch | its modules |
 |---|---|---|
 | `pure` (never refused) | nothing outside the process | text, collections, `math`, `crypto`, `hash`, `regex`, `compress`, `serialize`, `unicode`, `convert`, `lang.rtti`, `lang.reflect` but `set_global` |
-| `service` | what a host always grants | the time (`sys` time, sleep, time zones), `random`, `crypto`'s random bytes, `log` |
+| `service` | what a host always grants | the time (`sys` time, sleep, time zones), `random`, `crypto`'s random bytes, `log`, `metrics` and its health |
 | `system` | the system | `io` (the console and files), `fs`, `os` (arguments, the environment), `sys` (the machine), `process`, `os.signal`, `net`, `net.tls`, `term` |
 | `process` | the whole process | `os.exit`, `lang.dynlib`, `lang.ffi`, the collector's control (`lang.gc`), the administration of the actors (`lang.actor`'s registry, list, supervision, pools, an actor's image), `lang.actor.find`, `lang.reflect.set_global`, the host's log |
 
