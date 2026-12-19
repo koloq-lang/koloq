@@ -1,0 +1,161 @@
+program reactor_waits
+
+// Blocking calls of actors that wait on the network, many at once: each actor connects to the
+// listener of the program, then waits in recv until the program writes to its connection.
+// Then a receive with a time limit that passes, a send larger than the system's buffers, and
+// a receive whose peer closes. Every call blocks from the actor's view; none takes a thread
+// of its own while it waits.
+
+import io
+import time
+import net.addr
+import net.socket
+
+fn local(port : uint16) -> struct net.addr.SocketAddr {
+    var addr : struct net.addr.SocketAddr = {
+        ip: { text: "127.0.0.1", version: enum net.addr.IpVersion.V4 },
+        port: port
+    }
+    return addr
+}
+
+fn connect_to(port : uint16) -> net.socket.Socket {
+    var s : net.socket.Socket = net.socket.Socket.create(net.socket.AddressFamily.INET, net.socket.SocketType.STREAM)
+    s.connect(local(port))
+    return s
+}
+
+actor class Waiter extends Actor {
+    var sock : array<net.socket.Socket> = []
+
+    fn open(port : uint16) var -> bool {
+        self.sock.push(connect_to(port))
+        return true
+    }
+
+    fn take() var -> string {
+        return self.sock[0].recv_string(64)
+    }
+
+    fn timed(port : uint16) -> string {
+        var s : net.socket.Socket = connect_to(port)
+        s.set_timeout(time.Duration.from_millis(150))
+        val began : time.Instant = time.monotonic()
+        try {
+            _ = s.recv(16)
+            return "timed: returned"
+        } catch (e : net.socket.SocketException) {
+            val ms : int64 = began.elapsed().as_nanos() / 1000000
+            if ms >= 100 {
+                return "timed: SocketException after its limit"
+            }
+            return "timed: SocketException after {ms} ms"
+        }
+    }
+
+    fn drain(port : uint16) -> int64 {
+        var s : net.socket.Socket = connect_to(port)
+        var total : int64 = 0
+        while true {
+            var got : array<uint8> = s.recv(65536)
+            if got.len() == 0 {
+                break
+            }
+            total = total + got.len()
+        }
+        s.close()
+        return total
+    }
+
+    fn until_closed(port : uint16) -> string {
+        var s : net.socket.Socket = connect_to(port)
+        var got : array<uint8> = s.recv(16)
+        return "peer closed: {got.len()} bytes"
+    }
+}
+
+fn main() {
+    var server : net.socket.Socket = net.socket.Socket.create(net.socket.AddressFamily.INET, net.socket.SocketType.STREAM)
+    server.bind(local(cast<uint16>(0)))
+    server.listen(512)
+    val port : uint16 = server.local_port()
+
+    // 100 actors waiting at once (within the 128 connections a listener queues on macOS), each on its own connection.
+    val count : int64 = 100
+    var waiters : array<Waiter> = []
+    var opened : array<future<bool>> = []
+    var i : int64 = 0
+    while i < count {
+        val w : Waiter = spawn<Waiter>()
+        waiters.push(w)
+        var f : future<bool> = async w.open(port)
+        opened.push(f)
+        i = i + 1
+    }
+    for var f in opened {
+        val ok : bool = await f
+    }
+    var peers : array<net.socket.Socket> = []
+    i = 0
+    while i < count {
+        peers.push(server.accept())
+        i = i + 1
+    }
+    var taken : array<future<string>> = []
+    for var w in waiters {
+        var f : future<string> = async w.take()
+        taken.push(f)
+    }
+    for var p in peers {
+        _ = p.send_string("hello")
+    }
+    var right : int64 = 0
+    for var f in taken {
+        val text : string = await f
+        if text == "hello" {
+            right = right + 1
+        }
+    }
+    io.println("waiting actors served: {right} of {count}")
+    for var p in peers {
+        p.close()
+    }
+
+    // A receive whose time limit passes.
+    val t : Waiter = spawn<Waiter>()
+    var tf : future<string> = async t.timed(port)
+    var silent : net.socket.Socket = server.accept()
+    val timed : string = await tf
+    io.println(timed)
+    silent.close()
+
+    // A send larger than the buffers: the writer waits for room, the reader drains.
+    val d : Waiter = spawn<Waiter>()
+    var df : future<int64> = async d.drain(port)
+    var big : net.socket.Socket = server.accept()
+    var block : array<uint8> = []
+    var b : int64 = 0
+    while b < 65536 {
+        block.push(cast<uint8>(b % 251))
+        b = b + 1
+    }
+    var sent : int64 = 0
+    var round : int32 = 0
+    while round < 64 {
+        sent = sent + big.send(block)
+        round = round + 1
+    }
+    big.close()
+    val drained : int64 = await df
+    io.println("sent {sent}, drained {drained}")
+
+    // A receive whose peer closes.
+    val c : Waiter = spawn<Waiter>()
+    var cf : future<string> = async c.until_closed(port)
+    var closing : net.socket.Socket = server.accept()
+    time.sleep(time.Duration.from_millis(50))
+    closing.close()
+    val closed : string = await cf
+    io.println(closed)
+    server.close()
+}

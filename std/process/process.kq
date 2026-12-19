@@ -33,6 +33,13 @@ Deviations from the spec's literal draft:
   both pipes read until a deadline); past the delay the child is
   killed and reaped, and `ProcessTimeoutException` is thrown -- the
   output read so far is discarded.
+- **Process groups (POSIX).** A child leads a process group of its own when its
+  standard input is not a terminal, or when `Command.new_group()` asks for it:
+  `kill()` and `terminate()` then reach what it started too (a shell's commands).
+  A child whose standard input is the terminal keeps this process's group by
+  default, since in another group a read of the terminal stops it (SIGTTIN).
+  `PROC_START_GROUP` (`0x100E`) carries that choice, `PROC_TERMINATE` (`0x100F`)
+  the two-step stop.
 - **Pipes read/write UTF-8 text** (`Child.stdin/stdout/stderr`, matching
   `io.stream.Writer`/`Reader`'s text-based contract) **but a read chunk can
   split a multi-byte UTF-8 sequence at the boundary** (each `read(max)`
@@ -66,8 +73,7 @@ import os.signal
 // sentinel on failure, and the wrappers below turn it into an exception.
 // ---------------------------------------------------------------------------
 
-#native(function="proc_start", id=0x1001)
-fn __proc_start(prog : string, args_joined : string, env_keys_joined : string, env_vals_joined : string, cwd : string, stdin_mode : int32, stdout_mode : int32, stderr_mode : int32, is_shell : bool) -> int64
+// proc_start (0x1001) stays in the VM for the binaries built before proc_start_group.
 #native(function="proc_wait", id=0x1002)
 fn __proc_wait(handle : int64) -> int32
 #native(function="proc_kill", id=0x1003)
@@ -92,6 +98,10 @@ fn __proc_take_output(handle : int64, stream_id : int32) -> array<uint8>
 fn __proc_pipe_ready(handle : int64, stream_id : int32, timeout_ms : int64) -> bool
 #native(function="proc_communicate_timeout", id=0x100D)
 fn __proc_communicate_timeout(handle : int64, timeout_ms : int64) -> bool
+#native(function="proc_start_group", id=0x100E)
+fn __proc_start_group(prog : string, args_joined : string, env_keys_joined : string, env_vals_joined : string, cwd : string, stdin_mode : int32, stdout_mode : int32, stderr_mode : int32, is_shell : bool, new_group : bool) -> int64
+#native(function="proc_terminate", id=0x100F)
+fn __proc_terminate(handle : int64, grace_ms : int64) -> bool
 
 // A Child and its pipes own the child's entry: the collector frees it (its pipes closed, the
 // process left running) when the last of them dies (finaliser kind 4).
@@ -375,7 +385,28 @@ export exclusive class Child {
         }
     }
 
-    /# Sends a specific signal to the child. @param sig The signal. @throws ProcessException If sending fails. #/
+    /#
+    Stops the child and what it started in two steps: SIGTERM to its process group,
+    then, if some process of the group still runs after `grace`, SIGKILL to the group;
+    and waits for the child. The group is the child's own when its standard input is not
+    a terminal, or when it was started with `Command.new_group()`; otherwise SIGTERM and
+    SIGKILL reach the child alone. Windows has no gentle stop: the child and what it
+    started (its job) end at once, as with `kill`. A child that already ended gives its
+    status.
+    @param grace  How long the group has to end after SIGTERM.
+    @returns      The child's exit status (`signal()` 15 when SIGTERM ended it, 9 when SIGKILL did).
+    @throws ProcessException  If the SIGTERM cannot be sent.
+    #/
+    fn terminate(grace : time.Duration) -> ExitStatus {
+        self._check_live()
+        if not __proc_terminate(self._handle, grace.as_millis()) {
+            throw __proc_failed("cannot terminate the process")
+        }
+        var code : int32 = __proc_wait(self._handle)
+        return _make_exit_status(code)
+    }
+
+    /# Sends a specific signal to the child (to the child alone, never to its group: see `terminate`). @param sig The signal. @throws ProcessException If sending fails. #/
     fn signal(sig : enum os.signal.Signal) {
         self._check_live()
         var sig_val : int32 = cast<int32>(sig)
@@ -468,6 +499,7 @@ export class Command {
     var _stderr_mode : enum Stdio
     var _input : string
     var _has_input : bool
+    var _new_group : bool
 
     /# Builds an empty builder (used internally by `create`/`shell`). #/
     fn init() var {
@@ -484,6 +516,7 @@ export class Command {
         self._stderr_mode = Stdio.INHERIT
         self._input = ""
         self._has_input = false
+        self._new_group = false
     }
 
     /# Creates a builder for the given program (direct exec, no shell interpretation). @param prog Executable name or path (resolved via PATH if not absolute). @returns A new command builder. #/
@@ -589,6 +622,20 @@ export class Command {
         __proc_pipe_close(child._handle, 0)
     }
 
+    /#
+    Starts the child in a process group of its own (POSIX), even when its standard input is
+    a terminal; without it the child has its own group only when its standard input is not
+    a terminal. In its own group, `kill()` and `terminate()` reach what the child starts,
+    and the terminal's Ctrl-C does not reach it; but a child that reads the terminal is
+    stopped (SIGTTIN): keep it for a child that does not read it. Under Windows the child
+    always has its own group and job: no change.
+    @returns `self` (chaining).
+    #/
+    fn new_group() var -> Command {
+        self._new_group = true
+        return self
+    }
+
     /# Configures the child's standard output redirection. @param mode The redirection. @returns `self` (chaining). #/
     fn stdout(mode : enum Stdio) var -> Command {
         self._stdout_mode = mode
@@ -647,7 +694,7 @@ export class Command {
         var stdout_native : int32 = cast<int32>(self._stdout_mode)
         var stderr_native : int32 = cast<int32>(self._stderr_mode)
 
-        var handle : int64 = __proc_start(self._program, args_joined, env_keys_joined, env_vals_joined, self._cwd, stdin_native, stdout_native, stderr_native, self._is_shell)
+        var handle : int64 = __proc_start_group(self._program, args_joined, env_keys_joined, env_vals_joined, self._cwd, stdin_native, stdout_native, stderr_native, self._is_shell, self._new_group)
         if handle < 0 {
             throw __proc_failed("cannot start '" + self._program + "'")
         }

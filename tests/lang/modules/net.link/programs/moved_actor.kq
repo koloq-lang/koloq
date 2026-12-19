@@ -1,0 +1,213 @@
+/*
+Three nodes of one machine, and an actor that moves from one to another: node-b and node-c each
+bind a counter to the same identity, node-c at a later epoch of the same incarnation. node-a calls
+the counter of node-b, then node-b is told the actor is on node-c now (net.link.moved): node-a's
+next call is answered that the actor is not on node-b but on node-c, and its reference goes there
+by node-a's link to node-c -- the call answers, node-a sees only a delay. A node named that node-a
+has no link to is not followed. On node-a: the node moved to cannot be this one, nor empty, and a
+later bind of the identity forgets where it went.
+*/
+
+program moved_actor
+
+import io
+import os
+import fs
+import fs.temp
+import sys
+import time
+import process
+import net
+import net.socket
+import net.link
+
+const COUNTER : string = "cnx://test/shop/counter/1"
+
+actor interface CounterApi {
+    fn add(n : int64) -> int64
+    fn who() -> string
+}
+
+actor interface MoverApi {
+    fn move(node : string) -> string
+}
+
+actor class Counter extends Actor implements CounterApi {
+    var total : int64 = 0
+    var name : string = ""
+
+    fn init(name : string) {
+        self.name = name
+    }
+
+    fn add(n : int64) var -> int64 {
+        self.total = self.total + n
+        return self.total
+    }
+
+    fn who() -> string {
+        return self.name
+    }
+}
+
+// Tells its node that the counter is on `node` now.
+actor class Mover extends Actor implements MoverApi {
+    fn move(node : string) -> string {
+        net.link.moved(COUNTER, node)
+        return "moved to {node}"
+    }
+}
+
+actor class Echo extends Actor implements CounterApi {
+    fn add(n : int64) -> int64 {
+        return n
+    }
+
+    fn who() -> string {
+        return "node-a's echo"
+    }
+}
+
+// What a link's `lost` said, kept until it is asked.
+actor class Watcher extends Actor {
+    var said : string = ""
+
+    fn watch(l : net.link.Link) var {
+        subscribe l.lost
+    }
+
+    fn on_lost(reason : string) handles net.link.Link.lost var {
+        self.said = reason
+    }
+
+    fn said_so_far() -> string {
+        return self.said
+    }
+}
+
+fn local_socket() -> net.socket.Socket {
+    return net.socket.Socket.create(net.socket.AddressFamily.LOCAL, net.socket.SocketType.STREAM)
+}
+
+fn start(args : array<string, 0>, node : string, path : string) -> process.Child {
+    var cmd : process.Command = process.Command.create(os.get_env_or("KOLOQ_CHECK_VM", "kqvm"))
+    _ = cmd.arg("--host")
+    _ = cmd.arg("--node")
+    _ = cmd.arg(node)
+    _ = cmd.arg(args[0])
+    _ = cmd.arg("peer")
+    _ = cmd.arg(path)
+    _ = cmd.arg(node)
+    return cmd.start()
+}
+
+// A peer started, and its link once it said it is ready.
+fn link_to(server : net.socket.Socket, node : string) -> net.link.Link {
+    var control : net.socket.Socket = server.accept()
+    var data : net.socket.Socket = server.accept()
+    val l : net.link.Link = net.link.adopt_local(node, control.raw(), data.raw())
+    var ready : net.socket.Socket = server.accept()   // the peer bound its actors
+    ready.close()
+    return l
+}
+
+fn main() -> int32 {
+    var args : array<string, 0> = os.args()
+    if args.len() > 3 and args[1] == "peer" {
+        return peer(args[2], args[3])
+    }
+    var path : string = fs.temp.temp_dir() + "/kq_moved_{sys.process_id()}.sock"
+    if fs.exists(path) {
+        fs.remove(path)
+    }
+    var server : net.socket.Socket = local_socket()
+    server.bind_path(path)
+    server.listen(4)
+    var b : process.Child = start(args, "node-b", path)
+    val to_b : net.link.Link = link_to(server, "node-b")
+    var c : process.Child = start(args, "node-c", path)
+    val to_c : net.link.Link = link_to(server, "node-c")
+    exercise(to_b, to_c)
+    await to_b.close()
+    await to_c.close()
+    io.println("node-b ended: {b.wait().code()}")
+    io.println("node-c ended: {c.wait().code()}")
+    server.close()
+    fs.remove(path)
+    return 0
+}
+
+fn exercise(to_b : net.link.Link, to_c : net.link.Link) {
+    val counter : CounterApi = net.link.remote<CounterApi>(to_b, COUNTER, 1)
+    var n : int64 = await counter.add(5)
+    var who : string = await counter.who()
+    io.println("node-a: the counter of {who} says {n}")
+
+    val mover_b : MoverApi = net.link.remote<MoverApi>(to_b, "cnx://test/shop/mover/b", 1)
+    var said : string = await mover_b.move("node-c")
+    io.println("node-b: {said}")
+    n = await counter.add(7)
+    who = await counter.who()
+    io.println("node-a: the same reference, sent on: the counter of {who} says {n}")
+    n = await counter.add(1)
+    io.println("node-a: and it stays there: {n}")
+
+    // node-c says the counter went to a node node-a has no link to: not followed
+    val mover_c : MoverApi = net.link.remote<MoverApi>(to_c, "cnx://test/shop/mover/c", 1)
+    said = await mover_c.move("node-z")
+    io.println("node-c: {said}")
+    try {
+        _ = await counter.add(1)
+        io.println("node-a: a node without a link answered")
+    } catch (e : ActorUnreachableException) {
+        io.println("node-a: a node without a link is not followed: ActorUnreachableException")
+    }
+
+    // on node-a itself
+    for var node in ["node-a", ""] {
+        try {
+            net.link.moved("cnx://test/shop/echo/a", node)
+            io.println("node-a: moved to '{node}'")
+        } catch (e : net.link.LinkException) {
+            io.println("node-a: {e.message}")
+        }
+    }
+    val echo : Echo = spawn<Echo>()
+    net.link.bind(echo, "cnx://test/shop/echo/a", 1, 1)
+    net.link.moved("cnx://test/shop/echo/a", "node-b")
+    net.link.bind(echo, "cnx://test/shop/echo/a", 2, 1)
+    val back : CounterApi = net.link.remote<CounterApi>(to_b, "cnx://test/shop/echo/a", 2)
+    who = await back.who()
+    io.println("node-a: bound again after a move, it is here: {who}")
+}
+
+// node-b or node-c: its counter and its mover bound, linked to node-a; 0 when node-a closes the link.
+fn peer(path : string, me : string) -> int32 {
+    var control : net.socket.Socket = local_socket()
+    control.connect_path(path)
+    var data : net.socket.Socket = local_socket()
+    data.connect_path(path)
+    try {
+        val l : net.link.Link = net.link.adopt_local("node-a", control.raw(), data.raw())
+        val w : Watcher = spawn<Watcher>()
+        await w.watch(l)
+        val counter : Counter = spawn<Counter>(me)
+        // one incarnation, begun at epoch 1: bound at 1 on node-b, at 2 on node-c
+        val epoch : uint64 = me == "node-b" ? cast<uint64>(1) : cast<uint64>(2)
+        net.link.bind(counter, COUNTER, epoch, 1)
+        val mover : Mover = spawn<Mover>()
+        net.link.bind(mover, me == "node-b" ? "cnx://test/shop/mover/b" : "cnx://test/shop/mover/c", 1, 1)
+        var ready : net.socket.Socket = local_socket()
+        ready.connect_path(path)
+        ready.close()
+        var lost : string = await w.said_so_far()
+        while lost == "" {
+            time.sleep(time.Duration.from_millis(10))
+            lost = await w.said_so_far()
+        }
+        return lost == "closed by the peer" ? 0 : 3
+    } catch (e : net.link.LinkException) {
+        io.println("{e.message}")
+        return 4
+    }
+}

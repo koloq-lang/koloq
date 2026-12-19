@@ -37,6 +37,7 @@ Builder methods (all mutate `self` and return it, so they chain):
 | `current_dir(path)` | Working directory for the child |
 | `stdin(mode)` / `stdout(mode)` / `stderr(mode)` | `Stdio.INHERIT` (default) / `Stdio.PIPE` / `Stdio.NULL` |
 | `input(text)` | The child's whole standard input, written by `output()` / `output_timeout()`, then closed (sets stdin to `PIPE`) |
+| `new_group()` | Start the child in a process group of its own even when its stdin is a terminal (POSIX; see [Process groups](#process-groups)) |
 
 ## 74.2 Running and Capturing Output
 
@@ -96,6 +97,7 @@ var child : process.Child = process.Command.create("cat").stdin(process.Stdio.PI
 fn wait() -> ExitStatus
 fn wait_timeout(timeout: time.Duration) -> bool    // true: it ended in time; wait() then gives its status
 fn kill()                                          // ends the child at once (SIGKILL on POSIX)
+fn terminate(grace: time.Duration) -> ExitStatus   // SIGTERM, then SIGKILL past `grace`, then waits
 fn signal(sig: enum os.signal.Signal)
 fn stdin() -> io.stream.Writer / stdout() -> io.stream.Reader / stderr() -> io.stream.Reader
 fn stdout_ready(timeout: time.Duration) -> bool / stderr_ready(timeout: time.Duration) -> bool
@@ -148,6 +150,38 @@ Under Windows, `signal` sends two signals: `SIGTERM` ends the child and what it 
 (the child is started in its own process group, as under POSIX, so the console's Ctrl+C does not
 reach it); a child started by another Koloq program takes it as `SIGINT`. Any other signal, or a
 parent without a console, throws `ProcessException`.
+
+### Process groups
+
+On POSIX a child leads a **process group of its own** whenever its standard input is not a
+terminal: `kill()` and `terminate()` then reach the whole group — what the child started
+too, the commands of a shell line. `signal()` reaches the child alone.
+
+`terminate(grace)` stops in two steps: `SIGTERM` to the group, which lets every process
+of it clean up; if a process of the group still runs after `grace`, `SIGKILL` to the group;
+then it waits for the child and gives its status (`signal()` 15 when `SIGTERM` ended it, 9
+when `SIGKILL` did). A child that had already ended gives its status.
+
+```koloq
+var server : process.Child = process.Command.create("sh").arg("-c").arg("sleep 30 & wait").start()
+var st : process.ExitStatus = server.terminate(time.Duration.from_seconds(cast<int64>(5)))
+io.println("stopped by signal {st.signal()}")   // 15: the shell and its `sleep` both ended
+```
+
+A child whose standard input **is the terminal** keeps the terminal's group by default,
+for a child in another group is stopped (`SIGTTIN`) as soon as it reads the terminal: an
+interactive tool would freeze. Such a child receives the terminal's Ctrl-C with this
+program, and `kill()` / `terminate()` reach it alone. `Command.new_group()` gives it a
+group of its own all the same — for a child that does not read the terminal, a server
+started from an interactive program:
+
+```koloq
+var daemon : process.Child = process.Command.create("sleep").arg("30").new_group().start()
+_ = daemon.terminate(time.Duration.from_seconds(cast<int64>(2)))   // the whole group, terminal or not
+```
+
+Under Windows the child always has its own process group and job; `new_group()` changes
+nothing, and `terminate` ends the job at once (no gentle stop): code 1, as `kill`.
 
 ## 74.4 `ExitStatus`
 

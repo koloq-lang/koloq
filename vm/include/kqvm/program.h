@@ -78,6 +78,9 @@ typedef struct kqvm_program {
      * bis), the file's ids, relocated when a `.kqd` is imported, then added to the program's table. */
     kqvm_fsig_t* fsigs;
     uint32_t fsig_count;
+    /* The heap whose memory could not be reserved when the load fails with
+     * KQVM_LOAD_ERR_OUT_OF_MEMORY there, for the message that names it; 0 otherwise. */
+    size_t refused_heap;
 } kqvm_program_t;
 
 /* Binds the imports of a loaded executable: each symbol resolved among the

@@ -169,9 +169,16 @@ its status is the command's. kqapp starts from your environment, then:
    kqapp: error: notes 1.0.0: needs DATABASE_URL (sqlite: The database to connect to, as a URL): set it, or --env DATABASE_URL=…
    ```
 
-A **secret** variable is never shown. `--heap-size`, `--stack-size` and `--workers` give
-the program more than it declares, never less. The C libraries it uses are looked for
-first; each missing one is named, and nothing installs them.
+A **secret** variable is never shown. `--heap-size` sets the program's heap (smaller than
+it declares too: see "The heap of a program" in J.4); `--stack-size` and `--workers` give
+it more than it declares, never less. The C libraries it uses are looked for
+first; each missing one is named, with the command that installs it (see below).
+
+**Under a memory limit** (`ulimit -v`, a container), the heap is reserved first and each
+worker thread then reserves its stack and a malloc arena. A heap that fits alone can leave
+too little for the threads: the VM stops with `KQVM-E307 failed to start the actor
+scheduler: the system refused a thread (EAGAIN, …)`. Give a smaller `--heap-size`, or fewer
+threads with `--workers N` (`--workers 2` for instance).
 
 **For an editor or a debugger**, `--print` shows how kqapp would run the program instead
 of running it; `--print --json` writes it as an object (the VM, its options, the program,
@@ -306,6 +313,176 @@ $ kqapp install oci://localhost:5000/acme/zlog:1.4.0 --signer ed25519:3f9c…
   stops kqapp reading Docker's credentials. A public registry needs no account.
 - **Without a network**, an OCI layout copied to the machine:
   `kqapp install oci-layout:/media/usb/koloq:zlog-1.4.0`.
+
+### The application's own Koloq Runtime, and going back
+
+A `.kqp` packed with `koloq pack --runtime` names the Koloq Runtime it was built for.
+`kqapp install` then downloads that Runtime for this machine (`--target` names another),
+checks it against the SHA-256 the signed archive gives, and puts it in
+`~/.koloq/runtimes/<build>/`, shared by every application built for it; the launchers run
+its `kqvm`, whatever your `PATH` holds. An update keeps the version it replaces
+(`KOLOQ_KEEP_PREVIOUS`, one by default):
+
+```bash
+$ kqapp update zlog
+     Updated zlog 1.4.2 -> 1.4.3
+$ kqapp rollback zlog          # back to 1.4.2, with its Runtime
+ Rolled back zlog 1.4.3 -> 1.4.2
+$ kqapp gc                     # the versions and Runtimes nothing uses any more
+```
+
+On a machine with nothing installed, the installer does both: `curl -fsSL
+https://koloq.org/install.sh | sh -s -- --app <source> --signer <key>` (`install.ps1 -App
+<source> -Signer <key>` under Windows) installs the Koloq Runtime, then the application.
+
+### For a machine without a network: `kqapp export`
+
+`kqapp export` writes the application installed with its Runtime, for another machine and
+the directory it will live in, into one archive -- a `.zip` for Windows:
+
+```bash
+$ kqapp export zlog@1.4 --target linux-x86_64 --root /opt/koloq --sign ~/.config/koloq/release.key
+    Exported zlog 1.4.3 with its Koloq Runtime 1.0.0-rc.2+b38 for linux-x86_64 -> zlog-1.4.3-linux-x86_64.tar.gz
+             9 files, to unpack into /opt/koloq
+             signed by ed25519:3f9c…
+$ kqapp verify zlog-1.4.3-linux-x86_64.tar.gz --signer ed25519:3f9c…
+```
+
+On that machine, `tar -xzf zlog-1.4.3-linux-x86_64.tar.gz -C /opt/koloq` is the whole
+installation: `/opt/koloq/bin/zlogcat` runs on its Runtime, and `kqapp … --root
+/opt/koloq` manages it. The root is fixed by the export: for another, export again. The
+same archive is the layer of a container image (`COPY` it into `/opt/koloq`), or let
+`kqapp image` make the image.
+
+### As a container image: `kqapp image`
+
+`kqapp image` puts the same installation into a container image: the last layer, on a base
+image, with the application's program as the entry point. No Docker daemon runs and no
+Dockerfile is written; the archive is loaded by Docker or Podman:
+
+```bash
+$ kqapp image zlog@1.4 --target linux-x86_64 --env ZLOG_LEVEL=info
+    Built the image zlog:1.4.3 of zlog 1.4.3 with its Koloq Runtime 1.0.0-rc.2+b38 for linux/amd64 -> zlog-1.4.3-linux-x86_64.image.tar
+             on oci://docker.io/library/debian:trixie-slim@sha256:8aa5…, id sha256:3264…
+             docker load -i zlog-1.4.3-linux-x86_64.image.tar  (or podman load -i)
+$ docker load -i zlog-1.4.3-linux-x86_64.image.tar
+$ docker run --rm -e DATABASE_URL=postgres://db/zlog zlog:1.4.3 --port 8080
+```
+
+- **Its configuration is the container's environment.** `--env` values become the image's
+  environment, which `docker run -e` replaces; the variables the application declares are
+  checked when the container starts, as by any launcher (a required one missing stops it
+  with `needs <NAME>`), and each is a label of the image -- `docker inspect zlog:1.4.3`
+  shows what to set. A secret is never written into an image: give it at `docker run`.
+- **The base** is `debian:trixie-slim` (`alpine:3.25` for a `-musl` target), pinned by its
+  digest; `--base oci://<registry>/<repository>:<tag>` takes another, `--base
+  oci-layout:<dir>:<tag>` one on disk, with no network.
+- **The same input gives the same image**, byte for byte: build it twice, or on another
+  machine, and the image id is the same.
+- `--tag <name>:<tag>` names it (`<name>:<version>` by default), `--root` places the
+  installation (`/opt/koloq` by default), `--program` picks the program of an application
+  that has several.
+
+### Running a program as a service
+
+A server, a worker, a bot: `--service` installs the program and hands it to your system's
+service manager, which starts it now, at each login (or each boot), and again when it
+fails.
+
+```bash
+$ kqapp install notes --service --env NOTES_PORT=8080
+     Service notes (launchd, user), restarted on-failure; output: /Users/you/.koloq/logs/notes.log
+$ kqapp list
+notes 2.1.0  notes  (sha256:4be1…)
+  service notes: running (launchd, user)
+$ sudo kqapp install notes --service --system --account notes --restart always   # the machine's
+$ kqapp uninstall notes          # stops it and removes it from the system
+```
+
+- **The service manager** is your system's: launchd on macOS, systemd on Linux, the
+  service manager on Windows. kqapp writes the definition (a `.plist`, a unit) and
+  registers it; you can read it, but `install` rewrites it.
+- **Yours or the machine's.** By default the service is yours: it runs in your session (on
+  Linux while you are logged in, or always after `loginctl enable-linger`). `--system`
+  makes it the machine's, started at boot: run it with `sudo`, or under Windows from an
+  administrator's prompt — Windows has machine services only, so `--system` is needed
+  there. `--account <name>` picks the account it runs as.
+- **One program.** An application of several programs needs `--program` to say which one
+  is the service.
+- **Restarted** after a failure (a status other than 0, or killed), 2 seconds later;
+  `--restart always` restarts it whenever it ends. A stop you ask of the service manager
+  is never undone.
+- **Its output** goes to `~/.koloq/logs/<program>.log`, or under systemd to the journal
+  (`journalctl --user -u koloq-<program>`).
+- **Its environment** is the service manager's, not your shell's: give the program what
+  it needs with `--env` and `--secret`. An `env:` secret reference is read in that
+  environment too, where your shell's variables do not exist: use `file:` or `command:`
+  for a service.
+- **`update`** keeps the service and restarts it on the new version, **`rollback`** on the
+  version back; `install` without `--service` removes it.
+
+### The C libraries an application needs
+
+An application that calls a C library through `lang.ffi` declares it, and kqapp looks for it
+before installing or running. When it is missing and the application names the system
+package that brings it, kqapp gives the command of your system's package manager:
+
+```bash
+$ kqapp install notes
+warning: notes 1.0.0: needs the C library sqlite3 >=3.40, not found on this machine
+  to install: sudo apt-get install -y libsqlite3-0
+  (kqapp install --system-libraries runs it)
+$ sudo kqapp install notes --system-libraries     # apt and dnf need root
+  Installing: apt-get install -y libsqlite3-0
+```
+
+The manager is `brew` on macOS, `apt-get` or `dnf` on Linux, `winget` on Windows.
+`--system-libraries` is your agreement: without it, nothing is installed. kqapp never runs
+`sudo` itself: run it as root, or type the command it gives. A library the application names
+no package for is left to you (`install it by hand`). `kqapp info` shows the same command.
+
+### The heap of a program, and small machines
+
+Each actor of a program has its own heap, which `kqvm` reserves when the actor starts and
+fills as the program allocates: a heap of 2G costs the memory the program really uses, not
+2G. Its size, the same for every actor unless an actor's descriptor (`runtime/*.actor`)
+gives another, comes from, in this order:
+
+1. `kqvm --heap-size <size>`;
+2. else the variable `KOLOQ_VM_HEAP_SIZE`;
+3. else the heap the program declares: `heap-size` in the `[package]` of its `koloq.toml`;
+4. else 1M.
+
+A size given by 1 or 2 is the heap, smaller than the declared one too. A size is a number
+of bytes, or a number followed by `K`, `M` or `G` (`512M`, `2G`).
+
+**Where to set it.**
+
+| What runs | Its heap | Set it with |
+|---|---|---|
+| An application kqapp installed | the one given to `install`, else `KOLOQ_VM_HEAP_SIZE` where it runs, else the declared one | `kqapp install <app> --heap-size 512M`: written into its launcher, kept by `update`; `kqapp run <app> --heap-size 512M` for one run |
+| A program run by `kqvm` | as above | `kqvm --heap-size 512M prog.kqx`, or `KOLOQ_VM_HEAP_SIZE=512M` |
+| A command of the kit (`koloq`, `kqc`, `koloq-lsp`, `kqapp`…) | the one in `bin/<command>.launch` (`heap=2G` for `koloq` and `kqc`) | `KOLOQ_<COMMAND>_HEAP_SIZE`, the command's name upper-cased with `-` as `_`: `KOLOQ_KOLOQ_HEAP_SIZE`, `KOLOQ_KQC_HEAP_SIZE`, `KOLOQ_KOLOQ_LSP_HEAP_SIZE` |
+
+A command of the kit passes its heap with `--heap-size`, so `KOLOQ_VM_HEAP_SIZE` does not
+change it: use its own variable. `koloq` runs the compiler inside itself, so a build takes
+`KOLOQ_KOLOQ_HEAP_SIZE`; with `KOLOQ_COMPILE_MODE=subprocess`, the compiler is `kqc` and
+takes `KOLOQ_KQC_HEAP_SIZE`.
+
+**On a small machine.** On Linux, `kqvm` reserves a heap without counting it against the
+machine's memory, so a heap of 2G starts on a machine of 2G without swap. Two settings
+count it all the same, and then a heap larger than what the machine can give is refused
+before the program starts:
+
+- the strict overcommit, `vm.overcommit_memory = 2` (`cat /proc/sys/vm/overcommit_memory`);
+- a limit on the address space, `ulimit -v`.
+
+```
+kqvm: …/kqx/koloq.kqx: error[KQVM-E010]: out of memory: this machine cannot reserve a heap of 2G: give a smaller one (--heap-size or KOLOQ_VM_HEAP_SIZE; a command of the kit: KOLOQ_<COMMAND>_HEAP_SIZE)
+```
+
+Give a smaller heap there (`KOLOQ_KOLOQ_HEAP_SIZE=1G koloq build`). A program that needs
+more than its heap fails later, with `KQVM-E302: out of heap`: give it a larger one.
 
 ---
 
@@ -463,13 +640,17 @@ Global options, on every command: `--home <dir>`, `--index <name | url>`, `--off
 | Command | Role |
 |---|---|
 | `kqapp run <app> [-- <args>]` | Run a program of an application once. `<app>`: a file, an `https://`, `ssh://` or `oci://` URL, an `oci-layout:` address, a delivery folder `ssh://…/`, `github:<owner>/<repo>[@<tag>]`, or `<name>[@<req>]` of an index. `--checksum` / `--signer` for a URL or a release, `--signer` for a folder (`--package` in a folder of several); `--program`, `--profile`, `--env`, `--env-file`, `--secret`, `--data`, `--temp-data`, `--heap-size`, `--stack-size`, `--workers`; `--print [--json]` shows the command instead. |
-| `kqapp install <app>` | Install its programs as your commands: `--checksum` / `--signer`, `--package`, `--program` (repeatable), `--profile`, `--env`, `--env-file`, `--secret`, the VM options, `--force`, `--root`. |
-| `kqapp list [--json]` | What is installed, newer versions, a runtime that changed. |
+| `kqapp install <app>` | Install its programs as your commands: `--checksum` / `--signer`, `--package`, `--program` (repeatable), `--profile`, `--env`, `--env-file`, `--secret`, the VM options, `--service` (`--system`, `--account`, `--restart`), `--force`, `--root`. |
+| `kqapp list [--json]` | What is installed, newer versions, a runtime that changed, the state of a service. |
 | `kqapp update [<name>…]` | Move installed applications to their newest version, keeping their settings; `--force` trusts a new signer. |
 | `kqapp uninstall <name>…` | Remove them; their data stay. |
+| `kqapp rollback <name>` | Go back to the version the last update replaced, with its Runtime. |
+| `kqapp gc` | Remove the versions set aside past `KOLOQ_KEEP_PREVIOUS` and the Runtimes no application uses. |
+| `kqapp export <app> --target <t> --root <dir>` | Write the application installed with its Runtime, for that target and root, into one archive (`-o`, `--sign <key file>`; the options of `install`). |
 | `kqapp search [<pattern>] [--all] [--profile <p>] [--json]` | The applications of the index that run here: name, version, description. |
 | `kqapp info <app> [--json \| --sbom]` | Versions for this runtime, signers, programs, the variables and C libraries it needs; `--sbom` its bill of materials (CycloneDX), whole. `--checksum` / `--signer`, `--package`, `--profile` as for `run`. |
-| `kqapp verify <file.kqp> [--signer <key>] [--json]` | Check an archive's files and signature, and what it is. |
+| `kqapp image <app> --target <t>` | Write the application installed with its Runtime as a container image, for `docker load` and `podman load` (`--base`, `--root`, `--tag`, `-o`, `--env`; the options of `export`). |
+| `kqapp verify <file.kqp> [--signer <key>] [--json]` | Check an archive's files and signature, and what it is; also an archive of `kqapp export`. |
 
 Exit status: 0 success; 1 an error; 2 a command line that does not parse; 130
 interrupted; with `run`, the program's own status.
@@ -490,12 +671,15 @@ interrupted; with `run`, the program's own status.
 | `KOLOQ_SFTP` | another SFTP client than `sftp` (tests) |
 | `HTTPS_PROXY`, `NO_PROXY` | a proxy (`http://` proxies only) |
 | `GH_TOKEN`, `GITHUB_TOKEN` | your GitHub token, else `gh auth token` |
+| `KOLOQ_VM_HEAP_SIZE` | the heap of a program `kqvm` runs without `--heap-size` (J.4, "The heap of a program") |
+| `KOLOQ_<COMMAND>_HEAP_SIZE` | the heap of a command of the kit: `KOLOQ_KOLOQ_HEAP_SIZE`, `KOLOQ_KQC_HEAP_SIZE`, `KOLOQ_KQAPP_HEAP_SIZE`… |
 
 | File | What |
 |---|---|
 | `~/.koloq/config.toml` | your indexes (`[index.<name>]`: `http` or `ssh`, `url`, `require-signature`, `signers`) and hosts (`[auth."<host>"]`); shared with koloq |
 | `~/.koloq/installs/<name>/<version>-<h>/install.toml` | what an installation is and where it came from; written by kqapp only |
 | `~/.koloq/bin/<program>` | the launchers |
+| `~/.koloq/logs/<program>.log` | the output of a service (not under systemd: its journal) |
 
 ---
 
@@ -513,6 +697,11 @@ An installed command runs the `kqvm` of your `PATH`, looked up at each start. Th
 it started from has none: put the runtime's `bin` on your `PATH` (under Windows, the folder
 of `kqvm.exe`, in your account's variables), or run it where your Koloq environment is
 active.
+
+**`error[KQVM-E010]: out of memory: this machine cannot reserve a heap of 2G: give a smaller one …`**
+The machine counts reserved memory (Linux with `vm.overcommit_memory = 2`, or a
+`ulimit -v`) and has less than the heap asked for. Give a smaller heap: `--heap-size` for
+an application, `KOLOQ_KOLOQ_HEAP_SIZE=1G` for `koloq` (J.4, "The heap of a program").
 
 **`… a library, not an application`**
 The archive has no program: it is a dependency for a project, used through koloq.
@@ -540,6 +729,14 @@ SSH found no key the machine accepts: add yours to your agent (`ssh-add`), or na
 The machine's key is not in your `known_hosts` (or it changed): connect once with
 `ssh build-01` to check and accept it.
 
+**`--system: a service of the machine is registered by root: run it with sudo`**
+A service of the machine is the administrator's: `sudo kqapp install … --service --system`,
+or drop `--system` for a service of your own.
+
+**`launchctl bootstrap gui/501 … failed (status 5): …`** (or `systemctl`, `sc.exe`)
+The service manager refused the service; its message follows. The installation is in
+place without a running service: fix the cause, then `kqapp install … --service --force`.
+
 **`zlogcat: already installed by zlog-tools 0.3.0`**
 Two applications provide a command of the same name: uninstall one, or `--force`.
 
@@ -549,11 +746,16 @@ Two applications provide a command of the same name: uninstall one, or `--force`
 
 - **Search by name only**: `search` matches the packages' names, not their
   descriptions, and reads at most 50 files.
-- **One user.** kqapp installs for your account; system services, several services together
-  and several machines are `kqdeploy`'s.
+- **One program, one machine.** kqapp runs one program of an application as a service;
+  several services that work together, and several machines, are `kqdeploy`'s.
+- **A service's log** is never rotated nor removed by kqapp (systemd's journal rotates
+  itself).
+- **Stopping a Windows service** ends the program at once: a service has no console, so
+  the program gets no Ctrl-C to finish its work.
 - **No automatic update**, by design: nothing runs in the background.
 - **A delivery folder over SSH** has no withdrawn versions, no requirement and no `search`,
   and `list` does not read it for newer versions: `update` does.
 - **The Windows launcher** (`<program>.exe` with its `<program>.launch`): a `command:`
   secret runs under `cmd.exe`, its input closed.
-- **C libraries** are checked, never installed.
+- **C libraries** are installed only by your system's package manager (`apt`, `dnf`, `brew`,
+  `winget`), with `--system-libraries`, and only those the application names a package for.

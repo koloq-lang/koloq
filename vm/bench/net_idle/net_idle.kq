@@ -1,0 +1,140 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/*
+Idle WebSocket connections over TLS, to measure what a waiting connection costs the VM.
+
+    net_idle server <port> <cert> <key>     a wss:// echo server on 127.0.0.1:<port>, /ws
+    net_idle client <port> <count> [rounds] <count> connections that wait for a message, then
+                                            [rounds] round trips (default 200) on one more
+
+The server is a net.http.Server: one actor per connection, which waits in receive(). The
+client opens its connections from <count> actors, each of which then waits in receive() too.
+Once all are open it prints `open <count>`, then the time of one round trip on a further
+connection (`rtt <us> us`), then `ready`, and waits until it is stopped: run.sh reads the
+threads and the memory of both processes at that point.
+*/
+
+program net_idle
+
+import io
+import os
+import time
+import convert
+import net.http
+import net.tls
+import net.websocket
+
+fn echo(req : net.http.Request, conn : net.http.Upgrade) {
+    var ws : net.websocket.WebSocket = net.websocket.WebSocket.accept(req, conn)
+    try {
+        while true {
+            var m : struct net.websocket.Message = ws.receive()
+            ws.send_text(m.text)
+        }
+    } catch {
+    }
+}
+
+fn options() -> net.websocket.ConnectOptions {
+    var o : net.websocket.ConnectOptions = net.websocket.ConnectOptions()
+    o.set_tls_context(net.tls.TlsContext.client_insecure())
+    return o
+}
+
+// One idle connection: opened when asked, then waiting for a message that never comes.
+actor class Idle extends Actor {
+    var held : array<net.websocket.WebSocket> = []
+
+    fn open(url : string) var -> bool {
+        try {
+            self.held.push(net.websocket.WebSocket.connect(url, options()))
+            return true
+        } catch (e : Exception) {
+            io.eprintln("open failed: " + e.to_string())
+            return false
+        }
+    }
+
+    fn hold() var {
+        try {
+            for var ws in self.held {
+                _ = ws.receive()
+            }
+        } catch {
+        }
+    }
+}
+
+fn server(port : string, cert : string, key : string) -> int32 {
+    var s : net.http.Server = net.http.Server()
+    s.upgrade("/ws", echo)
+    s.enable_tls(net.tls.TlsContext.server(cert, key))
+    s.listen("127.0.0.1:" + port)
+    return 0
+}
+
+fn client(port : string, count : int64, rounds : int64) -> int32 {
+    val url : string = "wss://127.0.0.1:" + port + "/ws"
+    var opened : int64 = 0
+    var at : int64 = 0
+    // in batches, so that the server's backlog never overflows
+    while at < count {
+        var batch : array<future<bool>> = []
+        var idles : array<Idle> = []
+        var n : int64 = 0
+        while n < 64 and at < count {
+            val idle : Idle = spawn<Idle>()
+            idles.push(idle)
+            var f : future<bool> = async idle.open(url)
+            batch.push(f)
+            n = n + 1
+            at = at + 1
+        }
+        for var f in batch {
+            val ok : bool = await f
+            if ok {
+                opened = opened + 1
+            }
+        }
+        for var i in idles {
+            i.hold()
+        }
+    }
+    io.println("open {opened}")
+    io.flush()
+    var probe : net.websocket.WebSocket = net.websocket.WebSocket.connect(url, options())
+    probe.send_text("warm")
+    _ = probe.receive()
+    val began : time.Instant = time.monotonic()
+    var r : int64 = 0
+    while r < rounds {
+        probe.send_text("ping")
+        _ = probe.receive()
+        r = r + 1
+    }
+    val took_us : int64 = began.elapsed().as_nanos() / 1000
+    io.println("rtt {took_us / rounds} us")
+    io.println("ready")
+    io.flush()
+    while true {
+        time.sleep(time.Duration.from_millis(60000))
+    }
+    return 0
+}
+
+fn main() -> int32 {
+    val args : array<string> = os.args()
+    if args.len() >= 5 and args[1] == "server" {
+        return server(args[2], args[3], args[4])
+    }
+    if args.len() >= 4 and args[1] == "client" {
+        var rounds : int64 = 200
+        if args.len() >= 5 {
+            rounds = args[4].parse_int64()
+        }
+        return client(args[2], args[3].parse_int64(), rounds)
+    }
+    io.eprintln("usage: net_idle server <port> <cert> <key> | net_idle client <port> <count> [rounds]")
+    return 2
+}

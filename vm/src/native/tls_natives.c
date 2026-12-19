@@ -20,12 +20,14 @@
  *
  * WHY FOUR BLOCKING REGIONS. Handshake, send, recv and shutdown all wait on
  * the peer for an unbounded, externally-controlled time, so they go through
- * kqvm_cpu_blocking_start for the same reason net.socket's seven do: this VM
+ * kqvm_cpu_io_start (io.h) for the same reason net.socket's calls do: this VM
  * multiplexes several actors onto one worker thread, and an actor parked in
  * a TLS read would stall every actor queued behind it. (Not for the
  * collector: with one heap per actor no collection waits on a thread
  * stuck in a syscall. That hazard does not exist here; the stall
- * does.)
+ * does.) Where the system has a poller the socket does not block in the
+ * system: an SSL call that wants to read or write is made again when the
+ * reactor sees the socket ready, and the actor waits without a thread.
  *
  * A SOCKET THAT DOES NOT WAIT. Over a non-blocking socket (net.socket's
  * set_blocking(false), read at each call: the mode may change between two)
@@ -55,6 +57,7 @@
 #include <openssl/x509.h>
 
 #include "kqvm/cpu.h"
+#include "kqvm/io.h"
 #include "kqvm/link.h"
 #include "kqvm/memory.h"
 #include "kqvm/opcode.h"
@@ -1201,6 +1204,7 @@ typedef struct kqvm_tls_io_ctx {
     int64_t timeout_ms;
     uint8_t* payload;
     uint32_t payload_len;
+    uint32_t again;    /* over a blocking socket: what the last SSL call waits for (KQVM_IO_*) */
 } kqvm_tls_io_ctx_t;
 
 static kqvm_tls_io_ctx_t* kqvm_tls_ctx_new(void) {
@@ -1218,33 +1222,61 @@ static void kqvm_tls_io_ctx_free(kqvm_tls_io_ctx_t* ctx) {
     }
 }
 
-/* The call: handed to a worker over a blocking socket; over a non-blocking one, the same work
- * runs here, in the actor's thread, its cause taken as kqvm_cpu_blocking_start takes it. */
-static int kqvm_tls_start(kqvm_cpu_t* cpu, uint32_t native_id, size_t delta,
-                          kqvm_blocking_work_fn work, kqvm_tls_io_ctx_t* ctx) {
+/* The call: over a blocking socket, through kqvm_cpu_io_start (io.h) -- the reactor where the
+ * system has one, a thread of its own elsewhere; over a non-blocking one, its attempt once,
+ * here, in the actor's thread, its cause taken as kqvm_cpu_io_start takes it. */
+static int kqvm_tls_start(kqvm_cpu_t* cpu, uint32_t native_id, size_t delta, const kqvm_io_ops_t* ops,
+                          kqvm_tls_io_ctx_t* ctx) {
     kqvm_tls_set_waits(ctx->handle, 0);
     if (!ctx->nonblocking) {
-        return kqvm_cpu_blocking_start(cpu, native_id, 1, delta, work, ctx);
+        return kqvm_cpu_io_start(cpu, native_id, 1, delta, ctx->fd, ctx->timeout_ms, ops, ctx);
     }
     int faulted = 0;
+    uint32_t again = 0;
     kqvm_native_os_error_begin(cpu);
-    kqvm_val_t value = work(cpu, ctx, &faulted);
+    kqvm_val_t value = ops->attempt(cpu, ctx, &again, &faulted);
     kqvm_native_os_error_capture(cpu);
     kqvm_native_write_stack(cpu, delta, value);
     return 1;
 }
 
-/* After an SSL call over a non-blocking socket that returned `ret` <= 0: whether it only waits
- * for the network, which the session then keeps (no failure, no cause). */
-static int kqvm_tls_call_waits(kqvm_tls_io_ctx_t* ctx, int ret) {
-    if (!ctx->nonblocking) {
+/* After an attempt's SSL call that waits over a blocking socket: hands what for to the caller
+ * of the attempt, which keeps the context and calls again when the socket is ready. */
+static int kqvm_tls_hand_wait(kqvm_tls_io_ctx_t* ctx, uint32_t* again) {
+    if (ctx->again == 0) {
         return 0;
     }
+    *again = ctx->again;
+    ctx->again = 0;
+    return 1;
+}
+
+/* The socket's time limit, for the calls of a session that wait (the session's socket's). */
+static int64_t kqvm_tls_socket_timeout(int64_t handle) {
+    if (g_kqvm_tls_mutex == NULL) {
+        return 0;
+    }
+    pal_mutex_lock(g_kqvm_tls_mutex);
+    kqvm_tls_sess_slot_t* slot = kqvm_tls_session_locked(handle);
+    int64_t sock_handle = (slot != NULL) ? slot->sock_handle : 0;
+    pal_mutex_unlock(g_kqvm_tls_mutex);
+    return sock_handle != 0 ? kqvm_net_socket_timeout_ms(sock_handle) : 0;
+}
+
+/* After an SSL call that returned `ret` <= 0: whether it only waits for the network -- no
+ * failure, no cause. Over a non-blocking socket the session then keeps for what; over a
+ * blocking one (non-blocking in the system, for the reactor) the attempt waits for it
+ * (ctx->again, kqvm_tls_hand_wait). */
+static int kqvm_tls_call_waits(kqvm_tls_io_ctx_t* ctx, int ret) {
     int waits = kqvm_tls_waits_for(ctx->ssl, ret);
     if (waits == 0) {
         return 0;
     }
-    kqvm_tls_set_waits(ctx->handle, waits);
+    if (ctx->nonblocking) {
+        kqvm_tls_set_waits(ctx->handle, waits);
+    } else {
+        ctx->again = waits == KQVM_TLS_STATE_WANTS_WRITE ? KQVM_IO_WRITE : KQVM_IO_READ;
+    }
     ERR_clear_error();
     pal_os_error_clear();
     return 1;
@@ -1280,17 +1312,17 @@ static void kqvm_tls_keep_socket_cause(SSL* ssl, int ret) {
     pal_os_error_clear();
 }
 
-static kqvm_val_t kqvm_tls_handshake_work(kqvm_cpu_t* cpu, void* raw, int* out_faulted) {
+static kqvm_val_t kqvm_tls_handshake_attempt(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
     kqvm_tls_io_ctx_t* ctx = (kqvm_tls_io_ctx_t*)raw;
     *out_faulted = 0;
     (void)cpu;
-    if (!ctx->nonblocking) {
-        kqvm_tls_apply_timeout(ctx->fd, ctx->timeout_ms);
-    }
     int32_t result;
     pal_os_error_clear();
     int rc = SSL_do_handshake(ctx->ssl);
     if (rc != 1 && kqvm_tls_call_waits(ctx, rc)) {
+        if (kqvm_tls_hand_wait(ctx, again)) {
+            return kqvm_val_i64(KQVM_TYPE_INT32, -1);
+        }
         kqvm_tls_io_ctx_free(ctx);
         return kqvm_val_i64(KQVM_TYPE_INT32, KQVM_TLS_HANDSHAKE_WAITS);
     }
@@ -1322,6 +1354,17 @@ static kqvm_val_t kqvm_tls_handshake_work(kqvm_cpu_t* cpu, void* raw, int* out_f
     return kqvm_val_i64(KQVM_TYPE_INT32, result);
 }
 
+/* A handshake that could not end: failed. */
+static kqvm_val_t kqvm_tls_abort_i32(kqvm_cpu_t* cpu, void* raw, int reason, int* out_faulted) {
+    (void)cpu;
+    (void)reason;
+    *out_faulted = 0;
+    kqvm_tls_io_ctx_free((kqvm_tls_io_ctx_t*)raw);
+    return kqvm_val_i64(KQVM_TYPE_INT32, -1);
+}
+
+static const kqvm_io_ops_t kqvm_tls_handshake_ops = {kqvm_tls_handshake_attempt, kqvm_tls_abort_i32};
+
 /* tls_handshake(ssl_handle: int64, timeout_ms: int64) -> int32: 0 done, 1 the peer's certificate
  * refused, -1 failed, 2 waiting for the network (a non-blocking socket: tls_io_state says for
  * what). */
@@ -1347,11 +1390,15 @@ static int kqvm_native_tls_handshake(kqvm_cpu_t* cpu) {
     ctx->nonblocking = kqvm_tls_is_nonblocking(sess_v.as.i64);
     ctx->ssl = ssl;
     ctx->fd = fd;
-    ctx->timeout_ms = timeout_v.as.i64;
-    return kqvm_tls_start(cpu, KQVM_NATIVE_ID_TLS_HANDSHAKE, delta, kqvm_tls_handshake_work, ctx);
+    ctx->timeout_ms = timeout_v.as.i64 > 0 ? timeout_v.as.i64 : 0;
+    if (!ctx->nonblocking) {
+        /* Where the socket blocks in the system (no reactor), its own limit ends the wait. */
+        kqvm_tls_apply_timeout(fd, ctx->timeout_ms);
+    }
+    return kqvm_tls_start(cpu, KQVM_NATIVE_ID_TLS_HANDSHAKE, delta, &kqvm_tls_handshake_ops, ctx);
 }
 
-static kqvm_val_t kqvm_tls_send_work(kqvm_cpu_t* cpu, void* raw, int* out_faulted) {
+static kqvm_val_t kqvm_tls_send_attempt(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
     kqvm_tls_io_ctx_t* ctx = (kqvm_tls_io_ctx_t*)raw;
     *out_faulted = 0;
     (void)cpu;
@@ -1365,6 +1412,9 @@ static kqvm_val_t kqvm_tls_send_work(kqvm_cpu_t* cpu, void* raw, int* out_faulte
     }
     int sent = SSL_write(ctx->ssl, ctx->payload, (int)ctx->payload_len);
     if (sent <= 0 && kqvm_tls_call_waits(ctx, sent)) {
+        if (kqvm_tls_hand_wait(ctx, again)) {
+            return kqvm_val_i64(KQVM_TYPE_INT32, -1);   /* made again, the same bytes */
+        }
         sent = 0;
     } else if (sent <= 0) {
         kqvm_tls_keep_socket_cause(ctx->ssl, sent);
@@ -1373,6 +1423,8 @@ static kqvm_val_t kqvm_tls_send_work(kqvm_cpu_t* cpu, void* raw, int* out_faulte
     kqvm_tls_io_ctx_free(ctx);
     return kqvm_val_i64(KQVM_TYPE_INT32, (sent < 0) ? -1 : (int64_t)sent);
 }
+
+static const kqvm_io_ops_t kqvm_tls_send_ops = {kqvm_tls_send_attempt, kqvm_tls_abort_i32};
 
 /* tls_send(ssl_handle: int64, data: array<uint8,0>) -> int32. */
 static int kqvm_native_tls_send(kqvm_cpu_t* cpu) {
@@ -1390,12 +1442,15 @@ static int kqvm_native_tls_send(kqvm_cpu_t* cpu) {
     }
     size_t delta = d0 + d1;
 
-    SSL* ssl = kqvm_tls_ssl_of(sess_v.as.i64, NULL);
+    pal_socket_t fd = PAL_SOCKET_INVALID;
+    SSL* ssl = kqvm_tls_ssl_of(sess_v.as.i64, &fd);
     kqvm_tls_io_ctx_t* ctx = (ssl != NULL) ? kqvm_tls_ctx_new() : NULL;
     if (ctx == NULL) {
         kqvm_native_write_stack(cpu, delta, kqvm_val_i64(KQVM_TYPE_INT32, -1));
         return 1;
     }
+    ctx->fd = fd;
+    ctx->timeout_ms = kqvm_tls_socket_timeout(sess_v.as.i64);
     /* The payload is COPIED out of the VM heap before the background thread
      * touches it, for the same reason net.socket's send copies: the actor is
      * parked, but its heap is not pinned. */
@@ -1412,7 +1467,7 @@ static int kqvm_native_tls_send(kqvm_cpu_t* cpu) {
         }
         memcpy(ctx->payload, data, data_len);
     }
-    return kqvm_tls_start(cpu, KQVM_NATIVE_ID_TLS_SEND, delta, kqvm_tls_send_work, ctx);
+    return kqvm_tls_start(cpu, KQVM_NATIVE_ID_TLS_SEND, delta, &kqvm_tls_send_ops, ctx);
 }
 
 /* Whether a failed SSL_read was a clean end of stream rather than an error.
@@ -1463,7 +1518,7 @@ static uint32_t kqvm_tls_take_held(int64_t handle, uint8_t* out, uint32_t cap) {
     return n;
 }
 
-static kqvm_val_t kqvm_tls_recv_work(kqvm_cpu_t* cpu, void* raw, int* out_faulted) {
+static kqvm_val_t kqvm_tls_recv_attempt(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
     kqvm_tls_io_ctx_t* ctx = (kqvm_tls_io_ctx_t*)raw;
     *out_faulted = 0;
     uint32_t want = (ctx->max_len > 0) ? (uint32_t)ctx->max_len : 0;
@@ -1478,6 +1533,10 @@ static kqvm_val_t kqvm_tls_recv_work(kqvm_cpu_t* cpu, void* raw, int* out_faulte
         pal_os_error_clear();
         got = SSL_read(ctx->ssl, buf, (int)want);
         if (got <= 0 && kqvm_tls_call_waits(ctx, got)) {
+            if (kqvm_tls_hand_wait(ctx, again)) {
+                free(buf);
+                return kqvm_val_i64(KQVM_TYPE_INT64, 0);
+            }
             got = 0;
         } else if (got <= 0) {
             failed = !kqvm_tls_read_is_eof(ctx->ssl, got);
@@ -1497,6 +1556,19 @@ static kqvm_val_t kqvm_tls_recv_work(kqvm_cpu_t* cpu, void* raw, int* out_faulte
     return result;
 }
 
+/* A receive that could not end -- its time limit passed, its socket was closed: failed, as a
+ * receive whose system time limit passes fails. */
+static kqvm_val_t kqvm_tls_recv_abort(kqvm_cpu_t* cpu, void* raw, int reason, int* out_faulted) {
+    (void)reason;
+    *out_faulted = 0;
+    kqvm_tls_io_ctx_t* ctx = (kqvm_tls_io_ctx_t*)raw;
+    kqvm_tls_set_recv_failed(ctx->handle, 1);
+    kqvm_tls_io_ctx_free(ctx);
+    return kqvm_tls_make_bytes(cpu, NULL, 0);
+}
+
+static const kqvm_io_ops_t kqvm_tls_recv_ops = {kqvm_tls_recv_attempt, kqvm_tls_recv_abort};
+
 /* tls_recv(ssl_handle: int64, max_bytes: int32) -> array<uint8,0>. */
 static int kqvm_native_tls_recv(kqvm_cpu_t* cpu) {
     if (kqvm_cpu_blocking_resume(cpu, KQVM_NATIVE_ID_TLS_RECV)) {
@@ -1509,7 +1581,8 @@ static int kqvm_native_tls_recv(kqvm_cpu_t* cpu) {
     kqvm_val_t max_v = kqvm_native_read_stack(cpu, d0, &d1);
     size_t delta = d0 + d1;
 
-    SSL* ssl = kqvm_tls_ssl_of(sess_v.as.i64, NULL);
+    pal_socket_t fd = PAL_SOCKET_INVALID;
+    SSL* ssl = kqvm_tls_ssl_of(sess_v.as.i64, &fd);
     kqvm_tls_io_ctx_t* ctx = (ssl != NULL) ? kqvm_tls_ctx_new() : NULL;
     if (ctx == NULL) {
         /* An unknown session reads as failed, not as a clean EOF --
@@ -1521,8 +1594,10 @@ static int kqvm_native_tls_recv(kqvm_cpu_t* cpu) {
     ctx->handle = sess_v.as.i64;
     ctx->nonblocking = kqvm_tls_is_nonblocking(sess_v.as.i64);
     ctx->ssl = ssl;
+    ctx->fd = fd;
+    ctx->timeout_ms = kqvm_tls_socket_timeout(sess_v.as.i64);
     ctx->max_len = (int32_t)max_v.as.i64;
-    return kqvm_tls_start(cpu, KQVM_NATIVE_ID_TLS_RECV, delta, kqvm_tls_recv_work, ctx);
+    return kqvm_tls_start(cpu, KQVM_NATIVE_ID_TLS_RECV, delta, &kqvm_tls_recv_ops, ctx);
 }
 
 /* The length of the longest prefix of `data` that does not end inside a UTF-8 sequence (a lead
@@ -1567,7 +1642,7 @@ static void kqvm_tls_text_read(kqvm_tls_io_ctx_t* ctx, int ret, uint32_t* len, i
  * there; a character still not complete (its bytes not come yet) is kept in the session for the
  * next read, so the bytes given never end inside one -- but at the end of the stream, which
  * gives them all. */
-static kqvm_val_t kqvm_tls_recv_text_work(kqvm_cpu_t* cpu, void* raw, int* out_faulted) {
+static kqvm_val_t kqvm_tls_recv_text_attempt(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
     kqvm_tls_io_ctx_t* ctx = (kqvm_tls_io_ctx_t*)raw;
     *out_faulted = 0;
     uint32_t want = (ctx->max_len > 0) ? (uint32_t)ctx->max_len : 0;
@@ -1592,6 +1667,24 @@ static kqvm_val_t kqvm_tls_recv_text_work(kqvm_cpu_t* cpu, void* raw, int* out_f
             kqvm_tls_text_read(ctx, SSL_read(ctx->ssl, buf + len, need), &len, &waits, &ended, &failed);
         }
     }
+    if (waits && ctx->again != 0) {
+        /* Over a blocking socket: what came is given, unless it is no whole character yet --
+         * then it is kept, and the call waits for the rest. */
+        uint32_t whole = len > 0 ? kqvm_tls_utf8_cut(buf, len) : 0;
+        if (whole == 0) {
+            pal_mutex_lock(g_kqvm_tls_mutex);
+            kqvm_tls_sess_slot_t* slot = kqvm_tls_session_locked(ctx->handle);
+            if (slot != NULL && len > 0) {
+                memcpy(slot->held, buf, len);
+                slot->held_len = len;
+            }
+            pal_mutex_unlock(g_kqvm_tls_mutex);
+            free(buf);
+            kqvm_tls_hand_wait(ctx, again);
+            return kqvm_val_i64(KQVM_TYPE_INT64, 0);
+        }
+        ctx->again = 0;
+    }
     uint32_t give = failed ? 0 : len;
     if (!failed && !ended) {
         uint32_t cut = kqvm_tls_utf8_cut(buf, len);
@@ -1613,8 +1706,10 @@ static kqvm_val_t kqvm_tls_recv_text_work(kqvm_cpu_t* cpu, void* raw, int* out_f
     return result;
 }
 
+static const kqvm_io_ops_t kqvm_tls_recv_text_ops = {kqvm_tls_recv_text_attempt, kqvm_tls_recv_abort};
+
 /* tls_recv_text(ssl_handle: int64, max_bytes: int32) -> array<uint8,0>: bytes that never end
- * inside a UTF-8 character (kqvm_tls_recv_text_work); empty with tls_recv_failed for a failure,
+ * inside a UTF-8 character (kqvm_tls_recv_text_attempt); empty with tls_recv_failed for a failure,
  * with tls_io_state for a wait, else the end of the stream. */
 static int kqvm_native_tls_recv_text(kqvm_cpu_t* cpu) {
     if (kqvm_cpu_blocking_resume(cpu, KQVM_NATIVE_ID_TLS_RECV_TEXT)) {
@@ -1627,7 +1722,8 @@ static int kqvm_native_tls_recv_text(kqvm_cpu_t* cpu) {
     kqvm_val_t max_v = kqvm_native_read_stack(cpu, d0, &d1);
     size_t delta = d0 + d1;
 
-    SSL* ssl = kqvm_tls_ssl_of(sess_v.as.i64, NULL);
+    pal_socket_t fd = PAL_SOCKET_INVALID;
+    SSL* ssl = kqvm_tls_ssl_of(sess_v.as.i64, &fd);
     kqvm_tls_io_ctx_t* ctx = (ssl != NULL) ? kqvm_tls_ctx_new() : NULL;
     if (ctx == NULL) {
         kqvm_tls_set_recv_failed(sess_v.as.i64, 1);
@@ -1637,8 +1733,10 @@ static int kqvm_native_tls_recv_text(kqvm_cpu_t* cpu) {
     ctx->handle = sess_v.as.i64;
     ctx->nonblocking = kqvm_tls_is_nonblocking(sess_v.as.i64);
     ctx->ssl = ssl;
+    ctx->fd = fd;
+    ctx->timeout_ms = kqvm_tls_socket_timeout(sess_v.as.i64);
     ctx->max_len = (int32_t)max_v.as.i64;
-    return kqvm_tls_start(cpu, KQVM_NATIVE_ID_TLS_RECV_TEXT, delta, kqvm_tls_recv_text_work, ctx);
+    return kqvm_tls_start(cpu, KQVM_NATIVE_ID_TLS_RECV_TEXT, delta, &kqvm_tls_recv_text_ops, ctx);
 }
 
 /* tls_recv_failed(ssl_handle: int64) -> bool. */
@@ -1823,16 +1921,25 @@ static int kqvm_native_tls_get_version(kqvm_cpu_t* cpu) {
 
 /* ---- Teardown ----------------------------------------------------------- */
 
-static kqvm_val_t kqvm_tls_shutdown_work(kqvm_cpu_t* cpu, void* raw, int* out_faulted) {
+static kqvm_val_t kqvm_tls_shutdown_attempt(kqvm_cpu_t* cpu, void* raw, uint32_t* again, int* out_faulted) {
     kqvm_tls_io_ctx_t* ctx = (kqvm_tls_io_ctx_t*)raw;
     *out_faulted = 0;
     (void)cpu;
     /* 0 means "our close_notify went out, the peer's has not come back yet";
      * a second call waits for it, which is what makes the descriptor safe to
-     * keep using afterwards. */
+     * keep using afterwards. Made again after a wait, the call goes on from where it is. */
     int ret = SSL_shutdown(ctx->ssl);
     if (ret == 0 && !ctx->nonblocking) {
         ret = SSL_shutdown(ctx->ssl);
+    }
+    if (ret < 0 && !ctx->nonblocking) {
+        int waits = kqvm_tls_waits_for(ctx->ssl, ret);
+        if (waits != 0) {
+            ERR_clear_error();
+            pal_os_error_clear();
+            *again = waits == KQVM_TLS_STATE_WANTS_WRITE ? KQVM_IO_WRITE : KQVM_IO_READ;
+            return kqvm_val_i64(KQVM_TYPE_BOOL, 0);
+        }
     }
     /* Over a non-blocking socket, close_notify goes out (or would have) and the peer's is not
      * waited for. */
@@ -1844,6 +1951,21 @@ static kqvm_val_t kqvm_tls_shutdown_work(kqvm_cpu_t* cpu, void* raw, int* out_fa
     kqvm_tls_io_ctx_free(ctx);
     return kqvm_val_i64(KQVM_TYPE_BOOL, ok ? 1 : 0);
 }
+
+/* A shutdown whose peer never answered: the session is freed all the same, and the call
+ * failed. */
+static kqvm_val_t kqvm_tls_shutdown_abort(kqvm_cpu_t* cpu, void* raw, int reason, int* out_faulted) {
+    (void)cpu;
+    (void)reason;
+    *out_faulted = 0;
+    kqvm_tls_io_ctx_t* ctx = (kqvm_tls_io_ctx_t*)raw;
+    ERR_clear_error();
+    SSL_free(ctx->ssl);
+    kqvm_tls_io_ctx_free(ctx);
+    return kqvm_val_i64(KQVM_TYPE_BOOL, 0);
+}
+
+static const kqvm_io_ops_t kqvm_tls_shutdown_ops = {kqvm_tls_shutdown_attempt, kqvm_tls_shutdown_abort};
 
 /* tls_shutdown(ssl_handle: int64) -> bool -- send close_notify and drop the
  * TLS layer, leaving the TCP socket open and usable under its original
@@ -1862,11 +1984,13 @@ static int kqvm_native_tls_shutdown(kqvm_cpu_t* cpu) {
     kqvm_val_t sess_v = kqvm_native_read_stack(cpu, 0, &d0);
 
     int nonblocking = kqvm_tls_is_nonblocking(sess_v.as.i64);
+    int64_t timeout_ms = kqvm_tls_socket_timeout(sess_v.as.i64);
     /* The slot is emptied BEFORE the work runs, so a second shutdown on the
      * same handle cannot reach an SSL the first one is about to free. */
     pal_mutex_lock(g_kqvm_tls_mutex);
     kqvm_tls_sess_slot_t* slot = kqvm_tls_session_locked(sess_v.as.i64);
     SSL* ssl = (slot != NULL) ? slot->ssl : NULL;
+    pal_socket_t fd = (slot != NULL) ? slot->fd : PAL_SOCKET_INVALID;
     if (slot != NULL) {
         slot->ssl = NULL;
         slot->held_len = 0;
@@ -1883,9 +2007,11 @@ static int kqvm_native_tls_shutdown(kqvm_cpu_t* cpu) {
         return 1;
     }
     ctx->ssl = ssl;
+    ctx->fd = fd;
     ctx->handle = sess_v.as.i64;
     ctx->nonblocking = nonblocking;
-    return kqvm_tls_start(cpu, KQVM_NATIVE_ID_TLS_SHUTDOWN, d0, kqvm_tls_shutdown_work, ctx);
+    ctx->timeout_ms = timeout_ms;
+    return kqvm_tls_start(cpu, KQVM_NATIVE_ID_TLS_SHUTDOWN, d0, &kqvm_tls_shutdown_ops, ctx);
 }
 
 /* tls_close(ssl_handle: int64) -> bool -- close the TLS session AND the
@@ -1918,6 +2044,7 @@ static int kqvm_native_tls_close(kqvm_cpu_t* cpu) {
         ERR_clear_error();
     }
     if (fd != PAL_SOCKET_INVALID) {
+        kqvm_io_closing(fd);
         pal_socket_close(fd);
     }
     if (sock_handle != 0) {

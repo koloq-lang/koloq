@@ -872,6 +872,19 @@ int pal_socket_connect(pal_socket_t sock, int family, const char* addr, uint16_t
     return 0;
 }
 
+int pal_socket_connect_finish(pal_socket_t sock) {
+    int err = 0;
+    int len = (int)sizeof(err);
+    if (getsockopt((SOCKET)sock, SOL_SOCKET, SO_ERROR, (char*)&err, &len) != 0) {
+        return 0;
+    }
+    if (err != 0) {
+        SetLastError((DWORD)err);
+        return 0;
+    }
+    return 1;
+}
+
 static int pal_win32_io_len(size_t len) {
     return (len > 0x7FFFFFFF) ? 0x7FFFFFFF : (int)len;
 }
@@ -972,6 +985,39 @@ int pal_socket_wait(pal_socket_t sock, int for_write, int64_t timeout_ms) {
 
 void pal_socket_shutdown(pal_socket_t sock) {
     (void)shutdown((SOCKET)sock, SD_BOTH);
+}
+
+/* No poller on Windows yet: pal_poller_open returns NULL and the caller keeps a thread per
+ * blocking call. */
+struct pal_poller {
+    int unused;
+};
+
+pal_poller_t* pal_poller_open(void) {
+    return NULL;
+}
+
+int pal_poller_add(pal_poller_t* p, pal_socket_t sock, uint32_t interest, void* token) {
+    (void)p, (void)sock, (void)interest, (void)token;
+    return 0;
+}
+
+int pal_poller_remove(pal_poller_t* p, pal_socket_t sock) {
+    (void)p, (void)sock;
+    return 0;
+}
+
+int pal_poller_wait(pal_poller_t* p, pal_poll_event_t* out, int cap, int64_t timeout_ms) {
+    (void)p, (void)out, (void)cap, (void)timeout_ms;
+    return -1;
+}
+
+void pal_poller_wake(pal_poller_t* p) {
+    (void)p;
+}
+
+void pal_poller_close(pal_poller_t* p) {
+    (void)p;
 }
 
 int pal_random_bytes(void* out, size_t n) {
@@ -2492,6 +2538,27 @@ int pal_process_signal(pal_process_t* p, int os_signum) {
         return GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, p->pid) != 0;
     }
     return 0;
+}
+
+/* No gentle stop for another process here: the child and its job end at once, as
+ * pal_process_signal's SIGTERM. Nothing left to stop (the child ended) is a success. */
+int pal_process_terminate(pal_process_t* p) {
+    return p->h == NULL || pal_win32_process_terminate(p);
+}
+
+/* The job's processes while it is known; once the child has ended its job is closed
+ * (pal_win32_process_ended) and what it left is no longer counted. */
+int pal_process_group_alive(pal_process_t* p) {
+    if (p->h == NULL) {
+        return 0;
+    }
+    if (p->job != NULL) {
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
+        if (QueryInformationJobObject(p->job, JobObjectBasicAccountingInformation, &info, sizeof(info), NULL)) {
+            return info.ActiveProcesses > 0;
+        }
+    }
+    return WaitForSingleObject(p->h, 0) == WAIT_TIMEOUT;
 }
 
 int64_t pal_process_id(const pal_process_t* p) {
