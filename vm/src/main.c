@@ -5,6 +5,7 @@
  * `kqvm <file.kqx> [--heap-size N] [--stack-size N] ...`; the exit code is the
  * program's halt code, 1 on a load error or a fault.
  */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -786,8 +787,19 @@ static int kqvm_run(int argc, char** argv) {
     if (worker_count == 0) worker_count = kqvm_runtime_config_pool_threads("actors", 6);
     if (worker_count == 0) worker_count = pal_hardware_concurrency();
     kqvm_scheduler_t sched;
+    errno = 0;
     if (!kqvm_scheduler_init(&sched, &actor_registry) || !kqvm_scheduler_start(&sched, worker_count)) {
-        fprintf(stderr, "kqvm: error[KQVM-E307]: failed to start the actor scheduler\n");
+        int start_errno = errno;
+        const char* reason = start_errno == EAGAIN ? "EAGAIN" : start_errno == ENOMEM ? "ENOMEM" : NULL;
+        if (reason != NULL) {
+            fprintf(stderr,
+                    "kqvm: error[KQVM-E307]: failed to start the actor scheduler: the system refused a thread "
+                    "(%s, not enough memory or address space for %zu workers) -- use a smaller --heap-size, "
+                    "or fewer threads (--workers N)\n",
+                    reason, worker_count);
+        } else {
+            fprintf(stderr, "kqvm: error[KQVM-E307]: failed to start the actor scheduler\n");
+        }
         kqvm_signal_manager_destroy();
         kqvm_frozen_helper_stop(&frozen_region);
     kqvm_actor_registry_destroy(&actor_registry);
