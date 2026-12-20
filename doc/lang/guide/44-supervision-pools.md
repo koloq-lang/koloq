@@ -212,7 +212,9 @@ try {
 
 By default all actors are multiplexed over a **single shared worker pool**. A worker is
 busy only while processing a message, and `await` steps suspend as continuations rather
-than blocking a worker — so the actor count is bounded by memory, not by OS threads.
+than blocking a worker — so the actor count is bounded by memory, not by OS threads. A
+call on a socket that waits ([`net.socket`](81-net.socket.md#813-non-blocking-sockets),
+[`net.tls`](104-net.tls.md)) suspends its actor the same way.
 
 Naming a separate pool is an **advanced**, optional choice used for *isolation* of
 workload types, not for correctness:

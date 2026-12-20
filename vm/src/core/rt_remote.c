@@ -38,6 +38,14 @@ typedef struct kqvm_remote_binding {
     struct kqvm_remote_binding* next;
 } kqvm_remote_binding_t;
 
+/* An identity whose actor left this node, and the node that has it now (net.link.moved): what a
+ * NOT-HERE for it names, as a node reads its placement (4.8 r. 13 bis). */
+typedef struct kqvm_remote_moved {
+    char* url;
+    char* node;
+    struct kqvm_remote_moved* next;
+} kqvm_remote_moved_t;
+
 /* A call gone out that waits for its reply: its correlation (the MESSAGE carries it), its link and
  * the number of its frame there, which a REFUSAL or a NOT-HERE names. */
 typedef struct kqvm_remote_call {
@@ -86,6 +94,7 @@ static kqvm_actor_registry_t* g_reg = NULL;
 static const kqvm_rtti_table_t* g_rtti = NULL;
 static const kqvm_globals_t* g_globals = NULL;
 static kqvm_remote_binding_t* g_bindings = NULL;
+static kqvm_remote_moved_t* g_moved = NULL;
 static kqvm_remote_call_t* g_calls = NULL;
 static kqvm_remote_seq_t* g_out_seqs = NULL;
 static kqvm_remote_seq_t* g_in_seqs = NULL;
@@ -216,6 +225,37 @@ static void on_cancel(uint64_t link, const uint8_t* body, size_t len) {
     pal_mutex_unlock(g_mutex);
 }
 
+/* The note of `url` taken out of the list, or NULL; under g_mutex. */
+static kqvm_remote_moved_t* moved_take_locked(const char* url) {
+    for (kqvm_remote_moved_t** at = &g_moved; *at != NULL; at = &(*at)->next) {
+        if (strcmp((*at)->url, url) == 0) {
+            kqvm_remote_moved_t* m = *at;
+            *at = m->next;
+            return m;
+        }
+    }
+    return NULL;
+}
+
+static void moved_free(kqvm_remote_moved_t* m) {
+    if (m == NULL) return;
+    free(m->url);
+    free(m->node);
+    free(m);
+}
+
+/* The node an identity of `len` bytes left for, into `node` (`cap` bytes): "" when none is noted;
+ * under g_mutex. */
+static void moved_node_locked(const char* url, size_t len, char* node, size_t cap) {
+    node[0] = '\0';
+    for (kqvm_remote_moved_t* m = g_moved; m != NULL; m = m->next) {
+        if (strlen(m->url) == len && memcmp(m->url, url, len) == 0) {
+            snprintf(node, cap, "%s", m->node);
+            return;
+        }
+    }
+}
+
 int kqvm_remote_bind(kqvm_actor_registry_t* reg, uint64_t actor_id, const char* url, uint64_t epoch, uint64_t since) {
     (void)reg;
     if (g_mutex == NULL || url == NULL) return KQVM_REMOTE_BIND_FAILED;
@@ -242,7 +282,9 @@ int kqvm_remote_bind(kqvm_actor_registry_t* reg, uint64_t actor_id, const char* 
     }
     b->next = g_bindings;
     g_bindings = b;
+    kqvm_remote_moved_t* back = moved_take_locked(url);   /* the actor is here again */
     pal_mutex_unlock(g_mutex);
+    moved_free(back);
     return KQVM_REMOTE_BIND_OK;
 }
 
@@ -261,6 +303,29 @@ int kqvm_remote_unbind(const char* url) {
     if (gone == NULL) return 0;
     free(gone->url);
     free(gone);
+    return 1;
+}
+
+int kqvm_remote_moved(const char* url, const char* node) {
+    if (g_mutex == NULL || url == NULL || node == NULL) return 0;
+    kqvm_remote_moved_t* m = (kqvm_remote_moved_t*)calloc(1, sizeof *m);
+    char* u = strdup(url);
+    char* n = strdup(node);
+    if (m == NULL || u == NULL || n == NULL) {
+        free(m);
+        free(u);
+        free(n);
+        return 0;
+    }
+    m->url = u;
+    m->node = n;
+    (void)kqvm_remote_unbind(url);
+    pal_mutex_lock(g_mutex);
+    kqvm_remote_moved_t* before = moved_take_locked(url);   /* the last node said wins */
+    m->next = g_moved;
+    g_moved = m;
+    pal_mutex_unlock(g_mutex);
+    moved_free(before);
     return 1;
 }
 
@@ -1128,12 +1193,15 @@ static void on_message(uint64_t link, const uint8_t* body, size_t len) {
             break;
         }
     }
+    /* where it went, when this node was told: what a NOT-HERE says (4.8 r. 13 bis) */
+    char moved_to[KQVM_LINK_NODE_MAX + 1];
+    moved_node_locked(m->target.bytes, m->target.len, moved_to, sizeof moved_to);
     pal_mutex_unlock(g_mutex);
     kqvm_actor_t* actor = bound ? kqvm_actor_lookup(g_reg, actor_id) : NULL;
     if (actor == NULL) {
         kqvm_frame_buf_t b;
         kqvm_frame_buf_init(&b);
-        kqvm_frame_write_not_here(&b, m->frame, "", 0);
+        kqvm_frame_write_not_here(&b, m->frame, moved_to, strlen(moved_to));
         write_control(link, &b);
         free(m);
         return;
@@ -1148,7 +1216,7 @@ static void on_message(uint64_t link, const uint8_t* body, size_t len) {
     if (m->target_epoch > bound_epoch) {
         kqvm_frame_buf_t b;
         kqvm_frame_buf_init(&b);
-        kqvm_frame_write_not_here(&b, m->frame, "", 0);
+        kqvm_frame_write_not_here(&b, m->frame, moved_to, strlen(moved_to));
         write_control(link, &b);
         free(m);
         return;

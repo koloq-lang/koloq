@@ -1,0 +1,544 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+Module `metrics` — the counters, gauges and histograms of a program, in the text format
+a supervision tool reads (the Prometheus text exposition format, version 0.0.4: Prometheus,
+VictoriaMetrics, the OpenTelemetry Collector). Explicit import: `import metrics`; its
+sub-module `metrics.health` adds the liveness and readiness probes and the HTTP routes.
+
+The values live in the VM, outside every heap: a `Counter`, a `Gauge` or a `Histogram` is
+a struct of two numbers that names one of them. Held in a module `val`, it is plain data
+that every actor reads (guide 39.7): each actor updates the same series, without a message
+and without losing an update.
+
+```koloq no-check
+val REQUESTS : struct metrics.Counter = metrics.counter("http_requests_total", "Requests served")
+REQUESTS.inc()
+io.print(metrics.text())
+```
+@since 1.0
+#/
+module metrics
+
+#require(library="base.kqs")
+import root
+import stdext
+import time
+import lang.vm
+
+// ---------------------------------------------------------------------------
+// Error
+// ---------------------------------------------------------------------------
+
+/#
+A metric that cannot be made or updated: a name or a label the format refuses, a name
+already taken by another kind, other labels or other bounds, the wrong number of label
+values, a counter decreased, or the store full (4096 metrics, 65536 series). `message` says
+which.
+@since 1.0
+#/
+export class MetricsException extends root.Exception {
+    /# Builds the exception. #/
+    fn init() {
+        super.init()
+    }
+}
+
+fn __fail(message : string) {
+    var e : MetricsException = MetricsException()
+    e.message = message
+    throw e
+}
+
+// ---------------------------------------------------------------------------
+// Natives (the store of the VM, metrics_natives.c)
+// ---------------------------------------------------------------------------
+
+#native(function="metrics_register", id=0x2001)
+fn __register(name : string, kind : int32, help : string, label_names : array<string>, bounds : array<float64>) -> int64
+
+#native(function="metrics_series", id=0x2002)
+fn __series(family : int64, label_values : array<string>) -> int64
+
+#native(function="metrics_add", id=0x2003)
+fn __add(series : int64, delta : float64)
+
+#native(function="metrics_set", id=0x2004)
+fn __set(series : int64, value : float64)
+
+#native(function="metrics_observe", id=0x2005)
+fn __observe(series : int64, value : float64)
+
+#native(function="metrics_value", id=0x2006)
+fn __value(series : int64) -> float64
+
+#native(function="metrics_text", id=0x2007)
+fn __text() -> string
+
+#native(function="metrics_find", id=0x200A)
+fn __find(name : string) -> int64
+
+const __COUNTER : int32 = 0
+const __GAUGE : int32 = 1
+const __HISTOGRAM : int32 = 2
+
+// ---------------------------------------------------------------------------
+// The exposition
+// ---------------------------------------------------------------------------
+
+/# The `Content-Type` of `text()`'s answer over HTTP. @since 1.0 #/
+export const CONTENT_TYPE : string = "text/plain; version=0.0.4; charset=utf-8"
+
+/#
+The bounds of a histogram of durations in seconds, from 5 ms to 10 s: those of the
+Prometheus clients.
+@since 1.0
+#/
+export val DEFAULT_BUCKETS : array<float64> = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+
+/#
+Every metric of the program in the text exposition format: for each, in the order it was
+made, its `# HELP` and `# TYPE` lines, then one line per series in the order its labels were
+first used; a histogram gives its cumulative `_bucket` lines up to `le="+Inf"`, its `_sum`
+and its `_count`. What every actor updated is there; after `register_vm`, the VM's metrics are
+read at that moment.
+@returns  The text, ending with a line break; "" with no metric.
+@since 1.0
+#/
+export fn text() -> string {
+    if __find(__VM_HEAP_SIZE) >= 0 {
+        __read_vm()
+    }
+    return __text()
+}
+
+// ---------------------------------------------------------------------------
+// The VM's metrics (lang.vm)
+// ---------------------------------------------------------------------------
+
+const __VM_HEAP_SIZE : string = "koloq_vm_heap_size_bytes"
+
+/#
+Adds the metrics of the VM the program runs in, from `lang.vm.metrics()`, read again at each
+`text()`: `koloq_vm_heap_size_bytes` and `koloq_vm_heap_used_bytes` (every heap held),
+`koloq_vm_gc_total` and `koloq_vm_gc_seconds_total` (the collections since the start, and
+their time), `koloq_vm_gc_pause_max_seconds` (the longest), `koloq_vm_actors` and
+`koloq_vm_heaps_held` (`main` aside), `koloq_vm_mailbox_messages` (waiting in every mailbox)
+and `koloq_vm_mailbox_max_messages` (in the longest). Called again, it changes nothing.
+Reading them walks every actor: cheap for a scrape every few seconds.
+@since 1.0
+#/
+export fn register_vm() {
+    _ = gauge(__VM_HEAP_SIZE, "Bytes reserved for the heaps held: main's and each actor's.")
+    _ = gauge("koloq_vm_heap_used_bytes", "Bytes of the objects in the heaps held, not freed yet.")
+    _ = counter("koloq_vm_gc_total", "Collections since the start, in every heap.")
+    _ = counter("koloq_vm_gc_seconds_total", "Seconds the collections took, in every heap.")
+    _ = gauge("koloq_vm_gc_pause_max_seconds", "Seconds of the longest collection, in any heap.")
+    _ = gauge("koloq_vm_actors", "Actors alive, main aside.")
+    _ = gauge("koloq_vm_heaps_held", "Actors whose heap is still held, main aside.")
+    _ = gauge("koloq_vm_mailbox_messages", "Messages waiting in every mailbox.")
+    _ = gauge("koloq_vm_mailbox_max_messages", "Messages waiting in the longest mailbox.")
+}
+
+// Sets the VM's metrics from a snapshot; the counters are set too, as they count from the
+// start of the program.
+fn __read_vm() {
+    var m : struct lang.vm.VmMetrics = lang.vm.metrics()
+    __set_named(__VM_HEAP_SIZE, cast<float64>(m.heap_size))
+    __set_named("koloq_vm_heap_used_bytes", cast<float64>(m.heap_used))
+    __set_named("koloq_vm_gc_total", cast<float64>(m.gc_count))
+    __set_named("koloq_vm_gc_seconds_total", m.gc_time_total)
+    __set_named("koloq_vm_gc_pause_max_seconds", m.gc_pause_max)
+    __set_named("koloq_vm_actors", cast<float64>(m.actors))
+    __set_named("koloq_vm_heaps_held", cast<float64>(m.heaps_held))
+    __set_named("koloq_vm_mailbox_messages", cast<float64>(m.mailbox_total))
+    __set_named("koloq_vm_mailbox_max_messages", cast<float64>(m.mailbox_max))
+}
+
+fn __set_named(name : string, v : float64) {
+    var family : int64 = __find(name)
+    if family >= 0 {
+        __set(__series(family, []), v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checks
+// ---------------------------------------------------------------------------
+
+fn __is_letter(c : uint8) -> bool {
+    return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95
+}
+
+fn __is_digit(c : uint8) -> bool {
+    return c >= 48 and c <= 57
+}
+
+// A metric name: [a-zA-Z_:][a-zA-Z0-9_:]*
+fn __check_name(name : string) {
+    var b : array<uint8> = name.bytes()
+    var ok : bool = b.len() > 0
+    var i : int32 = 0
+    while ok and i < b.len() {
+        var c : uint8 = b[i]
+        ok = __is_letter(c) or c == 58 or (i > 0 and __is_digit(c))
+        i = i + 1
+    }
+    if not ok {
+        __fail("'{name}' is not a metric name: letters, digits, '_' and ':', not a digit first")
+    }
+}
+
+// Label names: [a-zA-Z_][a-zA-Z0-9_]*, not `__`-prefixed (reserved), each once; `le` is a
+// histogram's own.
+fn __check_labels(label_names : array<string>, kind : int32) {
+    var i : int32 = 0
+    while i < label_names.len() {
+        var label : string = label_names[i]
+        var b : array<uint8> = label.bytes()
+        var ok : bool = b.len() > 0 and not label.starts_with("__")
+        var k : int32 = 0
+        while ok and k < b.len() {
+            ok = __is_letter(b[k]) or (k > 0 and __is_digit(b[k]))
+            k = k + 1
+        }
+        if not ok {
+            __fail("'{label}' is not a label name: letters, digits and '_', not a digit nor '__' first")
+        }
+        if kind == __HISTOGRAM and label == "le" {
+            __fail("'le' is the label of a histogram's buckets: give another name")
+        }
+        var j : int32 = 0
+        while j < i {
+            if label_names[j] == label {
+                __fail("the label '{label}' is given twice")
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+fn __check_bounds(bounds : array<float64>) {
+    if bounds.len() == 0 {
+        __fail("a histogram needs at least one bound")
+    }
+    var i : int32 = 0
+    while i < bounds.len() {
+        var v : float64 = bounds[i]
+        if v != v or (i > 0 and v <= bounds[i - 1]) {
+            __fail("the bounds of a histogram are numbers in increasing order")
+        }
+        i = i + 1
+    }
+}
+
+fn __make(name : string, kind : int32, help : string, label_names : array<string>, bounds : array<float64>) -> int64 {
+    __check_name(name)
+    __check_labels(label_names, kind)
+    var family : int64 = __register(name, kind, help, label_names, bounds)
+    if family == -1 {
+        __fail("'{name}' is already a metric of another kind, other labels or other bounds")
+    }
+    if family < 0 {
+        __fail("no room for the metric '{name}': the store holds 4096 metrics")
+    }
+    return family
+}
+
+// The series of `family` for these values: its number.
+fn __series_of(family : int64, values : array<string>) -> int64 {
+    var series : int64 = __series(family, values)
+    if series == -4 {
+        __fail("a value for each label is needed: {values.len()} given")
+    }
+    if series < 0 {
+        __fail("no room for another series: the store holds 65536")
+    }
+    return series
+}
+
+fn __no_series(series : int64) {
+    if series < 0 {
+        __fail("a metric with labels is updated through labels([...])")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Counter
+// ---------------------------------------------------------------------------
+
+/#
+A value that only goes up: requests served, bytes sent, errors. Made by `counter` or
+`counter_with`; with labels, `labels` gives the counter of one set of values.
+@field family  The metric's number in the VM's store.
+@field series  The series' number; -1 for a metric with labels, before `labels`.
+@since 1.0
+#/
+export struct Counter {
+    family : int64,
+    series : int64
+}
+
+/#
+The counter `name`, without labels; made at its first call, the same one after.
+@param name  The metric's name, `[a-zA-Z_:][a-zA-Z0-9_:]*`; by custom, ending in `_total`.
+@param help  What it counts, on its `# HELP` line.
+@returns     The counter, at 0 when new.
+@throws MetricsException  If the name is not one, or is taken by another kind.
+@since 1.0
+#/
+export fn counter(name : string, help : string) -> struct Counter {
+    var family : int64 = __make(name, __COUNTER, help, [], [])
+    var c : struct Counter = { family: family, series: __series_of(family, []) }
+    return c
+}
+
+/#
+The counter `name` with labels: one series per set of values, made at its first use through
+`labels`.
+@param name         The metric's name.
+@param help         What it counts.
+@param label_names  The names of its labels, `[a-zA-Z_][a-zA-Z0-9_]*`.
+@returns            The counter, to update through `labels`.
+@throws MetricsException  If a name is not one, or the name is taken otherwise.
+@since 1.0
+#/
+export fn counter_with(name : string, help : string, label_names : array<string>) -> struct Counter {
+    var c : struct Counter = { family: __make(name, __COUNTER, help, label_names, []), series: -1 }
+    return c
+}
+
+/# The methods of a `Counter`. @since 1.0 #/
+export extension<myself : C is struct Counter> {
+    /#
+    The counter of one set of label values, made at its first use.
+    @param values  One value per label name, in their order.
+    @returns       The counter of these values.
+    @throws MetricsException  If the count of values is not that of the labels.
+    #/
+    fn labels(values : array<string>) -> struct Counter {
+        var c : struct Counter = { family: myself.family, series: __series_of(myself.family, values) }
+        return c
+    }
+
+    /# Adds 1. @throws MetricsException  On a counter with labels, without `labels`. #/
+    fn inc() {
+        __no_series(myself.series)
+        __add(myself.series, 1.0)
+    }
+
+    /#
+    Adds `n`.
+    @param n  What to add, 0 or more.
+    @throws MetricsException  If `n` is negative or not a number: a counter only goes up.
+    #/
+    fn add(n : float64) {
+        __no_series(myself.series)
+        if not (n >= 0.0) {
+            __fail("a counter only goes up: {n} added")
+        }
+        __add(myself.series, n)
+    }
+
+    /# Its value now. #/
+    fn value() -> float64 {
+        __no_series(myself.series)
+        return __value(myself.series)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gauge
+// ---------------------------------------------------------------------------
+
+/#
+A value that goes up and down: requests in progress, a queue's length, a temperature.
+@field family  The metric's number in the VM's store.
+@field series  The series' number; -1 for a metric with labels, before `labels`.
+@since 1.0
+#/
+export struct Gauge {
+    family : int64,
+    series : int64
+}
+
+/#
+The gauge `name`, without labels; made at its first call, the same one after.
+@param name  The metric's name.
+@param help  What it measures.
+@returns     The gauge, at 0 when new.
+@throws MetricsException  If the name is not one, or is taken by another kind.
+@since 1.0
+#/
+export fn gauge(name : string, help : string) -> struct Gauge {
+    var family : int64 = __make(name, __GAUGE, help, [], [])
+    var g : struct Gauge = { family: family, series: __series_of(family, []) }
+    return g
+}
+
+/#
+The gauge `name` with labels, to update through `labels`.
+@param name         The metric's name.
+@param help         What it measures.
+@param label_names  The names of its labels.
+@returns            The gauge.
+@throws MetricsException  If a name is not one, or the name is taken otherwise.
+@since 1.0
+#/
+export fn gauge_with(name : string, help : string, label_names : array<string>) -> struct Gauge {
+    var g : struct Gauge = { family: __make(name, __GAUGE, help, label_names, []), series: -1 }
+    return g
+}
+
+/# The methods of a `Gauge`. @since 1.0 #/
+export extension<myself : G is struct Gauge> {
+    /#
+    The gauge of one set of label values, made at its first use.
+    @param values  One value per label name, in their order.
+    @returns       The gauge of these values.
+    @throws MetricsException  If the count of values is not that of the labels.
+    #/
+    fn labels(values : array<string>) -> struct Gauge {
+        var g : struct Gauge = { family: myself.family, series: __series_of(myself.family, values) }
+        return g
+    }
+
+    /# Sets it to `v`. @param v  The value. #/
+    fn set(v : float64) {
+        __no_series(myself.series)
+        __set(myself.series, v)
+    }
+
+    /# Adds `v`, which may be negative. @param v  The change. #/
+    fn add(v : float64) {
+        __no_series(myself.series)
+        __add(myself.series, v)
+    }
+
+    /# Adds 1. #/
+    fn inc() {
+        __no_series(myself.series)
+        __add(myself.series, 1.0)
+    }
+
+    /# Takes 1 away. #/
+    fn dec() {
+        __no_series(myself.series)
+        __add(myself.series, -1.0)
+    }
+
+    /# Its value now. #/
+    fn value() -> float64 {
+        __no_series(myself.series)
+        return __value(myself.series)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Histogram
+// ---------------------------------------------------------------------------
+
+/#
+The spread of values, counted in buckets: the latency of requests, the size of answers.
+Each observation counts in the first bucket whose bound it is not over; the text gives them
+cumulated, with their sum and their count.
+@field family  The metric's number in the VM's store.
+@field series  The series' number; -1 for a metric with labels, before `labels`.
+@since 1.0
+#/
+export struct Histogram {
+    family : int64,
+    series : int64
+}
+
+/#
+The histogram `name`, without labels; made at its first call, the same one after.
+@param name    The metric's name; by custom, ending in its unit (`_seconds`, `_bytes`).
+@param help    What it measures.
+@param bounds  The upper bounds of its buckets, increasing (`DEFAULT_BUCKETS` for
+               durations); a last bucket, `+Inf`, takes everything over them.
+@returns       The histogram.
+@throws MetricsException  If the name is not one, the bounds are not increasing, or the
+               name is taken otherwise.
+@since 1.0
+#/
+export fn histogram(name : string, help : string, bounds : array<float64>) -> struct Histogram {
+    __check_bounds(bounds)
+    var family : int64 = __make(name, __HISTOGRAM, help, [], bounds)
+    var h : struct Histogram = { family: family, series: __series_of(family, []) }
+    return h
+}
+
+/#
+The histogram `name` with labels, to update through `labels`.
+@param name         The metric's name.
+@param help         What it measures.
+@param bounds       The upper bounds of its buckets, increasing.
+@param label_names  The names of its labels; not `le`, the buckets' own.
+@returns            The histogram.
+@throws MetricsException  As `histogram`, and for a label name the format refuses.
+@since 1.0
+#/
+export fn histogram_with(name : string, help : string, bounds : array<float64>, label_names : array<string>) -> struct Histogram {
+    __check_bounds(bounds)
+    var h : struct Histogram = { family: __make(name, __HISTOGRAM, help, label_names, bounds), series: -1 }
+    return h
+}
+
+/#
+A duration being measured, from `Histogram.start_timer` to `stop`.
+@field series    The series it is observed into.
+@field start_ns  The monotonic clock at its start, in nanoseconds.
+@since 1.0
+#/
+export struct Timer {
+    series : int64,
+    start_ns : int64
+}
+
+/# The methods of a `Histogram`. @since 1.0 #/
+export extension<myself : H is struct Histogram> {
+    /#
+    The histogram of one set of label values, made at its first use.
+    @param values  One value per label name, in their order.
+    @returns       The histogram of these values.
+    @throws MetricsException  If the count of values is not that of the labels.
+    #/
+    fn labels(values : array<string>) -> struct Histogram {
+        var h : struct Histogram = { family: myself.family, series: __series_of(myself.family, values) }
+        return h
+    }
+
+    /# Counts one value. @param v  The value observed. #/
+    fn observe(v : float64) {
+        __no_series(myself.series)
+        __observe(myself.series, v)
+    }
+
+    /# Starts measuring a duration; its `stop` observes it, in seconds. @returns  The timer. #/
+    fn start_timer() -> struct Timer {
+        __no_series(myself.series)
+        var t : struct Timer = { series: myself.series, start_ns: time.monotonic().nanos }
+        return t
+    }
+
+    /# The count of values observed. #/
+    fn count() -> int64 {
+        __no_series(myself.series)
+        return cast<int64>(__value(myself.series))
+    }
+}
+
+/# The methods of a `Timer`. @since 1.0 #/
+export extension<myself : T is struct Timer> {
+    /#
+    Observes the seconds since `start_timer` into its histogram.
+    @returns  The seconds observed.
+    #/
+    fn stop() -> float64 {
+        var seconds : float64 = cast<float64>(time.monotonic().nanos - myself.start_ns) / 1000000000.0
+        __observe(myself.series, seconds)
+        return seconds
+    }
+}

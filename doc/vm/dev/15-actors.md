@@ -614,12 +614,14 @@ flowchart LR
     RS["Delayed-restart thread"]
     SIG["Signal thread"]
     BL["Detached threads<br/>one per blocking native call"]
+    IO["I/O reactor thread<br/>every socket call that waits"]
     ROOT -->|posts| DEF
     ROOT -->|posts| NAMED
     T -->|"posts onTimer"| DEF
     SIG -->|"posts on_signal"| DEF
     RS -->|"re-instantiates"| DEF
     BL -->|"resolve_reply"| DEF
+    IO -->|"resolve_reply"| DEF
 ```
 
 (The arrows to the default pool also hold for a named pool: each post
@@ -974,6 +976,14 @@ The background thread can allocate in the actor's heap: the actor is guaranteed
 to be dormant as long as its correlation is not resolved. The failure of the work is not the crash
 of a target: on resumption, `kqvm_actor_resume_message` faults the actor's CPU
 (`fault_opcode = CALLN`), without raising an exception.
+
+A call on a socket (`net.socket`, `net.tls`) takes no thread of its own where the system has
+a poller (epoll, kqueue): `kqvm_cpu_io_start` makes its attempt on the worker, and when it
+would wait the actor yields the same way while the **I/O reactor**, one thread for the
+process, waits for the socket and runs the attempt again ([13.6](13-natives.md#socket-calls-the-io-reactor)).
+The reactor starts with the first socket the program creates and lives as long as the process; only
+the other blocking calls (stdin, `sleep`, processes, file locks, DNS) still take a detached
+thread each, and a link of `net.link` keeps its own reader and writer threads.
 
 ## 15.17 The default wiring: `src/main.c`
 

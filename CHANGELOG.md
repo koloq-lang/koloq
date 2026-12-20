@@ -20,6 +20,43 @@ What the next published build brings, gathered here until it is cut.
   (`one-for-all`, `rest-for-one`) no longer brings it back. The program still ends with
   exit status 1 and `fatal actor error`. An object a running actor merely forgets is
   closed at the next collection of its heap, as before: close it with `close()` or `using`.
+- **An actor that moved to another node is followed**: `net.link.moved(url, node)` tells a node
+  that the actor of `url` is on `node` now. A message for it is answered `NOT-HERE` naming that
+  node, and the caller's reference goes there by its link and sends the message again: the call
+  answers, after a delay. Before, the answer never named a node and the call failed with
+  `ActorUnreachableException` (guide chapter 141.3).
+- **A program reads its own VM metrics**: the new module `lang.vm` gives, in one call
+  (`lang.vm.metrics()`), the size and the use of every heap held, the collections since the
+  start with their total time and the longest pause, the actors alive and the messages
+  waiting in their mailboxes -- what only `koloq-prof` showed; `lang.vm.own()` the calling
+  actor's share. A young collection that goes on into the older generations counts as one
+  pause, and the collections of an actor stopped stay counted. New natives `vm_metrics`
+  (`0x1F01`) and `vm_own` (`0x1F02`); guide chapter 144, demo `vm_metrics`.
+
+- **Metrics and health probes**: the new module `metrics` gives a program its counters,
+  gauges and histograms, with or without labels, and writes them in the Prometheus text
+  exposition format 0.0.4 (`metrics.text()`). Their values live in the VM, so a metric held in
+  a module `val` is updated by every actor without a message and without losing an update.
+  `metrics.health` says whether the program is alive and ready (`set_live`, `set_ready`), and
+  `mount(server, prefix)` serves `/livez`, `/readyz` and `/metrics` on a `net.http.Server`.
+  `metrics.register_vm()` adds the VM's metrics of `lang.vm`, read again at each `text()`.
+  New natives `0x2001`-`0x200A`, class `service`; guide chapter 145, demo `metrics`.
+
+- **A heap the machine cannot reserve is named, with the way out**: `KQVM-E010` now says
+  `this machine cannot reserve a heap of 2G: give a smaller one`, with the option and the
+  variables that set it, instead of a bare `out of memory`. The appendix J of the guide
+  gathers the heap's settings (`kqvm --heap-size`, `KOLOQ_VM_HEAP_SIZE`, `kqapp install
+  --heap-size`, a kit command's `KOLOQ_<COMMAND>_HEAP_SIZE`) and what a small machine needs.
+  The specs said that a heap given at run time could not be smaller than the declared one;
+  it can, as the VM always did, and they now say so.
+- **`Child.terminate(grace)` stops a child and what it started, in two steps**: `SIGTERM` to
+  its process group, then `SIGKILL` to the group if a process of it still runs after the
+  grace, and the child's status. `signal(SIGTERM)` reached the child alone: a shell stopped,
+  its `sleep` lived on. **`Command.new_group()`** gives the child a process group of its own
+  even when its standard input is a terminal (where by default it keeps the terminal's, as a
+  child in another group is stopped by `SIGTTIN` when it reads it). Two natives,
+  `proc_start_group` (`0x100E`) and `proc_terminate` (`0x100F`); `proc_start` stays for the
+  binaries built before. Under Windows, `terminate` ends the child's job at once.
 - **Loading a dynamic library while other actors run is no longer a data race**: the list of
   the libraries loaded and the names of the types they bring are published whole, and the
   running actors read only what was published, so a load or an unload never changes what
@@ -49,6 +86,28 @@ What the next published build brings, gathered here until it is cut.
   signed with `--sign`. Unpacked at `<dir>`, it is an installation `kqapp` manages; it is
   also a container image's layer. It works for another system (Windows from macOS): the
   Runtime's `VERSION` now gives its ABI identity. `kqapp verify` checks such an archive.
+- **`kqapp image` makes a container image of an application, with no daemon nor
+  Dockerfile**: the installation `kqapp export` writes becomes the last layer of an image on
+  a base (`debian:trixie-slim`, `alpine:3.25` for a musl target, pinned by digest; `--base`
+  takes another from a registry or an OCI layout), its program the entry point, `--env` its
+  environment (which `docker run -e` replaces), each variable it declares a label. The
+  archive, an OCI image layout with Docker's manifest, is loaded by `docker load` and
+  `podman load`; the same input gives the same bytes.
+- **`kqapp install --service` runs a program as a service of the system**: launchd on macOS,
+  systemd on Linux, the Windows service manager (through the launcher, in service mode),
+  started now and at each login, or at boot with `--system` (`--account` picks the account),
+  and started again 2 seconds after a failure (`--restart always`: after any end). Its output
+  goes to `~/.koloq/logs/<program>.log` (systemd: the journal); `kqapp list` shows its state,
+  `update` restarts it on the new version, `rollback` on the version back, `uninstall`
+  removes it. `KQVM_STDOUT_LINES=1`
+  makes the VM write its standard output line by line into a file too.
+- **`kqapp` says how to install a missing C library, and installs it when asked**: `[native]`
+  names, for each library, its system package by manager (`system = { apt = "libsqlite3-0",
+  dnf = "sqlite-libs", brew = "sqlite", winget = "…" }`), carried in the signed `kqp.toml`.
+  When the library is missing, `kqapp install`, `update`, `run` and `info` give the exact
+  command of this machine's manager (`sudo apt-get install -y libsqlite3-0`);
+  `--system-libraries` runs it, then looks for the library again. kqapp never runs `sudo`
+  itself.
 
 ## 1.0.0-rc.2+b37
 

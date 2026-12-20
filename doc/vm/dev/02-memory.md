@@ -38,7 +38,7 @@ data_base = 0                                             heap_base      stack_b
 | `data_base` | always 0; the first 16 bytes are the null address guard |
 | `pool_base`, `bss_base`, `dynlib_base` | each starts where the previous one ends |
 | `dynlib_size` | `kqvm_dynlib_region_size()`: `--dynlib-size`, else `KQVM_DYNLIB_DEFAULT_REGION_SIZE` (1 MiB, 0 when `KQVM_ENABLE_DYNLIB` is 0) |
-| `heap_base` | end of the frozen region (2.11), or of the DYNLIB region without it; `heap_size` = the larger of what the `.kqx` declares and `--heap-size` (else `KOLOQ_VM_HEAP_SIZE`, else 1 MiB) |
+| `heap_base` | end of the frozen region (2.11), or of the DYNLIB region without it; `heap_size` = `--heap-size`, else `KOLOQ_VM_HEAP_SIZE`, else what the `.kqx` declares, else 1 MiB (a size given at run time wins, smaller than the declared one too) |
 | `heap_used` | bytes already carved into blocks from `heap_base` (live **or** free), not the live bytes |
 | `heap_committed` | heap bytes already committed from `heap_base`: always `>= heap_used`, never goes down (2.1.1) |
 | `stack_base`, `stack_top` | `heap_base + heap_size`, then `+ stack_size` (the larger of the `.kqx`'s and `--stack-size`, else `KOLOQ_VM_STACK_SIZE`, else 1 MiB) |

@@ -137,7 +137,7 @@ sbom = "sbom.cdx.json"
 schema = ["schema/zlog.json"]
 
 [native]
-sqlite3 = { version = ">=3.40", packages = ["sqlite"] }
+sqlite3 = { version = ">=3.40", packages = ["sqlite"], system = { apt = "libsqlite3-0", brew = "sqlite" } }
 
 [[env]]
 name        = "DATABASE_URL"
@@ -185,8 +185,10 @@ sha256 = "…"
    provider of a service), need through `lang.ffi`, the union of the `[native]` tables
    (2.10) of the package's graph: each library with `version` (the requirement, `""` for presence only) and
    `packages`, the packages that declare it, sorted. Two requirements of one library are
-   both kept, joined (`">=3.40, <4"`). Absent when there is none. `kqapp` checks them
-   before running (`kqapp` 3.8).
+   both kept, joined (`">=3.40, <4"`). `system`, when a package of the graph names system
+   packages for it (2.10 rule 1): the name of each manager, the first package's in the
+   graph's order when several name one. Absent when there is none. `kqapp` checks them
+   before running, and gives the command that installs a missing one (`kqapp` 3.8).
 6. `[[env]]` *(5 and 6 tested by `T/env_decl`)*: the environment variables the
    programs' graphs declare (2.15), one table per variable and declaring package, sorted
    by name then package, with `name`, `package`, `description`, and `type`, `required`,

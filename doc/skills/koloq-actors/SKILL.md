@@ -126,6 +126,9 @@ mov or copied with clone`, and for a handler, `return mov local` or `return clon
   gives the restart policy (`always`, `on-failure`, `never`) and strategy; `runtime.toml`
   sizes the worker pools and can bound how long an `await` waits
   (`call_wait_timeout`). Guide 44 and the `runtime` module.
+- An actor falling behind shows in its mailbox: `lang.vm.metrics()` gives the messages waiting
+  in every mailbox and in the longest, the actors alive, the heaps and the collections
+  (guide 144); `lang.actor.info_of(a)` one actor's.
 
 ## 6. Do not
 

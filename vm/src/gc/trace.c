@@ -1322,9 +1322,41 @@ static size_t kqvm_gc_collect_all_body(kqvm_cpu_t* cpu) {
     return collected;
 }
 
+/* A stop of the program for a collection: from the outermost collection's start to its end,
+ * whatever generations it went on into (stats.pause_*). Stored relaxed: another thread reads
+ * them for the program's metrics. */
+static void kqvm_gc_pause_store(uint64_t* p, uint64_t v) {
+#if defined(_MSC_VER)
+    *(volatile uint64_t*)p = v;
+#else
+    __atomic_store_n(p, v, __ATOMIC_RELAXED);
+#endif
+}
+
+static void kqvm_gc_pause_begin(kqvm_gc_t* gc) {
+    if (gc->pause_depth++ == 0) {
+        gc->pause_start_ns = pal_time_monotonic_ns();
+    }
+}
+
+static void kqvm_gc_pause_end(kqvm_gc_t* gc) {
+    if (--gc->pause_depth != 0) {
+        return;
+    }
+    uint64_t now = pal_time_monotonic_ns();
+    uint64_t ns = now > gc->pause_start_ns ? now - gc->pause_start_ns : 0;
+    kqvm_gc_pause_store(&gc->stats.pause_count, gc->stats.pause_count + 1);
+    kqvm_gc_pause_store(&gc->stats.pause_total_ns, gc->stats.pause_total_ns + ns);
+    if (ns > gc->stats.pause_max_ns) {
+        kqvm_gc_pause_store(&gc->stats.pause_max_ns, ns);
+    }
+}
+
 /* The profiler sees a collection as a frame `[gc young]` on the stack that triggered it
  * (KQVM_ENABLE_PROFILE only; nothing in any other binary). */
 size_t kqvm_gc_collect_young(kqvm_cpu_t* cpu) {
+    kqvm_gc_t* gc = &cpu->mem->gc;
+    kqvm_gc_pause_begin(gc);
     KQVM_PROFILE_GC_BEGIN(KQVM_PROFILE_GC_YOUNG);
     size_t r = kqvm_gc_collect_young_body(cpu);
     KQVM_PROFILE_HEAP(cpu, KQVM_PROFILE_GC_YOUNG);
@@ -1333,22 +1365,28 @@ size_t kqvm_gc_collect_young(kqvm_cpu_t* cpu) {
         /* a release cycle of the frozen region waits for this CPU: every generation, this once */
         r += kqvm_gc_collect_old(cpu);
     }
+    kqvm_gc_pause_end(gc);
     return r;
 }
 
 /* The profiler sees a collection as a frame `[gc mature]` on the stack that triggered it
  * (KQVM_ENABLE_PROFILE only; nothing in any other binary). */
 size_t kqvm_gc_collect_mature(kqvm_cpu_t* cpu) {
+    kqvm_gc_t* gc = &cpu->mem->gc;
+    kqvm_gc_pause_begin(gc);
     KQVM_PROFILE_GC_BEGIN(KQVM_PROFILE_GC_MATURE);
     size_t r = kqvm_gc_collect_mature_body(cpu);
     KQVM_PROFILE_HEAP(cpu, KQVM_PROFILE_GC_MATURE);
     KQVM_PROFILE_GC_END();
+    kqvm_gc_pause_end(gc);
     return r;
 }
 
 /* The profiler sees a collection as a frame `[gc old]` on the stack that triggered it
  * (KQVM_ENABLE_PROFILE only; nothing in any other binary). */
 size_t kqvm_gc_collect_old(kqvm_cpu_t* cpu) {
+    kqvm_gc_t* gc = &cpu->mem->gc;
+    kqvm_gc_pause_begin(gc);
     KQVM_PROFILE_GC_BEGIN(KQVM_PROFILE_GC_OLD);
     /* every generation marked: the frozen blocks it reaches reported for the epoch it began in */
     kqvm_frozen_region_t* frozen = cpu->mem->globals != NULL ? cpu->mem->globals->frozen : NULL;
@@ -1361,12 +1399,15 @@ size_t kqvm_gc_collect_old(kqvm_cpu_t* cpu) {
     kqvm_frozen_collection_ends(frozen, cpu->mem, epoch);
     KQVM_PROFILE_HEAP(cpu, KQVM_PROFILE_GC_OLD);
     KQVM_PROFILE_GC_END();
+    kqvm_gc_pause_end(gc);
     return r;
 }
 
 /* The profiler sees a collection as a frame `[gc full]` on the stack that triggered it
  * (KQVM_ENABLE_PROFILE only; nothing in any other binary). */
 size_t kqvm_gc_collect_all(kqvm_cpu_t* cpu) {
+    kqvm_gc_t* gc = &cpu->mem->gc;
+    kqvm_gc_pause_begin(gc);
     KQVM_PROFILE_GC_BEGIN(KQVM_PROFILE_GC_FULL);
     /* every generation marked: the frozen blocks it reaches reported for the epoch it began in */
     kqvm_frozen_region_t* frozen = cpu->mem->globals != NULL ? cpu->mem->globals->frozen : NULL;
@@ -1379,5 +1420,6 @@ size_t kqvm_gc_collect_all(kqvm_cpu_t* cpu) {
     kqvm_frozen_collection_ends(frozen, cpu->mem, epoch);
     KQVM_PROFILE_HEAP(cpu, KQVM_PROFILE_GC_FULL);
     KQVM_PROFILE_GC_END();
+    kqvm_gc_pause_end(gc);
     return r;
 }

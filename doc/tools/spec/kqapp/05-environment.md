@@ -36,6 +36,8 @@ and `kqapp` alike (the download code is shared).
 | `<root>/installs/`, `<root>/bin/` | installations and launchers (2.3) |
 | `<root>/previous/` | the versions set aside for a rollback (2.5 rule 8) |
 | `<root>/runtimes/` | the Koloq Runtimes the applications brought, shared (2.3 rule 10) |
+| `<root>/logs/` | the output of the services (2.10 rule 7) |
+| the service manager's definitions | with `--service` only: the `.plist` or the unit file of 2.10 rule 3, a Windows service |
 
 Nothing else: no file of a project, of the shell, nor the `PATH`.
 
@@ -102,6 +104,12 @@ env       = { ZLOG_LEVEL = "debug" }
 
 [secrets]                        # references only, never a value (3.5)
 ZLOG_TOKEN = "command:secret-tool lookup app zlog"
+
+[service]                        # with --service only (2.10)
+program = "zlogd"
+system  = false                  # --system
+# account = "zlog"               # --account
+restart = "on-failure"
 ```
 
 1. `index` and `http` (or `ssh`) record where a floating origin is read again (2.5): by its
@@ -113,6 +121,8 @@ ZLOG_TOKEN = "command:secret-tool lookup app zlog"
    reference as it was given (3.5 rule 2); never a value.
 4. `[toolchain].runtime`: the directory of the Koloq Runtime installed with the application
    (3.1 rule 1), whose `bin/` holds its `kqvm`; absent, the program runs on the `PATH`'s.
-5. Installations made by `koloq install` before `kqapp` are not converted (before 1.0,
+5. `[service]`: the program registered as a service, and how (2.10); `update`,
+   `rollback` and `uninstall` read it.
+6. Installations made by `koloq install` before `kqapp` are not converted (before 1.0,
    formats change in place, without compatibility): install them again with `kqapp
    install`.

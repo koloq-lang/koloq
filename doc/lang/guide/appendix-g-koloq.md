@@ -1375,6 +1375,15 @@ sqlite3 = ">=3.35"     # a version range
 m = {}                 # presence only
 ```
 
+For whoever installs the application, name the system package that brings the library,
+for each package manager you know it for (`apt`, `dnf`, `brew`, `winget`): `kqapp` then
+gives the exact command that installs it, and runs it with `--system-libraries`:
+
+```toml
+[native]
+sqlite3 = { version = ">=3.35", system = { apt = "libsqlite3-0", dnf = "sqlite-libs", brew = "sqlite" } }
+```
+
 koloq checks each requirement, of the project and of every package it depends on,
 with the VM's own library search; the version comes from `pkg-config` when it knows
 the library (otherwise only presence is checked, and a note says so). `build` reports
