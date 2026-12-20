@@ -122,8 +122,11 @@ follows depends on whether someone waits for that message's reply:
   descriptor for its class — is stopped:
   1. the messages still in its mailbox, and those sent to it later, are dropped (`onStop` is
      not called);
-  2. an `await` to it throws an `ActorException`, which the caller can catch;
-  3. the rest of the program goes on; the VM reports the crash on its error output
+  2. an `await` to it throws an `ActorStoppedException`, an `ActorException`, which the
+     caller can catch;
+  3. what it held and did not close (a connection, a file) is closed at once, and a group
+     restart of its siblings does not bring it back;
+  4. the rest of the program goes on; the VM reports the crash on its error output
      (`kqvm: error[KQVM-E305]: fatal actor error (actor 1): … (unsupervised)`), and when the program ends its
      exit code is **1**, whatever `main` returned.
 

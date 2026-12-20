@@ -1573,10 +1573,10 @@ int kqvm_actor_supervise_crash_group(kqvm_actor_registry_t* reg, kqvm_actor_t* a
  * fire-and-forget crash (kqvm_actor_drive, below) -- a reply-expecting
  * crash is delivered to its waiter instead and never reaches here at
  * all: a crash goes to its waiter or to supervision, never both.
- * Declines (returns 0, actor stays FAULTED -- today's EXISTING
- * behavior, unchanged) if unsupervised, or if the relevant restart
- * budget is exhausted -- and in EITHER decline case now also escalates
- * into a whole-program fatal error (vm/dev 16.3), because
+ * Declines (returns 0) if unsupervised, or if the relevant restart
+ * budget is exhausted: the actor is then stopped and its heap given back,
+ * and, outside a host, the crash escalates into a whole-program fatal
+ * error (vm/dev 16.3), because
  * an unabsorbed fire-and-forget crash is
  * never just quietly left for later, it brings the whole program down.
  * `kqvm_actor_registry_record_fatal` is itself a first-one-wins latch, so
@@ -1624,23 +1624,25 @@ int kqvm_actor_supervise_crash(kqvm_actor_registry_t* reg, kqvm_actor_t* actor) 
             n = snprintf(reason, sizeof(reason), "opcode 0x%02X fault (%s)", actor->cpu.fault_opcode, why);
         }
         if (reg->fatal_stops_actor) {
-            /* In a host: this actor stops alone, at once (its crashed instance runs no `onStop`,
-             * and `[restart] policy = "always"` does not bring it back) -- its watchers told it
-             * failed, what waits in its mailbox failing with ActorStoppedException; the program
-             * goes on. */
+            /* In a host the program goes on without it: said now, not recorded as fatal. */
             fprintf(stderr, "kqvm: actor %llu stopped: %.*s\n", (unsigned long long)actor->id,
                     n > 0 ? n : 0, reason);
-            kqvm_actor_gone(reg, actor, KQVM_GONE_FAILED);
-            actor->cpu.status = KQVM_STATUS_RUNNING;
-            KQVM_FLAG_STORE(&actor->cpu.interrupt_pending, 0);
-            actor->stop_marked = 1;
-            actor->stop_requested = 3;
-            kqvm_actor_finish_stop(reg, actor);
-            kqvm_actor_release_if_stopped(reg, actor);
-            return restarted;
+        } else {
+            kqvm_actor_registry_record_fatal(reg, actor->id, reason, (n > 0) ? (size_t)n : 0);
         }
-        kqvm_actor_registry_record_fatal(reg, actor->id, reason, (n > 0) ? (size_t)n : 0);
-        kqvm_actor_gone(reg, actor, KQVM_GONE_FAILED);    /* its watchers are told, once */
+        /* Nothing brings it back: it stops at once (its crashed instance runs no `onStop`, and
+         * `[restart] policy = "always"` or a group restart does not bring it back) -- its watchers
+         * told it failed, once, what waits in its mailbox failing with ActorStoppedException. Its
+         * heap goes back now, and with it what its objects owned (sockets, files, TLS sessions,
+         * child processes): kept until the program ends, a long-running program would hold them
+         * for every actor that crashed. */
+        kqvm_actor_gone(reg, actor, KQVM_GONE_FAILED);
+        actor->cpu.status = KQVM_STATUS_RUNNING;
+        KQVM_FLAG_STORE(&actor->cpu.interrupt_pending, 0);
+        actor->stop_marked = 1;
+        actor->stop_requested = 3;
+        kqvm_actor_finish_stop(reg, actor);
+        kqvm_actor_release_if_stopped(reg, actor);
     }
     return restarted;
 }
