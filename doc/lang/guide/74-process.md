@@ -165,7 +165,7 @@ when `SIGKILL` did). A child that had already ended gives its status.
 ```koloq
 var server : process.Child = process.Command.create("sh").arg("-c").arg("sleep 30 & wait").start()
 var st : process.ExitStatus = server.terminate(time.Duration.from_seconds(cast<int64>(5)))
-io.println("stopped by signal {st.signal()}")   // 15: the shell and its `sleep` both ended
+io.println("stopped by a signal: {st.terminated_by_signal()}")   // true under POSIX (signal() 15: the shell and its `sleep` both ended); false under Windows
 ```
 
 A child whose standard input **is the terminal** keeps the terminal's group by default,
