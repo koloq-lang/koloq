@@ -10,6 +10,12 @@
 #include "kqvm/pal.h"
 
 /* Macros. */
+/* Sentinel `await_reply_delta` value meaning "this blocking call had no
+ * reply" (a void-returning native like `sys_sleep`) -- `await_reply_delta`
+ * is otherwise always a real, small stack offset, so this reuses the
+ * field rather than adding a dedicated flag to kqvm_actor_t. Shared by the
+ * blocking calls (runtime.c) and the reactor's (io_reactor.c). */
+#define KQVM_BLOCKING_NO_REPLY ((size_t)-1)
 #define KQVM_NATIVE_ID_ACTOR_AWAIT_ALL 0x0501u
 #define KQVM_NATIVE_ID_ACTOR_AWAIT_ALL_TIMEOUT 0x0504u
 #define KQVM_NATIVE_ID_ACTOR_AWAIT_ANY 0x0502u

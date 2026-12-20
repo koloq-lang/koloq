@@ -137,8 +137,15 @@ actor by `mov`.
 
 ## 81.3 Non-blocking sockets
 
+A blocking call that has to wait does not hold its actor's worker: the actor is suspended
+until the socket is ready, and one thread of the VM waits for the sockets of every actor (on
+Linux, macOS and the BSDs; on Windows a waiting call still holds a thread of its own until it
+ends). A server can keep thousands of idle connections, an actor each, on a handful of
+threads. The root program, outside any actor, waits in its own thread.
+
+Non-blocking mode is for one actor that serves many connections from a single loop.
 `set_blocking(false)` makes a socket non-blocking: its `accept`, `send`, `recv`, `peek`,
-`send_to` and `recv_from` never wait and take no worker thread, and one that would have waited says it
+`send_to` and `recv_from` never wait, and one that would have waited says it
 through `would_block()` -- never through an exception for the wait itself:
 
 - `recv(max)`, `peek(max)` and `recv_from(max)` give `[]` with `would_block()` true when nothing is there;

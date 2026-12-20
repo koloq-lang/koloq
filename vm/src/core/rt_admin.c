@@ -35,6 +35,83 @@ static uint64_t kqvm_stat_load(const uint64_t* p) {
 #endif
 }
 
+/* One heap's share of the program's metrics: its stops for a collection, and its size and use
+ * when `held`. */
+static void kqvm_vm_metrics_add_heap(kqvm_vm_metrics_t* out, const kqvm_gc_stats_t* s, size_t heap_size, int held) {
+    out->gc_count += kqvm_stat_load(&s->pause_count);
+    out->gc_time_ns += kqvm_stat_load(&s->pause_total_ns);
+    uint64_t pause_max = kqvm_stat_load(&s->pause_max_ns);
+    if (pause_max > out->gc_pause_max_ns) {
+        out->gc_pause_max_ns = pause_max;
+    }
+    if (held) {
+        uint64_t allocated = kqvm_stat_load(&s->total_allocated);
+        uint64_t freed = kqvm_stat_load(&s->total_freed);
+        out->heap_size += (uint64_t)heap_size;
+        out->heap_used += allocated > freed ? allocated - freed : 0;
+    }
+}
+
+int kqvm_vm_metrics_collect(kqvm_cpu_t* cpu, kqvm_vm_metrics_t* out) {
+    memset(out, 0, sizeof(*out));
+    const kqvm_globals_t* g = cpu->mem->globals;
+    kqvm_cpu_t* root = g != NULL && g->root_cpu != NULL ? g->root_cpu : cpu;
+    kqvm_vm_metrics_add_heap(out, &root->mem->gc.stats, root->mem->heap_size, 1);
+    kqvm_actor_registry_t* reg = cpu->actor_registry;
+    if (reg == NULL) {
+        return 1;
+    }
+    /* The actors are never freed before the end of the program: the list is copied under the
+     * registry's lock, then each actor read under its mailbox_mutex, which guards
+     * `heap_released` (the order the other readers keep). */
+    pal_mutex_lock(reg->mutex);
+    size_t count = reg->count;
+    kqvm_actor_t** all = (kqvm_actor_t**)pal_alloc(sizeof(kqvm_actor_t*) * (count > 0 ? count : 1));
+    if (all != NULL && count > 0) {
+        memcpy(all, reg->actors, sizeof(kqvm_actor_t*) * count);
+    }
+    pal_mutex_unlock(reg->mutex);
+    if (all == NULL) {
+        return 0;
+    }
+    for (size_t i = 0; i < count; i++) {
+        kqvm_actor_t* a = all[i];
+        if (a == NULL) {
+            continue;
+        }
+        if (kqvm_actor_is_alive(reg, a)) {
+            out->actors++;
+        }
+        pal_mutex_lock(a->mailbox_mutex);
+        int held = !a->heap_released;
+        out->heaps_held += held ? 1u : 0u;
+        kqvm_vm_metrics_add_heap(out, held ? &a->mem.gc.stats : &a->released_stats, a->mem.heap_size, held);
+        uint64_t waiting = (uint64_t)a->mailbox_count + (uint64_t)a->overflow_count;
+        pal_mutex_unlock(a->mailbox_mutex);
+        out->mailbox_total += waiting;
+        if (waiting > out->mailbox_max) {
+            out->mailbox_max = waiting > 0x7FFFFFFFu ? 0x7FFFFFFFu : (uint32_t)waiting;   /* an int32 in lang.vm */
+        }
+    }
+    pal_free(all);
+    return 1;
+}
+
+void kqvm_vm_metrics_own(kqvm_cpu_t* cpu, kqvm_vm_metrics_t* out) {
+    memset(out, 0, sizeof(*out));
+    kqvm_vm_metrics_add_heap(out, &cpu->mem->gc.stats, cpu->mem->heap_size, 1);
+    kqvm_actor_t* self = cpu->self_actor;
+    if (self != NULL) {
+        out->actors = 1;
+        out->heaps_held = 1;
+        pal_mutex_lock(self->mailbox_mutex);
+        uint64_t waiting = (uint64_t)self->mailbox_count + (uint64_t)self->overflow_count;
+        pal_mutex_unlock(self->mailbox_mutex);
+        out->mailbox_total = waiting;
+        out->mailbox_max = waiting > 0x7FFFFFFFu ? 0x7FFFFFFFu : (uint32_t)waiting;   /* an int32 in lang.vm */
+    }
+}
+
 /* ---- Admin/introspection SYSCALLs (0x200-0x23F, vm/dev 16.8) --------------
  * The `Actor.*`/`Supervision.*`/
  * `Runtime.*` families of the admin modules. Convention: `arg1` is

@@ -65,7 +65,7 @@ kqvm --abi | --accepts-abi <identity> | --version | --help
 | `-h`, `--help` | — | print the usage and each option on standard output, and exit 0 *(tested by `vm/vm_option_help`)* |
 
 *(the sizes by `vm/heap_flag`, `vm/heap_variable`, `vm/heap_declared`,
-`vm/heap_declared_under_a_larger_flag`, `vm/heap_given_under_the_declared_flag`,
+`vm/heap_declared_under_a_larger_flag`, `vm/heap_given_under_the_declared_flag`, `vm/heap_the_machine_cannot_reserve`,
 `vm/heap_given_under_the_declared_variable`;
 `--workers` by `vm/vm_option_malformed_workers`; `--deterministic` and `--seed` by the
 `deterministic_*` cases of `tests/vm/cases`; `--host` by `vm/actor_host_failure`; `--node` by `modules/net.link/two_nodes` and `tls_nodes`; `--type-table` by
@@ -90,6 +90,7 @@ Without a program, `kqvm` prints its usage on standard error and exits with stat
 | `KQVM_GC_REPORT`, `KQVM_COMPACT_REPORT`, `KQVM_VERIFY_REPORT` | the cost of the collections, of the compactions, and of the load-time verifier with each violation: `1` for standard error, or a file to append to |
 | `KQVM_FROZEN_CYCLE_BYTES` | the bytes of frozen values that, once opened since the last release cycle, begin the next one (1 MiB by default; `0`: a cycle at every full collection). A cycle releases the frozen values no actor holds any more, once every actor alive has run a full collection: it asks those that do not -- an actor at rest runs one as a message, the root runs one while it waits for a reply, a busy CPU after its next young collection |
 | `KQVM_LOG_HOST` | `stderr`: the VM's own host of `log`'s entries -- each entry, as the host of an embedder would take it before any formatting, written on standard error as `log host: <level> <epoch_ms> actor <id> <key>=<value>... \| <message>`. An embedder attaches its own host instead (`include/kqvm/log_host.h`, `kqvm_log_host_attach`) |
+| `KQVM_STDOUT_LINES` | `1`: standard output written line by line wherever it goes, into a file too (it already is into a pipe or a socket): the log of a service, read while it runs and whole when it is killed (`kqapp install --service` sets it for launchd and Windows; systemd's journal is a socket) |
 | `KQVM_FROZEN_REPORT` | `1`: at the end, on standard error, the frozen region's blocks (one per `freeze` that copied), how many a full collection or a copy reached in the current epoch, how many references go from a block to an older one, how many blocks a value in transit between actors still holds (0 at the end), and how many blocks the release cycles gave back |
 
 The `KQVM_*` variables are for the toolchain and its developers: a program's behaviour does
@@ -275,7 +276,7 @@ fatal errors, `KQVM-E4xx` the refusals of `kqvm-confine`, which starts `kqvm` co
 | `KQVM-E007` | a malformed code section | `malformed TEXT section` | rebuild the program |
 | `KQVM-E008` | a malformed header | `malformed header or metadata section` | rebuild the program |
 | `KQVM-E009` | another ABI | `ABI mismatch: the file was built for <identity>, this VM is <identity>` | rebuild with the toolchain of this VM, or run the VM of the program's (`kqvm --abi`) |
-| `KQVM-E010` | memory | `out of memory` | give the VM more memory (`--heap-size`), or the machine |
+| `KQVM-E010` | memory | `out of memory`; when the machine refuses to reserve the program's memory, followed by `: this machine cannot reserve a heap of <size>: give a smaller one (--heap-size or KOLOQ_VM_HEAP_SIZE; a command of the kit: KOLOQ_<COMMAND>_HEAP_SIZE)` | a smaller heap where the machine refuses the reservation (Linux under `vm.overcommit_memory = 2`, a `ulimit -v`); otherwise more memory for the machine |
 
 ### 6.2 The load-time verifier
 
@@ -342,7 +343,7 @@ The program stops, with status 1: `kqvm: error[<code>]: <message>`.
 | `KQVM-E304` | another instruction's fault (§3 rule 5) | `fault at opcode <op> in <function> at word <w> (<file>)` | a defect: report it with the program |
 | `KQVM-E305` | an actor's fatal error | `fatal actor error (actor <n>): <what>` | as its message says; under `--host`, the actor stops alone (§1) |
 | `KQVM-E306` | the runtime configuration | `<file>:<line>: <what>` ([runtime-config.md](runtime-config.md)) | fix the file |
-| `KQVM-E307` | the actors' runtime does not start | `failed to start the actor scheduler` (or its timer manager, its restart scheduler) | the machine's threads or memory |
+| `KQVM-E307` | the actors' runtime does not start | `failed to start the actor scheduler`; when the system refuses a thread, followed by `: the system refused a thread (EAGAIN or ENOMEM, with <n> workers): give a smaller heap or fewer threads (--heap-size or KOLOQ_VM_HEAP_SIZE; --workers N)` (the timer manager and restart scheduler: the first part alone) | a smaller `--heap-size`, or fewer threads (`--workers N`): each thread reserves its stack and a malloc arena, which a limit on the address space (`ulimit -v`) can leave too little for |
 | `KQVM-E308` | the stack cannot hold the first frame | `the stack is too small for a frame` | `--stack-size` |
 
 The exceptions a program raises -- `ActorException`, `TypeCastException`,
@@ -434,9 +435,9 @@ A mask refuses **classes of natives**, and natives more or fewer by number:
 | class | what its natives touch | its modules |
 |---|---|---|
 | `pure` (never refused) | nothing outside the process | text, collections, `math`, `crypto`, `hash`, `regex`, `compress`, `serialize`, `unicode`, `convert`, `lang.rtti`, `lang.reflect` but `set_global` |
-| `service` | what a host always grants | the time (`sys` time, sleep, time zones), `random`, `crypto`'s random bytes, `log` |
+| `service` | what a host always grants | the time (`sys` time, sleep, time zones), `random`, `crypto`'s random bytes, `log`, `metrics` and its health |
 | `system` | the system | `io` (the console and files), `fs`, `os` (arguments, the environment), `sys` (the machine), `process`, `os.signal`, `net`, `net.tls`, `term` |
-| `process` | the whole process | `os.exit`, `lang.dynlib`, `lang.ffi`, the collector's control (`lang.gc`), the administration of the actors (`lang.actor`'s registry, list, supervision, pools, an actor's image), `lang.actor.find`, `lang.reflect.set_global`, the host's log |
+| `process` | the whole process | `os.exit`, `lang.dynlib`, `lang.ffi`, the collector's control (`lang.gc`), the VM's metrics (`lang.vm`), the administration of the actors (`lang.actor`'s registry, list, supervision, pools, an actor's image), `lang.actor.find`, `lang.reflect.set_global`, the host's log |
 
 ### 7.2 What a limited actor is refused
 

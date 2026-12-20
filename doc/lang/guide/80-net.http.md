@@ -106,7 +106,7 @@ fn url() -> string                                          // Response: the URL
 fn status() -> int32                                        // Response only
 fn headers() -> Headers
 fn set_body(data: array<uint8, 0>) / body() -> array<uint8, 0>
-fn set_body_reader(source: io.stream.Reader)   // Request only: a body sent chunked, see §80.2bis
+fn set_body_reader(source: io.stream.Reader)   // a body sent chunked: a Request's by the client (§80.2bis), a Response's by the server (§80.3)
 fn text() -> string                        // body as text (UTF-8, else Latin-1); freely re-callable
 fn body_reader() -> io.stream.Reader       // single-use; over the body already in memory
 ```
@@ -255,6 +255,45 @@ var server : net.http.Server = net.http.Server()
 server.set_max_body(256 * 1024)     // 256 KiB: under the default heap of 1 MiB
 ```
 
+**A large response is streamed.** A handler that gives its response a reader,
+`resp.set_body_reader(source)`, has it sent as `Transfer-Encoding: chunked`: the server reads
+`source` while it sends, one chunk per `read_raw` -- the bytes as they are, so a file or
+binary data goes through unchanged -- and closes it at the end, or when the client goes away.
+The body is never whole in the connection's heap and its length need not be known; a
+`Content-Length` set on the response is dropped.
+
+```koloq no-check
+import io.file
+
+fn download(req : net.http.Request) -> net.http.Response {
+    var resp : net.http.Response = net.http.Response(200)
+    resp.headers().set("Content-Type", "application/octet-stream")
+    resp.set_body_reader(io.file.reader("export.bin"))     // any io.stream.Reader
+    return resp
+}
+```
+
+**A handler can take the connection over.** `server.upgrade(path, handler)` hands a `GET` on
+`path` that asks `Connection: Upgrade` to `handler(req, conn)` with its connection: an
+`Upgrade`, whose `reader()` gives what the client sends next (the bytes the server already
+read first) and whose `writer()` writes back, with no HTTP framing. The handler answers the
+request itself and keeps the connection until it returns; the server then closes it. A
+request on the same path without the upgrade goes to the routes. A WebSocket is accepted
+this way ([105](105-net.websocket.md)), so one server, one port, serves HTTP and WebSocket --
+over TLS too: with `enable_tls` (80.4), `https://` and `wss://` share the port.
+
+```koloq no-check
+import net.websocket
+
+fn chat(req : net.http.Request, conn : net.http.Upgrade) {
+    var ws : net.websocket.WebSocket = net.websocket.WebSocket.accept(req, conn)
+    ws.send_text("welcome")
+    ws.close()
+}
+
+server.upgrade("/chat", chat)
+```
+
 ## 80.4 HTTPS
 
 The client follows `https://` URLs automatically (verified TLS, port 443). To
@@ -325,10 +364,11 @@ nothing sent to `to_url`; `BodyTooLargeException` (`limit`), a body over `set_ma
 
 - **A request body is held in the connection's heap** (80.3): without `set_max_body`, a body
   near `--heap-size` ends the connection without an answer.
-- **The server reads and writes whole bodies.** A request received chunked is decoded;
-  a response a `Server` writes always carries `Content-Length`, and a handler cannot
-  stream it (no server-sent events from `net.http.Server`). On the client, only a
-  body given by `set_body_reader` is sent chunked. `send` treats a response with neither
+- **The server reads a request's whole body.** A request received chunked is decoded, held
+  whole before the handler runs. A response is sent whole with `Content-Length`, or chunked
+  from a reader (`Response.set_body_reader`): the handler returns before the body is sent,
+  so the reader is what produces it. On the client, only a body given by `set_body_reader`
+  is sent chunked. `send` treats a response with neither
   `Content-Length` nor `chunked` as empty; `send_streaming` reads it until the server
   closes.
 - **The charset is not read.** Text is UTF-8 (`text()` falls back to one character per
