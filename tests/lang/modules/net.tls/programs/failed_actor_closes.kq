@@ -1,0 +1,151 @@
+/*
+An actor that fails with nobody to take its failure (no caller waiting, no supervision) gives
+back what its heap owned as a stopped one does: the TCP connection and the TLS session it held
+are closed (their peers here read the end of the stream), the file it wrote without close() is
+closed and its text is on disk -- while the program goes on, not at its end. A message sent to
+it afterwards fails with an ActorException, as it always did (ActorStoppedException is one).
+The program ends with the failure, as an unabsorbed crash makes it. In mode `stop`, the same
+actor stopped by itself closes them the same way, and the program ends well. The certificate
+and its key come from the environment.
+*/
+
+program failed_actor_closes
+
+import io
+import io.file
+import env
+import fs
+import fs.temp
+import net
+import net.tls
+import os
+import time
+
+actor class Holder extends Actor {
+    var tcp : array<net.TcpStream> = []
+    var sessions : array<net.tls.TlsSocket> = []
+    var files : array<io.file.File> = []
+
+    fn open(tcp_port : uint16, tls_port : uint16, cert : string, path : string) var -> int32 {
+        self.tcp.push(net.TcpStream.connect(net.parse_addr("127.0.0.1:{tcp_port}"), time.Duration.from_seconds(5)))
+        var ctx : net.tls.TlsContext = net.tls.TlsContext.client(false)
+        ctx.load_verify_locations(cert)
+        self.sessions.push(net.tls.TlsSocket.connect("127.0.0.1", tls_port, ctx))
+        var f : io.file.File = io.file.open(path, enum io.file.FileMode.WRITE)
+        _ = f.write("written, never closed")
+        self.files.push(f)
+        return 3
+    }
+
+    fn ping() -> int32 {
+        return 1
+    }
+
+    fn fail() {
+        throw Exception()
+    }
+
+    fn halt() {
+        self.stop()
+    }
+}
+
+// what the peer of a connection reads: the end of its stream, or nothing within its time limit
+fn tcp_state(s : net.TcpStream) -> string {
+    s.set_timeout(time.Duration.from_seconds(5))
+    try {
+        if s.read(16).len() == 0 {
+            return "closed"
+        }
+        return "data"
+    } catch (e : Exception) {
+        return "open"
+    }
+}
+
+// a TLS read fails the same way at the end of a stream with no close_notify and at its time
+// limit: the time it took tells them apart
+fn tls_state(var s : net.tls.TlsSocket) -> string {
+    s.set_timeout(time.Duration.from_seconds(5))
+    var started = time.monotonic()
+    try {
+        if s.recv(16).len() == 0 {
+            return "closed"
+        }
+        return "data"
+    } catch (e : net.tls.TlsException) {
+        if started.elapsed().as_millis() < 4000 {
+            return "closed"
+        }
+        return "open"
+    }
+}
+
+// the file's text once its holder closed it: the heap is given back all at once, the file
+// a moment after the connections at most
+fn file_text(path : string) -> string {
+    var text : string = io.file.read_file(path)
+    var tries : int32 = 0
+    while text.len() == 0 and tries < 100 {
+        time.sleep(time.Duration.from_millis(20))
+        text = io.file.read_file(path)
+        tries = tries + 1
+    }
+    return text
+}
+
+// the temporary directory and the file in it, removed once the holder closed the file (a
+// system that refuses to remove an open file is given the same moment as file_text)
+fn remove_temp(dir : string) {
+    var tries : int32 = 0
+    while tries < 100 {
+        try {
+            fs.remove_dir(dir, true)
+            return
+        } catch (e : Exception) {
+            time.sleep(time.Duration.from_millis(20))
+            tries = tries + 1
+        }
+    }
+    fs.remove_dir(dir, true)
+}
+
+fn main() -> int32 {
+    var args : array<string, 0> = os.args()
+    var mode : string = args.len() > 1 ? args[1] : "fail"
+    var cert : string = env.require("KOLOQ_TLS_TEST_CERT")
+    var key : string = env.require("KOLOQ_TLS_TEST_KEY")
+    var dir : string = fs.temp.create_dir_path("failed_actor_")
+    var path : string = "{dir}/held.txt"
+
+    var listener : net.TcpListener = net.TcpListener.bind(net.parse_addr("127.0.0.1:0"))
+    var ctx : net.tls.TlsContext = net.tls.TlsContext.server(cert, key)
+    var server : net.tls.TlsServerSocket = net.tls.TlsServerSocket.listen_on("127.0.0.1", cast<uint16>(0), ctx)
+    var h = spawn<Holder>()
+    var opened = async h.open(listener.local_port(), server.local_addr().port, cert, path)
+    var tcp_peer : net.TcpStream = listener.accept()
+    var tls_peer : net.tls.TlsSocket = server.accept()
+    var held : int32 = await opened
+    io.println("held {held}")
+
+    if mode == "stop" {
+        h.halt()
+    } else {
+        h.fail()
+    }
+    try {
+        _ = await h.ping()
+        io.println("ping answered")
+    } catch (e : ActorException) {
+        io.println("ping: ActorException")
+    }
+    io.println("tcp {tcp_state(tcp_peer)}")
+    io.println("tls {tls_state(tls_peer)}")
+    io.println("file \"{file_text(path)}\"")
+    remove_temp(dir)
+    tcp_peer.close()
+    tls_peer.close()
+    listener.close()
+    server.close()
+    return 0
+}

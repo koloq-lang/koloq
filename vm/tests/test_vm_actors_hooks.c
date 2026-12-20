@@ -3,7 +3,9 @@
  * every application message of an actor whose class overrides them, with the
  * handler's compiled name and, after, whether it completed; lifecycle messages
  * (init, onStart) are not wrapped; an actor whose class does not override them
- * resolves them once to "none" and never calls the base's empty bodies.
+ * resolves them once to "none" and never calls the base's empty bodies. A crashing
+ * message runs onAfterMessage(ok = false) on the crashed instance; nobody waiting for it,
+ * the unsupervised actor then stops and gives its heap back.
  * Exit 0 = PASS.
  *
  * Base (plays root's Actor): onBeforeMessage(method) {}; onAfterMessage(method, ok) {}
@@ -42,7 +44,8 @@ static const kqvm_field_t fields[] = {
     { LOGGER, 0, 32, KQVM_TYPE_STRING }, { BOOM, S_MESSAGE, 8, KQVM_TYPE_STRING } };
 
 /* functions: 0 main_work, 1 main_boom, 2 main_quiet, 3 Base@before, 4 Base@after, 5 Logger@before,
- *            6 Logger@after, 7 Logger@init, 8 Logger@onStart, 9 Logger@work, 10 Logger@boom, 11 Quiet@ping */
+ *            6 Logger@after, 7 Logger@init, 8 Logger@onStart, 9 Logger@work, 10 Logger@boom, 11 Quiet@ping,
+ *            12 main_boom_wait */
 static kqvm_slot_t k[8];   /* K[0] LOGGER, K[1] QUIET, K[2] BOOM, K[3] "Logger@work", K[4] fn work, K[5] fn boom, K[6] fn ping */
 static const uint32_t f_main_work[] = {       /* l = spawn Logger; r2 = l; r3 = 21; r2 = l.work(21); halt r2 -> 42 */
     KQVM_ABC(KQVM_OP_ASPAWN, 1, 0, 0),        /* 0 */
@@ -53,6 +56,11 @@ static const uint32_t f_main_work[] = {       /* l = spawn Logger; r2 = l; r3 = 
 };
 static const uint32_t f_main_boom[] = {       /* main(l): l.boom(); halt 0 */
     KQVM_ABC(KQVM_OP_ACALL, 0, 5, 0),         /* 0 */
+    KQVM_ASBX(KQVM_OP_LOADI, 1, 0),           /* 1 */
+    KQVM_ABC(KQVM_OP_HALT, 1, 0, 0),          /* 2 */
+};
+static const uint32_t f_main_boom_wait[] = {  /* main(l): l.boom() awaited (the root faults); halt 0 */
+    KQVM_ABC(KQVM_OP_ACALLW, 0, 5, 0),        /* 0 */
     KQVM_ASBX(KQVM_OP_LOADI, 1, 0),           /* 1 */
     KQVM_ABC(KQVM_OP_HALT, 1, 0, 0),          /* 2 */
 };
@@ -90,6 +98,7 @@ static const kqvm_fn_t fns[] = {
     { f_l_work, 30, 2, S_L_WORK, KQVM_TYPE_INT64, 2, 3, 0, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0 },
     { f_l_boom, 32, 2, S_L_BOOM, KQVM_TYPE_NONE, 1, 2, 0, 0, k, 8, NULL, 0, NULL, 0, NULL, 0 },
     { f_q_ping, 34, 2, S_Q_PING, KQVM_TYPE_INT64, 1, 2, 0, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0 },
+    { f_main_boom_wait, 36, 3, 0, KQVM_TYPE_INT64, 1, 2, 0, 0, k, 8, NULL, 0, NULL, 0, NULL, 0 },
 };
 
 static kqvm_cpu_t cpu;
@@ -173,7 +182,7 @@ int main(void) {
     k[6].tag = KQVM_TYPE_UINT32; k[6].v.u = 11;   /* ping */
     memset(&prog, 0, sizeof prog);
     prog.rtti = &rtti; prog.fields = fields; prog.field_count = 5;
-    prog.fns = fns; prog.fn_count = 12;
+    prog.fns = fns; prog.fn_count = 13;
 
     int halt; uint64_t id; kqvm_status_t st;
 
@@ -187,15 +196,23 @@ int main(void) {
     CHECK(field_str_is(l, 32, "Logger@work"), "method is the handler's compiled name");
     CHECK(field_i64(l, 16) == 1 && field_i64(l, 24) == 0, "onAfterMessage(ok = true): oks %lld fails %lld", (long long)field_i64(l, 16), (long long)field_i64(l, 24));
 
-    /* 2. a crashing fire-and-forget message: after (ok = false), on the crashed instance */
-    st = run_main(1, id, &halt, NULL);
-    CHECK(st == KQVM_STATUS_HALTED, "boom posted: status %d", (int)st);
-    kqvm_actor_scheduler_run(&reg);
-    CHECK(l->cpu.status == KQVM_STATUS_FAULTED, "unsupervised: FAULTED (status %d)", (int)l->cpu.status);
+    /* 2. a crashing message its caller waits for: after (ok = false), on the crashed instance,
+     * which goes on (the failure is the caller's) */
+    st = run_main(12, id, &halt, NULL);
+    CHECK(st == KQVM_STATUS_FAULTED, "an awaited boom fails the caller: status %d", (int)st);
+    CHECK(l->state == KQVM_ACTOR_RUNNABLE && !l->heap_released, "the actor goes on: state %d", (int)l->state);
     CHECK(field_i64(l, 8) == 2 && field_str_is(l, 32, "Logger@boom"), "before boom: calls %lld", (long long)field_i64(l, 8));
     CHECK(field_i64(l, 16) == 1 && field_i64(l, 24) == 1, "onAfterMessage(ok = false): oks %lld fails %lld", (long long)field_i64(l, 16), (long long)field_i64(l, 24));
 
-    /* 3. a class that does not override them: resolved to none once, the base's empty bodies never run */
+    /* 3. a crashing fire-and-forget message: nobody takes the failure, the unsupervised actor
+     * stops and its heap is given back */
+    st = run_main(1, id, &halt, NULL);
+    CHECK(st == KQVM_STATUS_HALTED, "boom posted: status %d", (int)st);
+    kqvm_actor_scheduler_run(&reg);
+    CHECK(l->state == KQVM_ACTOR_STOPPED && l->heap_released, "unsupervised: stopped, heap given back (state %d, released %d)",
+          (int)l->state, l->heap_released);
+
+    /* 4. a class that does not override them: resolved to none once, the base's empty bodies never run */
     st = run_main(2, 0, &halt, &id);
     CHECK(st == KQVM_STATUS_HALTED && halt == 7, "ping: status %d halt %d", (int)st, halt);
     kqvm_actor_t* q = kqvm_actor_lookup(&reg, id);

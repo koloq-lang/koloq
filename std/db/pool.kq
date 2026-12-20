@@ -1,0 +1,545 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+The pools of `db`: `Pool` lends the connections of one data source, `PoolRegistry` those of
+many (a database per tenant), under one cap. Both are actors: a connection is lent by `mov`
+from `acquire()` and comes back by `release(mov c)`; the borrower is watched, and the place
+of one that is gone is freed.
+#/
+module db
+
+import root
+import stdext
+import time
+import lang.actor
+
+/#
+What a pool holds now.
+@field open  The connections open, idle and lent together.
+@field idle  The connections open and waiting to be lent.
+@field lent  The connections lent and not given back.
+@field max   The most connections that may be open at once.
+@since 1.0
+#/
+export struct PoolStats {
+    open : int32,
+    idle : int32,
+    lent : int32,
+    max : int32
+}
+
+// A pool's connections: the idle ones (the most recently given back last), and what is known
+// of the lent ones.
+class _PoolCore {
+    val driver : string
+    val dsn : string
+    var password : string
+    var max : int32
+    var idle_ms : int64
+    var idle : array<Connection>
+    var idle_at : array<time.Instant>
+    var lent : int32
+    // for each lent connection, by its number: the mark of the watch on its borrower, and
+    // the server's number for it
+    var marks : map<int64, int64>
+    var backends : map<int64, int64>
+    var by_mark : map<int64, int64>
+    var next_id : int64
+    var last_used : time.Instant
+
+    fn init(driver : string, dsn : string, password : string, max : int32, idle_ms : int64) var {
+        self.driver = driver
+        self.dsn = dsn
+        self.password = password
+        self.max = max
+        self.idle_ms = idle_ms
+        self.idle = []
+        self.idle_at = []
+        self.lent = 0
+        self.marks = {}
+        self.backends = {}
+        self.by_mark = {}
+        self.next_id = 0
+        self.last_used = time.monotonic()
+    }
+
+    fn open_count() -> int32 {
+        return self.idle.len() + self.lent
+    }
+
+    fn stats() -> struct PoolStats {
+        return { open: self.open_count(), idle: self.idle.len(), lent: self.lent, max: self.max }
+    }
+
+    // An idle connection that still serves, else a new one when `may_open`.
+    fn lend(may_open : bool) var -> Connection {
+        while self.idle.len() > 0 {
+            var c : Connection = self.idle.pop()
+            _ = self.idle_at.pop()
+            if not c._driver.broken() {
+                return self.mark_lent(c)
+            }
+            _pool_close(c)
+        }
+        if self.open_count() >= self.max {
+            throw _db_error("db: the pool is exhausted: all {self.max} of its connections are lent", "", 0, true)
+        }
+        if not may_open {
+            throw _db_error("db: the pool registry is full: no connection may be opened, none is idle", "", 0, true)
+        }
+        var c : Connection = open(self.driver, self.dsn, self.password)
+        return self.mark_lent(c)
+    }
+
+    fn mark_lent(var c : Connection) var -> Connection {
+        self.next_id = self.next_id + 1
+        c._lent_id = self.next_id
+        c._lent_dsn = self.dsn
+        self.lent = self.lent + 1
+        self.backends[c._lent_id] = c._driver.backend_id()
+        self.last_used = time.monotonic()
+        return c
+    }
+
+    fn watched(id : int64, mark : int64) var {
+        self.marks[id] = mark
+        self.by_mark[mark] = id
+    }
+
+    // The lent connection `id` is no longer lent.
+    fn forget(id : int64) var {
+        if self.marks.contains(id) {
+            val mark : int64 = self.marks[id]
+            _ = lang.actor.unwatch(mark)
+            _ = self.by_mark.remove(mark)
+            _ = self.marks.remove(id)
+        }
+        _ = self.backends.remove(id)
+        self.lent = self.lent - 1
+    }
+
+    // A connection given back: made ready for the next borrower (a transaction left open
+    // rolled back, the rows not read dropped), kept idle, or closed when it no longer serves.
+    fn take_back(var c : Connection) var {
+        if c._lent_id == 0 or c._lent_dsn != self.dsn or not self.backends.contains(c._lent_id) {
+            _fail("db: this connection was not lent by this pool")
+        }
+        self.forget(c._lent_id)
+        c._lent_id = 0
+        self.last_used = time.monotonic()
+        if c._closed {
+            return
+        }
+        try {
+            c._driver.settle()
+            if c._tx_open or c._driver.in_transaction() {
+                c._tx_open = false
+                c._driver.run_rollback()
+            }
+        } catch {
+            _pool_close(c)
+            return
+        }
+        if c._driver.broken() or self.open_count() >= self.max {
+            _pool_close(c)
+            return
+        }
+        self.idle.append(c)
+        self.idle_at.append(time.monotonic())
+    }
+
+    // The borrower watched by `mark` is gone: its connection's place is free. Returns the
+    // server's number for the connection (0: none, or not one of this pool's).
+    fn lost(mark : int64) var -> int64 {
+        if not self.by_mark.contains(mark) {
+            return 0
+        }
+        val id : int64 = self.by_mark[mark]
+        val backend : int64 = self.backends.get_or(id, 0)
+        _ = self.by_mark.remove(mark)
+        _ = self.marks.remove(id)
+        _ = self.backends.remove(id)
+        self.lent = self.lent - 1
+        return backend
+    }
+
+    // Asks the PostgreSQL server to end the process of a connection lost with its borrower,
+    // over an idle connection or one opened for it.
+    fn end_backend(backend : int64) var {
+        if backend <= 0 or self.driver != "postgres" {
+            return
+        }
+        val borrowed : bool = self.idle.len() > 0
+        try {
+            var c : Connection = borrowed ? self.idle[self.idle.len() - 1] : open(self.driver, self.dsn, self.password)
+            _ = c.exec("SELECT pg_terminate_backend($1)", [int_val(backend)])
+            if not borrowed {
+                _pool_close(c)
+            }
+        } catch {
+        }
+    }
+
+    // Closes the connections idle for longer than `idle_ms`: the oldest are first.
+    fn expire() var {
+        while self.idle.len() > 0 and self.idle_at[0].elapsed().as_millis() >= self.idle_ms {
+            var c : Connection = self.idle[0]
+            self.idle.remove(0)
+            self.idle_at.remove(0)
+            _pool_close(c)
+        }
+    }
+
+    // Closes the connection idle the longest; false when none is idle.
+    fn drop_oldest() var -> bool {
+        if self.idle.len() == 0 {
+            return false
+        }
+        var c : Connection = self.idle[0]
+        self.idle.remove(0)
+        self.idle_at.remove(0)
+        _pool_close(c)
+        return true
+    }
+
+    fn close_idle() var {
+        while self.idle.len() > 0 {
+            _ = self.drop_oldest()
+        }
+    }
+}
+
+fn _pool_close(var c : Connection) {
+    try {
+        c.close()
+    } catch {
+    }
+}
+
+// How often the idle connections are looked at: half their allowed idleness, from 50 ms to 30 s.
+fn _pool_tick(idle_ms : int64) -> int64 {
+    var tick : int64 = idle_ms / 2
+    if tick < 50 {
+        tick = 50
+    }
+    if tick > 30_000 {
+        tick = 30_000
+    }
+    return tick
+}
+
+/#
+A pool of connections to one data source, as an actor. `acquire()` lends an idle connection,
+or opens one while fewer than `max` are open; `release(mov c)` gives it back, made ready for
+the next borrower: a transaction left open is rolled back, the rows not read are dropped. A
+connection idle for `idle_ms` is closed; one whose wire failed is never lent again. When all
+`max` are lent, `acquire()` raises at once a `DbException` whose `retryable` is `true`: the
+caller tries again later.
+
+The pool watches each borrower: when one is gone (stopped, or failed) without giving its
+connection back, the place is free again, and a PostgreSQL server is asked to end that
+connection's process. Its socket stays open in the gone actor until the program ends.
+
+The pool keeps a timer while it has idle connections, which keeps the program alive until
+they are closed: `close()` ends it at once.
+
+The `Rows`, `Statement` and `Transaction` a borrower made on a connection end with its
+loan: they are not used after `release`.
+
+```koloq no-check
+val pool = spawn<db.Pool>("postgres", "postgres://shop@db.internal/orders", password, 8, 60_000)
+var c : db.Connection = await pool.acquire()
+_ = c.exec("UPDATE stock SET n = n - 1 WHERE id = $1", [db.int_val(id)])
+await pool.release(mov c)
+await pool.close()
+```
+@since 1.0
+#/
+export actor class Pool extends root.Actor implements lang.actor.Watcher {
+    var _core : _PoolCore
+
+    /#
+    A pool of at most `max` connections opened by `db.open(driver, dsn, password)`.
+    @param driver    `"postgres"` or `"sqlite"`.
+    @param dsn       The data source.
+    @param password  The password; `""` for none.
+    @param max       The most connections open at once (lent or idle), 1 or more.
+    @param idle_ms   How long a connection stays idle before it is closed.
+    #/
+    fn init(driver : string, dsn : string, password : string, max : int32 = 10, idle_ms : int64 = 60_000) var {
+        if max < 1 {
+            _fail("db: a pool holds at least one connection, not {max}")
+        }
+        self._core = _PoolCore(driver, dsn, password, max, idle_ms)
+    }
+
+    // The idle connections are looked at again later while there are some: a pool with none
+    // keeps no timer, and lets the program end.
+    fn _look_later() var {
+        if self._core.idle.len() > 0 and not self.hasTimer("idle") {
+            self.scheduleOnce("idle", _pool_tick(self._core.idle_ms))
+        }
+    }
+
+    override fn onTimer(name : string) var {
+        self._core.expire()
+        self._look_later()
+    }
+
+    override fn onStop() var {
+        self._core.close_idle()
+    }
+
+    /# Closes the idle connections and stops the pool; the lent ones stay their borrowers'. #/
+    fn close() var {
+        self._core.close_idle()
+        self.cancelAllTimers()
+        self.stop()
+    }
+
+    /#
+    Lends a connection, by `mov`.
+    @returns  An open connection, the caller's until it gives it back by `release`.
+    @throws DbException  When `max` connections are lent (`retryable`), or a new one cannot
+                         be opened.
+    #/
+    fn acquire() var -> Connection {
+        var c : Connection = self._core.lend(true)
+        val who : root.Actor = self.sender()
+        if who != nil {
+            self._core.watched(c._lent_id, lang.actor.watch(self(), who))
+        }
+        return mov c
+    }
+
+    /#
+    Gives a connection back.
+    @param c  A connection this pool lent, given by `mov`.
+    @throws DbException  If the connection was not lent by this pool.
+    #/
+    fn release(var c : Connection) var {
+        self._core.take_back(c)
+        self._look_later()
+    }
+
+    /# What the pool holds now. @returns Its connections open, idle and lent, and its `max`. #/
+    fn stats() -> struct PoolStats {
+        return self._core.stats()
+    }
+
+    /# A borrower is gone: its place is freed (`lang.actor.Watcher`). @param event What the watch says. #/
+    fn gone(event : struct lang.actor.Gone) var {
+        val backend : int64 = self._core.lost(event.mark)
+        self._core.end_backend(backend)
+    }
+}
+
+/#
+The pools of many data sources -- a database per tenant --, as one actor. Each data source has
+its pool, opened at its first `acquire`, of at most `per_dsn_max` connections; together they
+hold at most `cap` (keep it under the server's `max_connections`). When a pool needs a
+connection and `cap` are open, the connection idle the longest in the pool used the least
+recently is closed first; when none is idle, `acquire` raises a `DbException` whose
+`retryable` is `true`. A pool with nothing open, unused for `idle_ms`, is forgotten.
+Borrowers are watched, and the timer kept, as by `Pool`.
+
+```koloq no-check
+val pools = spawn<db.PoolRegistry>("postgres", 180, 4, 60_000)
+var c : db.Connection = await pools.acquire("postgres://app@db.internal/tenant_42", password)
+_ = c.exec("INSERT INTO audit (what) VALUES ($1)", [db.string_val("login")])
+await pools.release(mov c)
+await pools.close()
+```
+@since 1.0
+#/
+export actor class PoolRegistry extends root.Actor implements lang.actor.Watcher {
+    val _driver : string
+    var _cap : int32
+    var _per_dsn_max : int32
+    var _idle_ms : int64
+    var _cores : map<string, _PoolCore>
+    // the data source of each watch's connection
+    var _mark_dsn : map<int64, string>
+
+    /#
+    A registry of pools opened by `db.open(driver, dsn, password)`.
+    @param driver       `"postgres"` or `"sqlite"`.
+    @param cap          The most connections open at once, all data sources together, 1 or more.
+    @param per_dsn_max  The most connections open at once for one data source, 1 or more.
+    @param idle_ms      How long a connection stays idle before it is closed.
+    #/
+    fn init(driver : string, cap : int32, per_dsn_max : int32 = 4, idle_ms : int64 = 60_000) var {
+        if cap < 1 or per_dsn_max < 1 {
+            _fail("db: a pool registry holds at least one connection, and one per data source")
+        }
+        self._driver = driver
+        self._cap = cap
+        self._per_dsn_max = per_dsn_max
+        self._idle_ms = idle_ms
+        self._cores = {}
+        self._mark_dsn = {}
+    }
+
+    // As `Pool`: a timer only while a connection is idle somewhere.
+    fn _look_later() var {
+        if self.hasTimer("idle") {
+            return
+        }
+        for var dsn in self._cores.keys() {
+            if self._cores[dsn].idle.len() > 0 {
+                self.scheduleOnce("idle", _pool_tick(self._idle_ms))
+                return
+            }
+        }
+    }
+
+    // The pools with nothing open and unused for `idle_ms` are forgotten.
+    fn _prune() var {
+        for var dsn in self._cores.keys() {
+            var core : _PoolCore = self._cores[dsn]
+            core.expire()
+            if core.open_count() == 0 and core.last_used.elapsed().as_millis() >= self._idle_ms {
+                _ = self._cores.remove(dsn)
+            }
+        }
+    }
+
+    override fn onTimer(name : string) var {
+        self._prune()
+        self._look_later()
+    }
+
+    /# Closes the idle connections and stops the registry; the lent ones stay their borrowers'. #/
+    fn close() var {
+        for var dsn in self._cores.keys() {
+            var core : _PoolCore = self._cores[dsn]
+            core.close_idle()
+        }
+        self.cancelAllTimers()
+        self.stop()
+    }
+
+    override fn onStop() var {
+        for var dsn in self._cores.keys() {
+            var core : _PoolCore = self._cores[dsn]
+            core.close_idle()
+        }
+    }
+
+    fn _open_total() -> int32 {
+        var total : int32 = 0
+        for var dsn in self._cores.keys() {
+            total = total + self._cores[dsn].open_count()
+        }
+        return total
+    }
+
+    // Closes the connection idle the longest in the pool used the least recently, other than
+    // `dsn`'s; false when no other pool has one idle.
+    fn _evict(dsn : string) var -> bool {
+        var chosen : string = ""
+        for var other in self._cores.keys() {
+            if other == dsn or self._cores[other].idle.len() == 0 {
+                continue
+            }
+            if chosen.len() == 0 or self._cores[other].last_used.since(self._cores[chosen].last_used).as_millis() < 0 {
+                chosen = other
+            }
+        }
+        if chosen.len() == 0 {
+            return false
+        }
+        var core : _PoolCore = self._cores[chosen]
+        _ = core.drop_oldest()
+        if core.open_count() == 0 {
+            _ = self._cores.remove(chosen)
+        }
+        return true
+    }
+
+    /#
+    Lends a connection to `dsn`, by `mov`.
+    @param dsn       The data source.
+    @param password  Its password; `""` for none.
+    @returns         An open connection, the caller's until it gives it back by `release`.
+    @throws DbException  When the data source's pool is exhausted, or `cap` connections are
+                         open and none idle (`retryable`), or a new one cannot be opened.
+    #/
+    fn acquire(dsn : string, password : string) var -> Connection {
+        self._prune()
+        if not self._cores.contains(dsn) {
+            self._cores[dsn] = _PoolCore(self._driver, dsn, password, self._per_dsn_max, self._idle_ms)
+        }
+        var core : _PoolCore = self._cores[dsn]
+        core.password = password
+        var may_open : bool = core.idle.len() > 0 or self._open_total() < self._cap
+        if not may_open and core.open_count() < core.max {
+            may_open = self._evict(dsn)
+        }
+        var c : Connection = core.lend(may_open)
+        val who : root.Actor = self.sender()
+        if who != nil {
+            val mark : int64 = lang.actor.watch(self(), who)
+            core.watched(c._lent_id, mark)
+            self._mark_dsn[mark] = dsn
+        }
+        return mov c
+    }
+
+    /#
+    Gives a connection back.
+    @param c  A connection this registry lent, given by `mov`.
+    @throws DbException  If the connection was not lent by this registry.
+    #/
+    fn release(var c : Connection) var {
+        if not self._cores.contains(c._lent_dsn) {
+            _fail("db: this connection was not lent by this pool")
+        }
+        var core : _PoolCore = self._cores[c._lent_dsn]
+        if core.marks.contains(c._lent_id) {
+            _ = self._mark_dsn.remove(core.marks[c._lent_id])
+        }
+        core.take_back(c)
+        self._look_later()
+    }
+
+    /# What all the pools hold now. @returns Their connections open, idle and lent, and `cap`. #/
+    fn stats() -> struct PoolStats {
+        var s : struct PoolStats = { open: 0, idle: 0, lent: 0, max: self._cap }
+        for var dsn in self._cores.keys() {
+            val one : struct PoolStats = self._cores[dsn].stats()
+            s.open = s.open + one.open
+            s.idle = s.idle + one.idle
+            s.lent = s.lent + one.lent
+        }
+        return s
+    }
+
+    /# What the pool of `dsn` holds now; all zero when it has none. @param dsn The data source. @returns Its connections open, idle and lent, and `per_dsn_max`. #/
+    fn stats_of(dsn : string) -> struct PoolStats {
+        if not self._cores.contains(dsn) {
+            return { open: 0, idle: 0, lent: 0, max: self._per_dsn_max }
+        }
+        return self._cores[dsn].stats()
+    }
+
+    /# The number of data sources with a pool now. @returns The count. #/
+    fn pools() -> int32 {
+        return self._cores.len()
+    }
+
+    /# A borrower is gone: its place is freed (`lang.actor.Watcher`). @param event What the watch says. #/
+    fn gone(event : struct lang.actor.Gone) var {
+        if not self._mark_dsn.contains(event.mark) {
+            return
+        }
+        val dsn : string = self._mark_dsn[event.mark]
+        _ = self._mark_dsn.remove(event.mark)
+        if not self._cores.contains(dsn) {
+            return
+        }
+        var core : _PoolCore = self._cores[dsn]
+        val backend : int64 = core.lost(event.mark)
+        core.end_backend(backend)
+    }
+}

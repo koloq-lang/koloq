@@ -1,0 +1,125 @@
+/*
+db's pools over SQLite files: a connection lent and given back, then lent again; a pool
+exhausted (a retryable DbException); a transaction left open, rolled back at release; a
+connection the pool did not lend, refused; a borrower that stops holding one, its place freed; the
+connections idle too long, closed; a connection closed by its borrower, no longer counted.
+Then the registry: a pool per data source, the cap reached, the pool used the least recently
+evicted first, the registry full when nothing is idle.
+*/
+
+program pool_basics
+
+import io
+import time
+import fs.temp
+import db
+
+fn show(what : string, s : struct db.PoolStats) {
+    io.println("{what}: open {s.open}, idle {s.idle}, lent {s.lent}, max {s.max}")
+}
+
+fn count(var c : db.Connection, table : string) -> int64 {
+    var r : db.Rows = c.query("SELECT count(*) FROM " + table, [])
+    _ = r.next()
+    val n : int64 = r.get_int_at(0)
+    r.close()
+    return n
+}
+
+actor class Careless extends Actor {
+    fn borrow_and_stop(pool : db.Pool) var {
+        var c : db.Connection = await pool.acquire()
+        _ = c.exec("SELECT 1", [])
+        self.stop()
+    }
+}
+
+fn main() {
+    var dir : fs.temp.TempDir = fs.temp.create_dir("koloq_pool_")
+    val shop : string = dir.path_in("shop.db")
+
+    val pool = spawn<db.Pool>("sqlite", shop, "", 2, 2_000)
+    var c : db.Connection = await pool.acquire()
+    _ = c.exec("CREATE TABLE t (n INTEGER)", [])
+    var s : struct db.PoolStats = await pool.stats()
+    show("lent", s)
+    await pool.release(mov c)
+    s = await pool.stats()
+    show("given back", s)
+
+    var a : db.Connection = await pool.acquire()
+    var b : db.Connection = await pool.acquire()
+    try {
+        var third : db.Connection = await pool.acquire()
+        io.println("exhausted: lent a third")
+    } catch (e : db.DbException) {
+        io.println("exhausted: " + e.message + " retryable={e.retryable}")
+    }
+
+    var tx : db.Transaction = a.begin()
+    _ = tx.exec("INSERT INTO t (n) VALUES ($1)", [db.int_val(1)])
+    await pool.release(mov a)
+    io.println("rolled back at release: {count(b, "t")} rows seen")
+    await pool.release(mov b)
+
+    var stranger : db.Connection = db.open("sqlite", shop)
+    try {
+        await pool.release(mov stranger)
+        io.println("stranger: taken")
+    } catch (e : db.DbException) {
+        io.println("stranger: " + e.message)
+    }
+
+    val careless = spawn<Careless>()
+    careless.borrow_and_stop(pool)
+    time.sleep(time.Duration.from_millis(300))
+    s = await pool.stats()
+    show("after a borrower stopped", s)
+
+    time.sleep(time.Duration.from_millis(3_500))
+    s = await pool.stats()
+    show("after idling", s)
+
+    var closing : db.Connection = await pool.acquire()
+    closing.close()
+    await pool.release(mov closing)
+    s = await pool.stats()
+    show("closed by its borrower", s)
+
+    val pools = spawn<db.PoolRegistry>("sqlite", 2, 1, 60_000)
+    val first : string = dir.path_in("tenant_1.db")
+    val second : string = dir.path_in("tenant_2.db")
+    val third : string = dir.path_in("tenant_3.db")
+    var one : db.Connection = await pools.acquire(first, "")
+    await pools.release(mov one)
+    var two : db.Connection = await pools.acquire(second, "")
+    await pools.release(mov two)
+    s = await pools.stats()
+    show("registry, two tenants", s)
+    var three : db.Connection = await pools.acquire(third, "")
+    var of_first : struct db.PoolStats = await pools.stats_of(first)
+    var of_second : struct db.PoolStats = await pools.stats_of(second)
+    io.println("evicted: tenant 1 open {of_first.open}, tenant 2 open {of_second.open}")
+    var again : db.Connection = await pools.acquire(second, "")
+    try {
+        var more : db.Connection = await pools.acquire(first, "")
+        io.println("full: lent")
+    } catch (e : db.DbException) {
+        io.println("full: " + e.message + " retryable={e.retryable}")
+    }
+    try {
+        var twice : db.Connection = await pools.acquire(second, "")
+        io.println("per data source: lent")
+    } catch (e : db.DbException) {
+        io.println("per data source: " + e.message)
+    }
+    await pools.release(mov three)
+    await pools.release(mov again)
+    s = await pools.stats()
+    show("registry at the end", s)
+    var n : int32 = await pools.pools()
+    io.println("registry pools: {n}")
+    await pools.close()
+    await pool.close()
+    dir.close()
+}
