@@ -2,8 +2,8 @@
  * an uncaught exception in a message runs `onError` on
  * the crashed instance, then the engine's supervisor re-instantiates a supervised
  * actor (state back to the spawn's init arguments, `init` -> `onRestart` ->
- * `onStart` replayed in that order) within its restart budget, and leaves an
- * unsupervised one, or one past its budget, FAULTED. The class's `.actor`
+ * `onStart` replayed in that order) within its restart budget, and stops an
+ * unsupervised one, or one past its budget, giving its heap back. The class's `.actor`
  * descriptor (KOLOQ_RUNTIME_DIR) is read by the kqvm spawn: supervision,
  * `[actor].name`, `[actor].pool`. Exit 0 = PASS.
  *
@@ -109,10 +109,6 @@ static kqvm_status_t run_main(uint32_t entry, uint64_t actor_id, int* halt_code,
     if (out_slot1 != NULL) *out_slot1 = kqvm_vm_root_slot(&vm, 1).v.u;
     kqvm_vm_free(&vm);
     return st;
-}
-
-static int64_t field_i64(const kqvm_actor_t* a, uint32_t offset) {
-    int64_t v; memcpy(&v, a->mem.buf + a->instance_addr + offset, 8); return v;
 }
 
 /* The durations a descriptor writes: every case of the set the time module reads too
@@ -222,7 +218,8 @@ int main(void) {
 
     int halt; uint64_t id; kqvm_status_t st;
 
-    /* 1. unsupervised: onError runs on the crashed instance, the actor stays FAULTED */
+    /* 1. unsupervised: the actor stops, its heap given back, and its crash is the program's
+     * fatal error */
     st = run_main(0, 0, &halt, &id);
     CHECK(st == KQVM_STATUS_HALTED && halt == 7, "spawn+bumps: status %d halt %d", (int)st, halt);
     kqvm_actor_t* a = kqvm_actor_lookup(&reg, id);
@@ -230,9 +227,10 @@ int main(void) {
     st = run_main(1, id, &halt, NULL);
     CHECK(st == KQVM_STATUS_HALTED, "boom posted: status %d", (int)st);
     kqvm_actor_scheduler_run(&reg);                /* the crash and what follows settle */
-    CHECK(a->cpu.status == KQVM_STATUS_FAULTED, "unsupervised crash leaves the actor FAULTED: status %d", (int)a->cpu.status);
-    CHECK(field_i64(a, 24) == 1, "onError ran once on the crashed instance: errors = %lld", (long long)field_i64(a, 24));
-    CHECK(field_i64(a, 8) == 7, "the crashed instance keeps its state: count = %lld", (long long)field_i64(a, 8));
+    CHECK(a->state == KQVM_ACTOR_STOPPED && a->heap_released,
+          "an unsupervised crash stops the actor and gives its heap back: state %d, released %d", (int)a->state,
+          a->heap_released);
+    CHECK(reg.fatal_error && reg.fatal_actor_id == id, "the crash is recorded as the program's fatal error");
     st = run_main(2, id, &halt, NULL);
     CHECK(st == KQVM_STATUS_FAULTED, "a wait on a dead actor fails: status %d", (int)st);
 
@@ -257,7 +255,9 @@ int main(void) {
     }
     st = run_main(1, id, &halt, NULL);
     kqvm_actor_scheduler_run(&reg);
-    CHECK(a->cpu.status == KQVM_STATUS_FAULTED, "third crash within the window: budget exhausted, left FAULTED (status %d)", (int)a->cpu.status);
+    CHECK(a->state == KQVM_ACTOR_STOPPED && a->heap_released,
+          "third crash within the window: budget exhausted, stopped (state %d, released %d)", (int)a->state,
+          a->heap_released);
     a->supervision = NULL;
     kqvm_actor_registry_destroy(&reg);
 
