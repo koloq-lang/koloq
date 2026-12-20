@@ -86,10 +86,8 @@ its identity's incarnation began at (`net.link.bind`'s `since`) is refused as st
 reason 7); one past the epoch it is bound at is answered `NOT-HERE`. A call that waits for its reply
 keeps its `MESSAGE`: when a `NOT-HERE` names a node and a link to it is open, its proxy goes by that
 link and the `MESSAGE` is sent again, at most four times for one call; without such a link the call
-raises `ActorUnreachableException`. This version's nodes always send the node empty: a node does not
-know where an actor it no longer holds went (actors do not move, and `bind` is not told), so a
-`NOT-HERE` it sends never redirects, and the call raises `ActorUnreachableException`
-(guide chapter 141.3).
+raises `ActorUnreachableException`. A node names the node it was told the actor moved to
+(`net.link.moved`), and sends the node empty when it was told nothing (guide chapter 141.3).
 
 **A frozen value without room.** The node that reads a `MESSAGE` freezes its frozen values again
 (image.md), within its frozen region and the share of it that the values come from other nodes may

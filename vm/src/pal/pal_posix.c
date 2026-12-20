@@ -58,6 +58,15 @@
 #include <glob.h> /* the include lines of ld.so.conf (pal_dynlib_open_installed) */
 #include <sys/prctl.h> /* PR_SET_THP_DISABLE (pal_runtime_init) */
 #endif
+#if defined(__linux__)
+#define PAL_POLLER_EPOLL 1
+#include <sys/epoll.h>   /* the poller */
+#include <sys/eventfd.h> /* its wake */
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || \
+    defined(__DragonFly__)
+#define PAL_POLLER_KQUEUE 1
+#include <sys/event.h> /* the poller, and its wake (EVFILT_USER) */
+#endif
 
 void* pal_alloc(size_t size) {
     return malloc(size);
@@ -771,6 +780,19 @@ int pal_socket_connect(pal_socket_t sock, int family, const char* addr, uint16_t
            connect(sock, (struct sockaddr*)&sa, sa_len) == 0;
 }
 
+int pal_socket_connect_finish(pal_socket_t sock) {
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &err, &len) != 0) {
+        return 0;
+    }
+    if (err != 0) {
+        errno = err;
+        return 0;
+    }
+    return 1;
+}
+
 long pal_socket_send(pal_socket_t sock, const void* data, size_t len) {
     ssize_t n = send(sock, data, len, 0);
     return (n < 0) ? -1 : (long)n;
@@ -865,6 +887,275 @@ int pal_socket_wait(pal_socket_t sock, int for_write, int64_t timeout_ms) {
 void pal_socket_shutdown(pal_socket_t sock) {
     (void)shutdown(sock, SHUT_RDWR);
 }
+
+#if defined(PAL_POLLER_EPOLL)
+
+/* epoll: one registration per descriptor, armed with EPOLLONESHOT; the wake is an eventfd
+ * registered level-triggered under a token no socket uses (the poller itself). */
+struct pal_poller {
+    int ep;
+    int wake_fd;
+};
+
+pal_poller_t* pal_poller_open(void) {
+    pal_poller_t* p = (pal_poller_t*)calloc(1, sizeof(*p));
+    if (p == NULL) {
+        return NULL;
+    }
+    p->ep = epoll_create1(EPOLL_CLOEXEC);
+    p->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.ptr = p;
+    if (p->ep < 0 || p->wake_fd < 0 || epoll_ctl(p->ep, EPOLL_CTL_ADD, p->wake_fd, &ev) != 0) {
+        int saved = errno;
+        if (p->ep >= 0) {
+            close(p->ep);
+        }
+        if (p->wake_fd >= 0) {
+            close(p->wake_fd);
+        }
+        free(p);
+        errno = saved;
+        return NULL;
+    }
+    return p;
+}
+
+int pal_poller_add(pal_poller_t* p, pal_socket_t sock, uint32_t interest, void* token) {
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLONESHOT | EPOLLRDHUP;
+    if (interest & PAL_POLL_READ) {
+        ev.events |= EPOLLIN;
+    }
+    if (interest & PAL_POLL_WRITE) {
+        ev.events |= EPOLLOUT;
+    }
+    ev.data.ptr = token;
+    /* A descriptor already known (armed, or disarmed by its last event) is modified; a new
+     * one is added. */
+    if (epoll_ctl(p->ep, EPOLL_CTL_MOD, sock, &ev) == 0) {
+        return 1;
+    }
+    return errno == ENOENT && epoll_ctl(p->ep, EPOLL_CTL_ADD, sock, &ev) == 0;
+}
+
+int pal_poller_remove(pal_poller_t* p, pal_socket_t sock) {
+    struct epoll_event ev;                          /* ignored, but older kernels want one */
+    memset(&ev, 0, sizeof(ev));
+    return epoll_ctl(p->ep, EPOLL_CTL_DEL, sock, &ev) == 0 || errno == ENOENT;
+}
+
+int pal_poller_wait(pal_poller_t* p, pal_poll_event_t* out, int cap, int64_t timeout_ms) {
+    struct epoll_event evs[64];
+    int room = cap < 64 ? cap : 64;
+    if (room <= 0) {
+        return 0;
+    }
+    int limit = timeout_ms < 0 ? -1 : (timeout_ms > 0x7FFFFFFF ? 0x7FFFFFFF : (int)timeout_ms);
+    int n;
+    do {
+        n = epoll_wait(p->ep, evs, room, limit);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        return -1;
+    }
+    int count = 0;
+    for (int i = 0; i < n; ++i) {
+        if (evs[i].data.ptr == p) {
+            uint64_t drained;
+            while (read(p->wake_fd, &drained, sizeof(drained)) > 0) {
+            }
+            continue;
+        }
+        uint32_t e = 0;
+        if (evs[i].events & EPOLLIN) {
+            e |= PAL_POLL_READ;
+        }
+        if (evs[i].events & EPOLLOUT) {
+            e |= PAL_POLL_WRITE;
+        }
+        if (evs[i].events & (EPOLLHUP | EPOLLRDHUP)) {
+            e |= PAL_POLL_HUP;
+        }
+        if (evs[i].events & EPOLLERR) {
+            e |= PAL_POLL_ERROR;
+        }
+        out[count].token = evs[i].data.ptr;
+        out[count].events = e;
+        ++count;
+    }
+    return count;
+}
+
+void pal_poller_wake(pal_poller_t* p) {
+    uint64_t one = 1;
+    (void)!write(p->wake_fd, &one, sizeof(one));    /* full counter: a wake is pending anyway */
+}
+
+void pal_poller_close(pal_poller_t* p) {
+    if (p == NULL) {
+        return;
+    }
+    close(p->wake_fd);
+    close(p->ep);
+    free(p);
+}
+
+#elif defined(PAL_POLLER_KQUEUE)
+
+/* kqueue: one filter per direction, each armed with EV_ONESHOT; the wake is an EVFILT_USER
+ * event with EV_CLEAR, so that one wait consumes every trigger before it. */
+struct pal_poller {
+    int kq;
+};
+
+#define PAL_POLLER_WAKE_IDENT 1
+
+pal_poller_t* pal_poller_open(void) {
+    pal_poller_t* p = (pal_poller_t*)calloc(1, sizeof(*p));
+    if (p == NULL) {
+        return NULL;
+    }
+    p->kq = kqueue();
+    struct kevent ch;
+    EV_SET(&ch, PAL_POLLER_WAKE_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    if (p->kq < 0 || kevent(p->kq, &ch, 1, NULL, 0, NULL) != 0) {
+        int saved = errno;
+        if (p->kq >= 0) {
+            close(p->kq);
+        }
+        free(p);
+        errno = saved;
+        return NULL;
+    }
+    (void)fcntl(p->kq, F_SETFD, FD_CLOEXEC);
+    return p;
+}
+
+int pal_poller_add(pal_poller_t* p, pal_socket_t sock, uint32_t interest, void* token) {
+    struct kevent ch[2];
+    int n = 0;
+    if (interest & PAL_POLL_READ) {
+        EV_SET(&ch[n++], (uintptr_t)sock, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, token);
+    }
+    if (interest & PAL_POLL_WRITE) {
+        EV_SET(&ch[n++], (uintptr_t)sock, EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, token);
+    }
+    if (n == 0) {
+        return pal_poller_remove(p, sock);
+    }
+    /* A direction left out stays as it was: armed, it may report once more -- a spurious
+     * event the contract allows. */
+    return kevent(p->kq, ch, n, NULL, 0, NULL) == 0;
+}
+
+int pal_poller_remove(pal_poller_t* p, pal_socket_t sock) {
+    /* One filter at a time: a batch stops at the first absent one (ENOENT). */
+    struct kevent ch;
+    EV_SET(&ch, (uintptr_t)sock, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    int ok = kevent(p->kq, &ch, 1, NULL, 0, NULL) == 0 || errno == ENOENT;
+    EV_SET(&ch, (uintptr_t)sock, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+    ok = (kevent(p->kq, &ch, 1, NULL, 0, NULL) == 0 || errno == ENOENT) && ok;
+    return ok;
+}
+
+int pal_poller_wait(pal_poller_t* p, pal_poll_event_t* out, int cap, int64_t timeout_ms) {
+    struct kevent evs[64];
+    int room = cap < 64 ? cap : 64;
+    if (room <= 0) {
+        return 0;
+    }
+    struct timespec ts;
+    struct timespec* limit = NULL;
+    if (timeout_ms >= 0) {
+        ts.tv_sec = (time_t)(timeout_ms / 1000);
+        ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
+        limit = &ts;
+    }
+    int n;
+    do {
+        n = kevent(p->kq, NULL, 0, evs, room, limit);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        return -1;
+    }
+    int count = 0;
+    for (int i = 0; i < n; ++i) {
+        if (evs[i].filter == EVFILT_USER) {
+            continue;
+        }
+        uint32_t e = evs[i].filter == EVFILT_WRITE ? PAL_POLL_WRITE : PAL_POLL_READ;
+        if (evs[i].flags & EV_EOF) {
+            e |= PAL_POLL_HUP;
+            if (evs[i].fflags != 0) {
+                e |= PAL_POLL_ERROR;                /* fflags holds the socket's error */
+            }
+        }
+        if (evs[i].flags & EV_ERROR) {
+            e = PAL_POLL_ERROR;                     /* the registration itself failed */
+        }
+        out[count].token = evs[i].udata;
+        out[count].events = e;
+        ++count;
+    }
+    return count;
+}
+
+void pal_poller_wake(pal_poller_t* p) {
+    struct kevent ch;
+    EV_SET(&ch, PAL_POLLER_WAKE_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+    (void)kevent(p->kq, &ch, 1, NULL, 0, NULL);
+}
+
+void pal_poller_close(pal_poller_t* p) {
+    if (p == NULL) {
+        return;
+    }
+    close(p->kq);
+    free(p);
+}
+
+#else
+
+/* No poller on this system: the caller keeps a thread per blocking call. */
+struct pal_poller {
+    int unused;
+};
+
+pal_poller_t* pal_poller_open(void) {
+    errno = ENOSYS;
+    return NULL;
+}
+
+int pal_poller_add(pal_poller_t* p, pal_socket_t sock, uint32_t interest, void* token) {
+    (void)p, (void)sock, (void)interest, (void)token;
+    errno = ENOSYS;
+    return 0;
+}
+
+int pal_poller_remove(pal_poller_t* p, pal_socket_t sock) {
+    (void)p, (void)sock;
+    return 0;
+}
+
+int pal_poller_wait(pal_poller_t* p, pal_poll_event_t* out, int cap, int64_t timeout_ms) {
+    (void)p, (void)out, (void)cap, (void)timeout_ms;
+    errno = ENOSYS;
+    return -1;
+}
+
+void pal_poller_wake(pal_poller_t* p) {
+    (void)p;
+}
+
+void pal_poller_close(pal_poller_t* p) {
+    (void)p;
+}
+
+#endif
 
 /* /dev/urandom, on every POSIX system this VM runs on: no call that one of them lacks. */
 int pal_random_bytes(void* out, size_t n) {
@@ -2163,6 +2454,7 @@ pal_thread_t* pal_thread_create(void (*entry)(void* arg), void* arg) {
     if (rc != 0) {
         free(trampoline_args);
         free(thread);
+        errno = rc;   /* the system's reason (EAGAIN, ENOMEM), for the caller's message */
         return NULL;
     }
     return thread;

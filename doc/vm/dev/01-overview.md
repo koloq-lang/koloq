@@ -106,6 +106,7 @@ flowchart TB
 | | `program.c` | reading a `.kqx`: TEXT as words, function table, field table, imports block; loading a `.kqd` ([04](04-loading.md)) |
 | | `loader.c` | what the loaders share (`loader_internal.h`): byte reader, header, string pool, type registry, globals, arena, ABI identity |
 | | `runtime.c` | the runtime shared by the interpreter and the natives: `kqvm_cpu_t` state, allocation (`kqvm_cpu_heap_alloc`), arrays, conversions (`kqvm_cpu_cast_value`), syscalls, native calling convention, actor waits and replies |
+| | `io_reactor.c` | the I/O reactor: one thread and one PAL poller for the socket calls of actors that would wait (`kqvm_cpu_io_start`, [13.6](13-natives.md#socket-calls-the-io-reactor)) |
 | | `actor_glue.c` | an actor message laid out as a frame, creation and sending from the actor instructions ([15](15-actors.md)) |
 | | `memory.c`, `value.c` | arena, allocator, value codec ([02](02-memory.md), [10](10-allocator.md)) |
 | | `rtti.c` | type and global tables ([03](03-types-and-rtti.md)) |
@@ -118,7 +119,7 @@ flowchart TB
 | `src/actor` | `actor.c` | registry, mailboxes, schedulers, timers, supervision ([15](15-actors.md), [16](16-supervision.md)) |
 | `src/native` | `<module>_natives.c` | natives called by `calln` ([13](13-natives.md), [14](14-native-catalogue.md)); `unicode_data/` and `unicode_names.c` hold the generated Unicode tables |
 | `src/debug` | `dap_server.c`, `dap_json.c` | DAP protocol ([18](18-debugger.md)) |
-| `src/pal` | `pal_posix.c`, `pal_win32.c` | one implementation of `pal.h` per platform: memory, time, threads, locks, files, console |
+| `src/pal` | `pal_posix.c`, `pal_win32.c` | one implementation of `pal.h` per platform: memory, time, threads, locks, files, console, sockets and the poller (`pal_poller_*`: epoll, kqueue) |
 | `src/launcher` | `koloq_launcher_win32.c` | standalone Windows executable, with no VM code, built by CMake only |
 
 ### `include/kqvm/`
@@ -138,6 +139,7 @@ natives).
 | `cpu.h` | `kqvm_cpu_t`, the state shared by the interpreter, the runtime and the natives, and the natives' helper functions |
 | `memory.h`, `gc.h`, `compact.h` | `kqvm_mem_t`, allocator, collection, compaction |
 | `rtti.h` | type and global descriptors, precomputed facts |
+| `io.h` | the I/O reactor's interface: `kqvm_io_ops_t`, `kqvm_cpu_io_start`, `kqvm_io_closing` |
 | `actor.h`, `actor_glue.h` | actors, scheduler, timers, restarts; the interface between the actor engine and the interpreter |
 | `native.h`, `map_layout.h`, `tz_data.h`, `unicode_names.h` | native dispatch and structures specific to some modules |
 | `dynlib.h` | `.kqd` registry, code addresses of traces |
