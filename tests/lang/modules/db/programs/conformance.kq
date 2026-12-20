@@ -1,0 +1,258 @@
+/*
+The same checks on both drivers of `db`: SQLite always, PostgreSQL when KOLOQ_DB_PG_DSN names a
+server (`postgres://user@host:5432/database?sslmode=...`, the password in KOLOQ_DB_PG_PASSWORD).
+Each check computes what it saw and compares it with one expected value, the same for both
+drivers: what portable code may count on. It prints `ok <driver> <name>`, or
+`FAIL <driver> <name>: saw <what>, expected <what>`, and the program exits 1 when one failed.
+The checks: `$n` parameters (one used twice, out of order), the values written and read back
+(integers, floats, text, booleans, bytes, NULL), the column names, the counts of a command,
+`RETURNING`, a prepared statement run again, a transaction committed and one rolled back, the
+portable kind of a constraint violation (unique, foreign key, not null, check), a connection
+that goes on after an error, an error inside a transaction rolled back, a pool.
+The tables it makes, `koloq_conf_owner` and `koloq_conf_item`, are dropped at the end.
+*/
+
+program conformance
+
+import io
+import os
+import db
+
+var failures : int32 = 0
+
+fn check(driver : string, name : string, saw : string, expected : string) {
+    if saw == expected {
+        io.println("ok " + driver + " " + name)
+    } else {
+        io.println("FAIL " + driver + " " + name + ": saw <" + saw + ">, expected <" + expected + ">")
+        failures = failures + 1
+    }
+}
+
+fn kind_name(k : enum db.DbErrorKind) -> string {
+    if k == enum db.DbErrorKind.UNIQUE {
+        return "UNIQUE"
+    }
+    if k == enum db.DbErrorKind.FOREIGN_KEY {
+        return "FOREIGN_KEY"
+    }
+    if k == enum db.DbErrorKind.NOT_NULL {
+        return "NOT_NULL"
+    }
+    if k == enum db.DbErrorKind.CHECK {
+        return "CHECK"
+    }
+    if k == enum db.DbErrorKind.READ_ONLY {
+        return "READ_ONLY"
+    }
+    if k == enum db.DbErrorKind.SERIALIZATION {
+        return "SERIALIZATION"
+    }
+    if k == enum db.DbErrorKind.DEADLOCK {
+        return "DEADLOCK"
+    }
+    if k == enum db.DbErrorKind.CONNECTION_LOST {
+        return "CONNECTION_LOST"
+    }
+    return "OTHER"
+}
+
+// The kind of the error a command raises, "none" when it succeeds.
+fn kind_of(var c : db.Connection, sql : string, params : array<db.Value>) -> string {
+    try {
+        _ = c.exec(sql, params)
+    } catch (e : db.DbException) {
+        return kind_name(e.kind)
+    }
+    return "none"
+}
+
+// The rows of a query, one `a|b|c` per row, rows separated by `;`.
+fn rows_text(var c : db.Connection, sql : string, params : array<db.Value>) -> string {
+    var rows : db.Rows = c.query(sql, params)
+    var out = ""
+    var first = true
+    while rows.next() {
+        if not first {
+            out = out + ";"
+        }
+        first = false
+        val n = rows.columns().len()
+        for var i in 0..n {
+            if i > 0 {
+                out = out + "|"
+            }
+            if rows.is_null_at(i) {
+                out = out + "NULL"
+            } else {
+                out = out + rows.get_string_at(i)
+            }
+        }
+    }
+    rows.close()
+    return out
+}
+
+fn count_of(var c : db.Connection, sql : string) -> string {
+    var rows : db.Rows = c.query(sql, [])
+    var n : int64 = -1
+    if rows.next() {
+        n = rows.get_int_at(0)
+    }
+    rows.close()
+    return "{n}"
+}
+
+fn bytes_text(b : array<uint8>) -> string {
+    var out = ""
+    for var i in 0..b.len() {
+        if i > 0 {
+            out = out + ","
+        }
+        out = out + "{b[i]}"
+    }
+    return out
+}
+
+// The checks, on a connection of `driver`; `blob` is that driver's type for bytes.
+fn suite(var c : db.Connection, driver : string, blob : string) {
+    _ = c.exec("DROP TABLE IF EXISTS koloq_conf_item", [])
+    _ = c.exec("DROP TABLE IF EXISTS koloq_conf_owner", [])
+    _ = c.exec("CREATE TABLE koloq_conf_owner (id BIGINT PRIMARY KEY, name TEXT NOT NULL)", [])
+    _ = c.exec("CREATE TABLE koloq_conf_item (id BIGINT PRIMARY KEY, name TEXT NOT NULL UNIQUE, qty INTEGER CHECK (qty >= 0), price DOUBLE PRECISION, ok BOOLEAN, data " + blob + ", owner BIGINT REFERENCES koloq_conf_owner(id))", [])
+
+    // Parameters: $n, one of them used twice and given out of order.
+    var r : struct db.ExecResult = c.exec("INSERT INTO koloq_conf_owner (id, name) VALUES ($2, $1)", [db.string_val("ada"), db.int_val(1)])
+    check(driver, "insert count", "{r.rows_affected}", "1")
+    _ = c.exec("INSERT INTO koloq_conf_owner (id, name) VALUES ($1, $2)", [db.int_val(2), db.string_val("bob")])
+    check(driver, "parameter used twice", rows_text(c, "SELECT name FROM koloq_conf_owner WHERE id >= $1 AND id <= $1", [db.int_val(2)]), "bob")
+
+    // Values written and read back.
+    var big : int64 = 9_007_199_254_740_993
+    _ = c.exec("INSERT INTO koloq_conf_item (id, name, qty, price, ok, data, owner) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        [db.int_val(big), db.string_val("héllo ✓"), db.int_val(3), db.float_val(2.5), db.bool_val(true), db.bytes_val([0, 1, 255]), db.int_val(1)])
+    _ = c.exec("INSERT INTO koloq_conf_item (id, name, qty, price, ok, data, owner) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        [db.int_val(-7), db.string_val("plain"), db.null_val(), db.null_val(), db.bool_val(false), db.null_val(), db.null_val()])
+    var rows : db.Rows = c.query("SELECT id, name, qty, price, ok, data, owner FROM koloq_conf_item WHERE id = $1", [db.int_val(big)])
+    var seen = "no row"
+    if rows.next() {
+        seen = "{rows.get_int("id")} " + rows.get_string("name") + " {rows.get_int("qty")} {rows.get_float("price")} {rows.get_bool("ok")} " + bytes_text(rows.get_bytes("data")) + " {rows.get_int("owner")}"
+    }
+    check(driver, "values", seen, "9007199254740993 héllo ✓ 3 2.5 true 0,1,255 1")
+    check(driver, "one row", "{rows.next()}", "false")
+    rows.close()
+    // Text outside ASCII written in the statement itself, not only bound.
+    check(driver, "text in the statement", rows_text(c, "SELECT qty FROM koloq_conf_item WHERE name = 'héllo ✓'", []), "3")
+    rows = c.query("SELECT id, qty, price, ok, data, owner FROM koloq_conf_item WHERE id = $1", [db.int_val(-7)])
+    seen = "no row"
+    if rows.next() {
+        seen = "{rows.get_int("id")} {rows.is_null("qty")} {rows.is_null("price")} {rows.get_bool("ok")} {rows.is_null("data")} {rows.is_null("owner")}"
+    }
+    check(driver, "nulls", seen, "-7 true true false true true")
+    var null_read = "read"
+    try {
+        _ = rows.get_int("qty")
+    } catch (e : db.DbException) {
+        null_read = "DbException"
+    }
+    check(driver, "NULL read as a number", null_read, "DbException")
+    rows.close()
+
+    // Column names, an empty result, the order asked.
+    rows = c.query("SELECT id AS key, name FROM koloq_conf_owner WHERE id < $1", [db.int_val(0)])
+    val cols = rows.columns()
+    check(driver, "column names", cols[0] + "," + cols[1], "key,name")
+    check(driver, "empty result", "{rows.next()}", "false")
+    rows.close()
+    check(driver, "order", rows_text(c, "SELECT id, name FROM koloq_conf_owner ORDER BY id DESC", []), "2|bob;1|ada")
+
+    // The counts of a command; RETURNING.
+    _ = c.exec("INSERT INTO koloq_conf_item (id, name, qty) VALUES (10, 'a', 1), (11, 'b', 2), (12, 'c', 3)", [])
+    r = c.exec("UPDATE koloq_conf_item SET qty = qty + 1 WHERE id >= $1 AND id <= $2", [db.int_val(10), db.int_val(12)])
+    check(driver, "update count", "{r.rows_affected}", "3")
+    r = c.exec("DELETE FROM koloq_conf_item WHERE id = $1", [db.int_val(99)])
+    check(driver, "delete count, no row", "{r.rows_affected}", "0")
+    check(driver, "returning", rows_text(c, "INSERT INTO koloq_conf_item (id, name, qty) VALUES ($1, $2, $3) RETURNING id, qty", [db.int_val(13), db.string_val("d"), db.int_val(4)]), "13|4")
+
+    // A prepared statement, run several times.
+    var st : db.Statement = c.prepare("SELECT qty FROM koloq_conf_item WHERE id = $1")
+    var qtys = ""
+    for var id in 10..14 {
+        var q : db.Rows = st.query([db.int_val(id)])
+        if q.next() {
+            qtys = qtys + "{q.get_int_at(0)} "
+        }
+        q.close()
+    }
+    st.close()
+    check(driver, "prepared statement", qtys, "2 3 4 4 ")
+
+    // Transactions: one committed, one rolled back.
+    var t : db.Transaction = c.begin()
+    _ = t.exec("INSERT INTO koloq_conf_owner (id, name) VALUES ($1, $2)", [db.int_val(3), db.string_val("cy")])
+    t.commit()
+    t = c.begin()
+    _ = t.exec("INSERT INTO koloq_conf_owner (id, name) VALUES ($1, $2)", [db.int_val(4), db.string_val("dee")])
+    _ = t.exec("DELETE FROM koloq_conf_owner WHERE id = $1", [db.int_val(2)])
+    t.rollback()
+    check(driver, "commit and rollback", rows_text(c, "SELECT id FROM koloq_conf_owner ORDER BY id", []), "1;2;3")
+
+    // The portable kind of a constraint violation, and the connection after it.
+    check(driver, "unique kind", kind_of(c, "INSERT INTO koloq_conf_item (id, name) VALUES ($1, $2)", [db.int_val(20), db.string_val("plain")]), "UNIQUE")
+    check(driver, "primary key kind", kind_of(c, "INSERT INTO koloq_conf_owner (id, name) VALUES ($1, $2)", [db.int_val(1), db.string_val("again")]), "UNIQUE")
+    check(driver, "foreign key kind", kind_of(c, "INSERT INTO koloq_conf_item (id, name, owner) VALUES ($1, $2, $3)", [db.int_val(21), db.string_val("x"), db.int_val(99)]), "FOREIGN_KEY")
+    check(driver, "not null kind", kind_of(c, "INSERT INTO koloq_conf_item (id, name) VALUES ($1, $2)", [db.int_val(22), db.null_val()]), "NOT_NULL")
+    check(driver, "check kind", kind_of(c, "INSERT INTO koloq_conf_item (id, name, qty) VALUES ($1, $2, $3)", [db.int_val(23), db.string_val("y"), db.int_val(-1)]), "CHECK")
+    check(driver, "other kind", kind_of(c, "INSERT INTO koloq_conf_nowhere VALUES (1)", []), "OTHER")
+    check(driver, "after errors", count_of(c, "SELECT COUNT(*) FROM koloq_conf_item"), "6")
+
+    // An error inside a transaction, then its rollback: nothing of it stays.
+    t = c.begin()
+    _ = t.exec("INSERT INTO koloq_conf_owner (id, name) VALUES ($1, $2)", [db.int_val(5), db.string_val("eve")])
+    var failed = "none"
+    try {
+        _ = t.exec("INSERT INTO koloq_conf_owner (id, name) VALUES ($1, $2)", [db.int_val(5), db.string_val("eve")])
+    } catch (e : db.DbException) {
+        failed = kind_name(e.kind)
+    }
+    t.rollback()
+    check(driver, "error in a transaction", failed + " " + count_of(c, "SELECT COUNT(*) FROM koloq_conf_owner"), "UNIQUE 3")
+
+    _ = c.exec("DROP TABLE koloq_conf_item", [])
+    _ = c.exec("DROP TABLE koloq_conf_owner", [])
+}
+
+// A pool of the driver: a connection lent, used, given back.
+fn pool_check(driver : string, dsn : string, password : string) {
+    var pool = spawn<db.Pool>(driver, dsn, password, 2)
+    var c : db.Connection = await pool.acquire()
+    var seen = count_of(c, "SELECT 1 + 1")
+    await pool.release(mov c)
+    var s : struct db.PoolStats = await pool.stats()
+    check(driver, "pool", seen + " lent={s.lent}", "2 lent=0")
+    await pool.close()
+}
+
+fn main() -> int32 {
+    var lite : db.Connection = db.open("sqlite", ":memory:")
+    _ = lite.exec("PRAGMA foreign_keys = ON", [])
+    suite(lite, "sqlite", "BLOB")
+    lite.close()
+    pool_check("sqlite", ":memory:", "")
+
+    val dsn = os.get_env_or("KOLOQ_DB_PG_DSN", "")
+    if dsn == "" {
+        io.println("postgres: skipped (KOLOQ_DB_PG_DSN is not set)")
+    } else {
+        val password = os.get_env_or("KOLOQ_DB_PG_PASSWORD", "")
+        var pg : db.Connection = db.open("postgres", dsn, password)
+        suite(pg, "postgres", "BYTEA")
+        pg.close()
+        pool_check("postgres", dsn, password)
+    }
+    if failures > 0 {
+        io.println("{failures} failed")
+        return 1
+    }
+    return 0
+}
