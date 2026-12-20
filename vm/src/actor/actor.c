@@ -588,6 +588,7 @@ void kqvm_actor_release_heap(kqvm_actor_t* actor) {
     if (!actor->heap_released) {
         actor->heap_released = 1;
         kqvm_cpu_settle_lent(&actor->cpu);   /* a loan still out reads this heap: taken back before it goes */
+        actor->released_stats = actor->mem.gc.stats;
         kqvm_actor_mem_destroy(actor);
         for (uint32_t i = 0; actor->init_args != NULL && i < actor->init_arg_count; i++) {
             kqvm_value_transfer_drop(actor->init_args[i]);

@@ -29,8 +29,11 @@
    contains the runtime.
 2. The runtime's **ABI identity** is its `kqvm`'s (`kqvm --abi`: the version and the format revision, `koloq` 9.4): the one a
    built package must have.
-3. How a published build ships the runtime (an archive per platform) is outside this
-   specification.
+3. A published build ships the runtime as an archive per platform. Its installer
+   (`install.sh --runtime`, `install.ps1 -Runtime`) puts it in use; with `--app <source>`
+   (`-App`) it then runs `kqapp install <source> --root <root>` (2.3), `<root>`
+   `KOLOQ_INSTALL_ROOT`, else the installer's home: one command installs an application on a
+   machine without Koloq.
 4. `koloq` and the other tools ship with the toolchain; publishing them as built
    packages, which `kqapp install koloq` would install, is planned (`koloq` 9.10).
 

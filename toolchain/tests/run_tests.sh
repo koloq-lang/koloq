@@ -276,6 +276,7 @@ changed_stages() {
             # disassembly left in the tree (*.kqa: kqdis's output, untracked files count).
             install/install.sh) echo kit ;;
             .claude/*|.github/*|install/*|build/sbom.sh|VERSION|build/version.sh|build/seed.sh|build/seed.txt|*.kqa) ;;
+            tests/kqapp/*) ;;
             # the fuzzing campaigns: run by hand
             tests/fuzz/*) ;;
             # The benches: measurement scripts and the twins

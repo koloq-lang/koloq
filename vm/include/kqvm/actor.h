@@ -531,6 +531,9 @@ typedef struct kqvm_actor {
      * so a stray access faults at once instead of reading a freed heap).
      * Guarded by mailbox_mutex. */
     int heap_released;
+    /* Its heap's statistics as kqvm_actor_release_heap found them, before `mem` was zeroed:
+     * the program's metrics still count its collections. Guarded by mailbox_mutex. */
+    kqvm_gc_stats_t released_stats;
 
     /* Watching (lang.actor.watch), all under mailbox_mutex, never with another actor's lock:
      * - `watchers`: who watches this actor, detached and told once it is gone;
@@ -2348,6 +2351,32 @@ uint32_t kqvm_timer_manager_count(kqvm_timer_manager_t* tm, uint64_t actor_id);
 /* The messages `sender_id` sent that wait in a mailbox (those waiting for room included), not yet
  * run: every actor's mailbox walked under its own lock, the registry's only while it is listed. */
 size_t kqvm_actor_registry_count_sent(kqvm_actor_registry_t* reg, uint64_t sender_id);
+
+/* What a program reads of itself (lang.vm.metrics): the heaps held, the root's and each
+ * actor's not given back yet; the stops for a collection of every heap since the start, the
+ * actors stopped included; the actors alive, the root aside; the messages waiting in the
+ * mailboxes, those waiting for room included. Counters other threads write, read relaxed: a
+ * statistic, each actor read under its own lock, not one instant of the whole program. */
+typedef struct kqvm_vm_metrics {
+    uint64_t heap_size;
+    uint64_t heap_used;
+    uint64_t gc_count;
+    uint64_t gc_time_ns;
+    uint64_t gc_pause_max_ns;
+    uint32_t actors;
+    uint32_t heaps_held;
+    uint64_t mailbox_total;
+    uint32_t mailbox_max;
+} kqvm_vm_metrics_t;
+
+/* Fills `out` for the program `cpu` runs in; 0 when the list of actors could not be copied
+ * (no memory), `out` then counting the root alone. */
+int kqvm_vm_metrics_collect(kqvm_cpu_t* cpu, kqvm_vm_metrics_t* out);
+
+/* Fills `out` for the calling actor alone (lang.vm.own), its share of the program's: its heap,
+ * its collections, the messages waiting in its mailbox; `actors` and `heaps_held` 1, itself and
+ * the heap it holds. The root is aside in the program's counts: 0 for both, and no mailbox. */
+void kqvm_vm_metrics_own(kqvm_cpu_t* cpu, kqvm_vm_metrics_t* out);
 
 /* Arms a private, unnamed, one-shot `KQVM_TIMER_KIND_INTERNAL_WAIT` entry
  * (the deadline of a _timeout await) that, once due, tries to claim

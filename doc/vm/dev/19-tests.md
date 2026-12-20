@@ -97,14 +97,14 @@ directories.
 
 | Area | Binaries |
 |---|---|
-| Base | `test_pal`, `test_value`, `test_rtti_facts`, `test_mem_shared` |
+| Base | `test_pal`, `test_poller` (the PAL poller: ready and one-shot, write, wake from another thread, deadline, removal, the peer's end, 200 sockets), `test_value`, `test_rtti_facts`, `test_mem_shared` |
 | VM | `test_vm_core` (scalar families: moves, arithmetic, comparisons, jumps, calls, on programs built in memory with `KQVM_ABC`/`KQVM_ABX`/`KQVM_ASBX`), `test_vm_objects` (objects, fields, structs by value, arrays, strings, globals, natives through the adapter), `test_vm_exceptions` (`try` table, unwinding, `EXC`, `finally`), `test_vm_views` (views of model B of multiple inheritance), `test_vm_modules` (modules and function references, [17](17-libraries.md)), `test_vm_loader` (`.kqx` files written in memory, refusals included) |
 | Managed memory | `test_gc`, `test_gc_trace`, `test_gc_roots`, `test_gc_sweep`, `test_gc_collect`, `test_gc_compact`, `test_gc_wiring`, `test_vm_gc` (the roots of a VM: frame slots by their tag, declared composites), `test_frozen` (the frozen region's blocks: pages opened, sealed, refused once it is full) |
 | Actors | `test_actor`, `test_vm_actors`, `test_vm_actors_sched`, `test_vm_actors_timers`, `test_vm_actors_pool`, `test_vm_actors_supervision`, `test_vm_actors_hooks` |
 | Streams and nodes | `test_vm_streams` (`stream<T>`: `SYIELD`, `SNEXT`, cancelling), `test_frames` (the frames of a link between nodes), `test_link` (a link between two nodes over local sockets), `test_vm_proxies` (references to actors of another node), `test_vm_remote` (calls between two nodes) |
 | Instrumented variants | `test_vm_gc_stress`, `test_vm_objects_stress` (`KQVM_GC_STRESS=64`); `test_vm_gc_compactstress`, `test_vm_objects_compactstress`, `test_vm_views_compactstress` (plus `KQVM_GC_COMPACT_STRESS=128`); `test_vm_gc_asan`, `test_vm_objects_asan` (ASan + UBSan, both stresses and `KQVM_HEAP_VALIDATE`) |
 
-`make test` builds and runs these 38 binaries. `make tsan2` builds under ThreadSanitizer,
+`make test` builds and runs these 39 binaries. `make tsan2` builds under ThreadSanitizer,
 in `bin/tsan2/`, the five threaded actor tests (`sched`, `timers`, `pool`, `supervision`,
 `hooks`) and runs them; it is an on-demand target. The VM tests use no `.kqx` file: they
 build a `kqvm_prog_t` in memory (except `test_vm_loader`, which writes the bytes of a
@@ -117,7 +117,7 @@ file).
 | Run | `make -C vm test` | `cmake -S vm -B <dir> && cmake --build <dir> && ctest --test-dir <dir>` |
 | Options | `-std=c99 -O2 -flto -Wall -Wextra -Wpedantic` | C99, `Debug` type by default, `-Wall -Wextra -Wpedantic` (`/W4` under MSVC) |
 | Sources | `CORE_SRC` | `KQVM_CORE_SOURCES` (+ options `KQVM_ENABLE_REGEX`, `_FFI`, `_CRYPTO`, `_NET`, `_NET_TLS`) |
-| Tests | the 38 of `make test` | `tests/CMakeLists.txt`: the base, managed memory and `test_actor` (plus the Windows launcher); not the `test_vm_*` tests |
+| Tests | the 39 of `make test` | `tests/CMakeLists.txt`: the base, managed memory and `test_actor` (plus the Windows launcher); not the `test_vm_*` tests |
 | Used by | the gate, the sweeps, the benchmarks | IDEs and the Windows gate (`tests/run_verification_windows.sh`) |
 
 `make` alone builds only `bin/kqvm` and `bin/kqvm-dbg`.

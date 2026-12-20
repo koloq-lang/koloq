@@ -177,6 +177,7 @@ set(KQVM_CORE_SOURCES
   src/core/debuginfo.c
   src/core/deepcopy.c
   src/core/runtime.c
+  src/core/io_reactor.c
   src/core/rt_values.c
   src/core/rt_objects.c
   src/core/rt_actors.c
@@ -228,6 +229,8 @@ set(KQVM_CORE_SOURCES
   src/native/serialize_natives.c
   src/native/log_natives.c
   src/native/resource_natives.c
+  src/native/vm_natives.c
+  src/native/metrics_natives.c
   src/native/fs_natives.c
   src/native/fs_watch_natives.c
   src/native/compress_natives.c

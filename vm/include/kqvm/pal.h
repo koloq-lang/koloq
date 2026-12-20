@@ -529,6 +529,8 @@ typedef struct {
     const char* cwd;            /* NULL or "" keeps this process's directory */
     int shell;                  /* run `program` through the platform shell (/bin/sh -c, cmd /c) */
     int stdio[3];               /* PAL_STDIO_* for the child's stdin, stdout, stderr */
+    int new_group;              /* POSIX: its own process group even when its stdin is a terminal
+                                 * (it is stopped by SIGTTIN if it reads it); Windows: always */
 } pal_spawn_spec_t;
 
 typedef struct pal_process pal_process_t;
@@ -556,6 +558,17 @@ int pal_process_kill(pal_process_t* p);
  * another process: SIGTERM ends it as Popen.send_signal does there (exit code
  * 1), anything else fails. 1/0. */
 int pal_process_signal(pal_process_t* p, int os_signum);
+
+/* Asks the child and what it started to end: SIGTERM to its process group on POSIX
+ * (to the child alone when it shares this process's group, its stdin being a terminal);
+ * on Windows, which has no gentle stop, the job ends at once, as pal_process_kill. 1 when
+ * sent or when nothing is left to stop, 0 on failure (errno). */
+int pal_process_terminate(pal_process_t* p);
+
+/* 1 while a process of the child's group still runs (POSIX, its own group: the child, even
+ * reaped, counts no more, what it started does; else the child until it is reaped), of its
+ * job on Windows while the child runs, else the child. pal_process_terminate's grace polls it. */
+int pal_process_group_alive(pal_process_t* p);
 
 int64_t pal_process_id(const pal_process_t* p);
 
@@ -734,6 +747,9 @@ int pal_socket_bind(pal_socket_t sock, int family, const char* addr, uint16_t po
 int pal_socket_listen(pal_socket_t sock, int backlog);
 pal_socket_t pal_socket_accept(pal_socket_t sock);
 int pal_socket_connect(pal_socket_t sock, int family, const char* addr, uint16_t port);
+/* After a connect on a non-blocking socket that failed with PAL_OSERR_EINPROGRESS and then
+ * became writable: 1 connected, or 0 with the connection's own cause (pal_os_error_take). */
+int pal_socket_connect_finish(pal_socket_t sock);
 
 /* Byte counts, 0 for end of stream (receive), -1 on failure. */
 long pal_socket_send(pal_socket_t sock, const void* data, size_t len);
@@ -791,6 +807,55 @@ int pal_socket_wait(pal_socket_t sock, int for_write, int64_t timeout_ms);
 /* Both directions of `sock` shut (shutdown): a thread reading it wakes with the end of the stream;
  * the descriptor stays open until pal_socket_close. */
 void pal_socket_shutdown(pal_socket_t sock);
+
+/* A poller: one wait for many sockets, "ready to read" or "ready to write" (epoll on Linux,
+ * kqueue on macOS and the BSDs). pal_poller_open returns NULL where the system has none (or
+ * where this layer does not implement it yet): the caller then keeps one thread per blocking
+ * call.
+ *
+ * Registrations are one-shot: pal_poller_add arms `sock` for the directions of `interest`
+ * (replacing what was armed), and the first event reported for it disarms it; the caller arms
+ * it again for what it still awaits. A socket is therefore never reported to two waits at
+ * once. An event may be spurious -- the other direction still armed on kqueue, a peer that
+ * changed its mind -- so the caller retries its non-blocking call and re-arms when it would
+ * still block.
+ *
+ * add, remove and wake may be called from any thread while another one is in
+ * pal_poller_wait; only one thread waits on a given poller. */
+typedef struct pal_poller pal_poller_t;
+
+enum {
+    PAL_POLL_READ = 1u << 0,    /* interest and event: readable, or a connection to accept */
+    PAL_POLL_WRITE = 1u << 1,   /* interest and event: writable, or a connect that ended */
+    PAL_POLL_HUP = 1u << 2,     /* event only: the peer closed its end */
+    PAL_POLL_ERROR = 1u << 3    /* event only: the socket holds an error (the next call says it) */
+};
+
+typedef struct {
+    void* token;                /* what pal_poller_add was given for this socket */
+    uint32_t events;            /* PAL_POLL_* */
+} pal_poll_event_t;
+
+pal_poller_t* pal_poller_open(void);
+
+/* Arms `sock` once for `interest` (PAL_POLL_READ, PAL_POLL_WRITE or both), reported with
+ * `token`. 1, or 0 with the cause in errno. */
+int pal_poller_add(pal_poller_t* poller, pal_socket_t sock, uint32_t interest, void* token);
+
+/* Forgets `sock`, armed or not. Called before the socket is closed. 1, or 0. */
+int pal_poller_remove(pal_poller_t* poller, pal_socket_t sock);
+
+/* Waits `timeout_ms` at most (less than 0: no limit) for armed sockets to become ready, and
+ * writes up to `cap` events into `out`. The number written; 0 when the time is up or a
+ * pal_poller_wake ended the wait; -1 on a failure of the wait itself. */
+int pal_poller_wait(pal_poller_t* poller, pal_poll_event_t* out, int cap, int64_t timeout_ms);
+
+/* Ends the pal_poller_wait in progress, or the next one if none is. Several wakes before a
+ * wait end only that one. */
+void pal_poller_wake(pal_poller_t* poller);
+
+/* Releases the poller; no thread may be waiting on it. NULL is accepted. */
+void pal_poller_close(pal_poller_t* poller);
 
 /* `n` bytes from the system's random source (getentropy, getrandom, BCryptGenRandom). 1, or 0. */
 int pal_random_bytes(void* out, size_t n);

@@ -2,6 +2,10 @@ add_executable(test_pal test_pal.c)
 target_link_libraries(test_pal PRIVATE kqvm_pal)
 add_test(NAME pal_smoke COMMAND test_pal)
 
+add_executable(test_poller test_poller.c)
+target_link_libraries(test_poller PRIVATE kqvm_pal)
+add_test(NAME pal_poller COMMAND test_poller)
+
 add_executable(test_value test_value.c)
 target_link_libraries(test_value PRIVATE kqvm_core)
 add_test(NAME value_unit COMMAND test_value)

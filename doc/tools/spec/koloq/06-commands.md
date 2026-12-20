@@ -1417,6 +1417,7 @@ generator run now and then, a scaffolder, a migration, a linter, a mock server.
 
 ```
 koloq pack [--with-sources] [--sign <key>] [-d <dir>] [--oci-layout <dir>]
+           [--runtime <SHA256SUMS> [--runtime-source <source>]]
            [--release | --profile <name> | --debug]
            [--features <a,b>] [--locked] [--target-dir <dir>] [--no-implicit-libs]
            [--from-source] [--json] [global options]
@@ -1443,6 +1444,17 @@ workspace root without `-p`, the command fails.
   of the same version is added to that index, 5.11 rule 3); prints `             added to
   oci-layout:<dir>:<tag>`. A layout so written is a source without a network, for
   `koloq` and `kqapp` alike.
+- `--runtime <SHA256SUMS>`: names the Koloq Runtime the program runs on, `runtime-ref.toml`
+  (9.15), from the `SHA256SUMS` file of the release that publishes it: its Runtime archives
+  of this toolchain's version, `koloq-runtime-<version>-<target>.tar.gz` or `.zip`. A file
+  that names none is refused (`SHA256SUMS names no Runtime archive of <version> (…)`), and so
+  is a package without a program (`<name>: --runtime names the Runtime a program runs on,
+  and the package builds no program`); a workspace's members without one are packed
+  without it.
+- `--runtime-source <source>`: with `--runtime`, where the archives are:
+  `github:<owner>/<repo>@<tag>`, or an `https://` or `file://` URL the file names are appended to; by
+  default the release `b<N>` of `koloq-lang/koloq` (`github:koloq-lang/koloq@b<N>`), which
+  a toolchain between two builds (`+b<N>.dev`) does not have: it must name one.
 - `--json`: as for `build` (6.10), and the archive is one more `artifact`
   event, with `kind = "kqp"`, its `path` and a field `sha256` (64 hex digits), before
   `finished`; the two `Packed` lines are then not written.
@@ -1478,7 +1490,7 @@ workspace root without `-p`, the command fails.
 `pack` writes nothing into the package's sources. Two `pack` of the same tree with the
 same toolchain give the same bytes (9.2 rule 2).
 
-**Tested by** `T/pack`, `T/kqp_trust` (`--sign`), `NT/oci_test.kq` (`--oci-layout`).
+**Tested by** `T/pack` (`--runtime`, `--runtime-source`), `T/kqp_trust` (`--sign`), `NT/oci_test.kq` (`--oci-layout`).
 
 ## 6.26 `koloq verify-build`
 

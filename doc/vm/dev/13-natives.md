@@ -455,8 +455,88 @@ sequenceDiagram
 
 Natives that use this mechanism (full list in [chapter 14](14-native-catalogue.md)):
 `sys_sleep`, `io` `read_line`/`read_char`/`stdin_read`, `fs_lock`,
-`fs_watch_poll`/`close`, seven natives of `process`, `term_read_raw`, seven of `net`
-(`resolve` and six of `net.socket`), four of `net.tls`.
+`fs_watch_poll`/`close`, seven natives of `process`, `term_read_raw`, `net_resolve`,
+`link_adopt`. The calls on a socket take the reactor's path below instead.
+
+### Socket calls: the I/O reactor
+
+A detached thread per waiting call costs a thread and its stack for as long as the peer is
+silent: a server holding 10,000 idle connections held 10,000 threads. The calls on a socket
+(`accept`, `recv_socket`, `connect`, `send`, `recv`, `peek`, `sendto`, `recvfrom` of
+`net.socket`; `handshake`, `send`, `recv`, `recv_text`, `shutdown` of `net.tls`) go through
+`kqvm_cpu_io_start` (`include/kqvm/io.h`, `src/core/io_reactor.c`) instead: one thread for
+the whole process waits for all of them.
+
+```c
+static const kqvm_io_ops_t x_ops = {x_attempt, x_abort};
+...
+return kqvm_cpu_io_start(cpu, KQVM_NATIVE_ID_X, /*has_reply*/1, d0, fd, timeout_ms, &x_ops, ctx);
+```
+
+The native gives two functions instead of one `work`:
+
+| function | contract |
+|---|---|
+| `attempt(cpu, ctx, &again, &faulted)` | the call **without waiting**. Done: its value, `ctx` freed. Would wait: `*again` set to `KQVM_IO_READ` or `KQVM_IO_WRITE` (what for), the value ignored, `ctx` kept for the next attempt -- which carries what the call already did (bytes sent, a connect in progress, a cut UTF-8 character) |
+| `abort(cpu, ctx, reason, &faulted)` | the call's value when it cannot complete: `KQVM_IO_ABORT_TIMEOUT` (its deadline passed; it ends as the system's own time limit would, cause `EAGAIN`) or `KQVM_IO_ABORT_CLOSED` (its socket is being closed, or it could not be armed); `ctx` freed |
+
+The first resumption is the same as a blocking native's: `kqvm_cpu_blocking_resume` at the
+top of the native, the value deposited by the resolving thread.
+
+**The path of a call.**
+
+```mermaid
+flowchart TB
+    S["kqvm_cpu_io_start"] --> R{"reactor in this process?"}
+    R -->|yes| A["attempt, in the actor's thread"]
+    A -->|"done or failed"| W["reply written, next instruction"]
+    A -->|"would wait"| Q{"actor on a concurrent worker,<br/>not in place, not deterministic?"}
+    R -->|no| B
+    Q -->|yes| J["job: correlation, deadline in the heap,<br/>socket armed once; the actor yields"]
+    Q -->|no| B["kqvm_cpu_blocking_start(io_wait_work):<br/>attempt, pal_socket_wait, attempt…"]
+    J --> E["reactor thread: event -> attempt again<br/>(done: resolve; would wait: re-arm)"]
+    J --> D["deadline or close -> abort, resolve"]
+```
+
+- **The attempt first.** Most calls find their bytes waiting or room to write: they end in
+  the actor's thread, with no correlation and no yield.
+- **In place.** The root, a nested call, the deterministic mode and a VM without a
+  concurrent scheduler wait in their own thread (`io_wait_work`): attempts separated by
+  `pal_socket_wait` on the one socket, under the call's deadline. Without a reactor (a
+  system with no poller), an actor's call takes `kqvm_cpu_blocking_start`'s detached thread
+  as before, and the socket, blocking in the system, waits inside the attempt.
+- **The reactor** (`reactor_main`) is started by the first call to
+  `kqvm_io_reactor_available` (a CAS `0 -> 2 -> 1`, or `-1` when `pal_poller_open` gives
+  NULL) and never stopped, as the blocking calls' threads are never joined. It holds one PAL
+  poller ([`pal_poller_*`](01-overview.md#src): epoll with `EPOLLONESHOT`, kqueue with
+  `EV_ONESHOT`), a min-heap of deadlines and the list of live jobs, under one mutex. Each
+  socket is armed for one event in one direction; a spurious event costs one more attempt.
+- **Ownership.** Only the reactor thread resolves and frees a job, after every event of a
+  wait: a job a deadline or a close ended may still be among those events, and is skipped
+  there by its state. A resolution may happen before the actor has yielded:
+  `register_native_waiter` then returns the value at once, as in 13.6.
+- **Close.** `kqvm_io_closing(fd)` runs before the descriptor is closed (`close`, `release`,
+  the module's destruction, `tls_close`): it removes the registration and hands the job to
+  the reactor, which aborts it with `KQVM_IO_ABORT_CLOSED` -- before the number can be
+  reused by another socket. From Koloq this cannot happen while a call waits (a `Socket` is
+  exclusive, so no other actor holds it): it serves the VM's shutdown.
+- **The socket's mode.** With a reactor, every socket of `net.socket` is non-blocking in the
+  system (`kqvm_net_system_mode`, at creation, adoption and `accept`); the mode Koloq sees
+  (`set_blocking`) is the slot's flag, read by the attempt. The time limit (`set_timeout`)
+  is the slot's `timeout_ms`, the job's deadline. A socket handed to another language
+  (`net.link`'s plain lane, `kqvm_link_take`) is put back to blocking first.
+- **TLS** runs `SSL_*` in the attempt: `WANT_READ` / `WANT_WRITE` become `*again`. The
+  encryption of every waiting session runs on the reactor thread. A session's reader and
+  writer can be in two actors, and OpenSSL takes one caller at a time: each call into an
+  `SSL` holds the session's own lock (`io_lock`), taken before the table's mutex, and never
+  across a wait. For that the socket under a session never blocks in the system, reactor or
+  not (`kqvm_tls_start` sets it non-blocking again at each call where there is no reactor),
+  so a call that would wait returns, lets the lock go, and waits in `kqvm_cpu_io_start`.
+  A close, a shutdown or a link taking the session empty its slot under that lock; a call
+  that then finds the slot empty ends as for a closed socket.
+- **`KQVM_NO_IO_REACTOR`** (set to anything) makes `kqvm_io_reactor_available` answer 0: the
+  process runs as on a system without a poller, each wait in a thread of its own. The tests
+  of that path use it (`net.tls/reader_and_writer_no_reactor`).
 
 ## 13.7 `cast` to `STRING`
 
