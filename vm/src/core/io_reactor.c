@@ -64,7 +64,35 @@ typedef struct {
 } kqvm_io_reactor_t;
 
 static kqvm_io_reactor_t g_reactor;
-static int g_reactor_state;         /* 0 not tried, 2 starting, 1 running, -1 none here */
+/* The reactor's state: 0 not tried, 2 starting, 1 running, -1 none here. Read and changed
+ * without a lock: acquiring loads, a releasing store and a compare-and-swap where the compiler
+ * has __atomic_*; under MSVC (which has none) its interlocked intrinsics, which order on x64
+ * and ARM64 alike. */
+#if defined(_MSC_VER)
+#include <intrin.h>
+static volatile long g_reactor_state;
+static int reactor_state_load(void) {
+    return (int)_InterlockedCompareExchange(&g_reactor_state, 0, 0);
+}
+static int reactor_state_cas(int expected, int desired) {
+    return _InterlockedCompareExchange(&g_reactor_state, desired, expected) == expected;
+}
+static void reactor_state_store(int state) {
+    (void)_InterlockedExchange(&g_reactor_state, state);
+}
+#else
+static int g_reactor_state;
+static int reactor_state_load(void) {
+    return __atomic_load_n(&g_reactor_state, __ATOMIC_ACQUIRE);
+}
+static int reactor_state_cas(int expected, int desired) {
+    return __atomic_compare_exchange_n(&g_reactor_state, &expected, desired, 0, __ATOMIC_ACQ_REL,
+                                       __ATOMIC_ACQUIRE);
+}
+static void reactor_state_store(int state) {
+    __atomic_store_n(&g_reactor_state, state, __ATOMIC_RELEASE);
+}
+#endif
 
 /* ---- The deadline heap (under the mutex) ---- */
 
@@ -266,10 +294,8 @@ static void reactor_main(void* arg) {
 /* ---- Starting it ---- */
 
 int kqvm_io_reactor_available(void) {
-    int state = __atomic_load_n(&g_reactor_state, __ATOMIC_ACQUIRE);
-    int expected = 0;
-    if (state == 0 && __atomic_compare_exchange_n(&g_reactor_state, &expected, 2, 0, __ATOMIC_ACQ_REL,
-                                                  __ATOMIC_ACQUIRE)) {
+    int state = reactor_state_load();
+    if (state == 0 && reactor_state_cas(0, 2)) {
         /* This thread starts it; the others wait the few calls it takes. KQVM_NO_IO_REACTOR
          * runs the process as a system without a poller does (each wait in a thread of its own),
          * for the tests of that path on a system that has one. */
@@ -286,10 +312,10 @@ int kqvm_io_reactor_available(void) {
             pal_poller_close(g_reactor.poller);
             g_reactor.poller = NULL;
         }
-        __atomic_store_n(&g_reactor_state, state, __ATOMIC_RELEASE);
+        reactor_state_store(state);
         return state > 0;
     }
-    while ((state = __atomic_load_n(&g_reactor_state, __ATOMIC_ACQUIRE)) == 2) {
+    while ((state = reactor_state_load()) == 2) {
         pal_sleep_ms(1);
     }
     return state > 0;
@@ -327,7 +353,7 @@ static int reactor_submit(kqvm_io_job_t* job) {
 }
 
 void kqvm_io_closing(pal_socket_t fd) {
-    if (__atomic_load_n(&g_reactor_state, __ATOMIC_ACQUIRE) <= 0) {
+    if (reactor_state_load() <= 0) {
         return;
     }
     int any = 0;
