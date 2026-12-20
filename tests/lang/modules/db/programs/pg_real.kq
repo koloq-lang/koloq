@@ -6,13 +6,16 @@ skipped otherwise. It works on an ordinary table it creates and drops, `koloq_pg
 exits 1: the types written and read back, a prepared statement, the counts of a command, a
 read-only transaction refused a write (25006), a serializable transaction, a unique violation
 (23505), a syntax error (42601), the features; a result of 100 000 rows walked with the
-default heap, an error that comes after rows, a command run while rows still come.
+default heap, an error that comes after rows, a command run while rows still come; a pool:
+the same server process lent again, a transaction begun by `exec` rolled back at release, the
+pool exhausted, the place of a borrower that stopped freed.
 */
 
 program pg_real
 
 import io
 import os
+import time
 import db
 
 var failures : int32 = 0
@@ -33,6 +36,22 @@ fn code_of(var c : db.Connection, sql : string, params : array<db.Value>) -> str
         return e.code
     }
     return ""
+}
+
+fn backend_of(var c : db.Connection) -> int64 {
+    var r : db.Rows = c.query("SELECT pg_backend_pid()", [])
+    _ = r.next()
+    val pid : int64 = r.get_int_at(0)
+    r.close()
+    return pid
+}
+
+actor class Borrower extends Actor {
+    fn borrow_and_stop(pool : db.Pool) var {
+        var c : db.Connection = await pool.acquire()
+        _ = c.exec("SELECT 1", [])
+        self.stop()
+    }
 }
 
 fn main() -> int32 {
@@ -109,6 +128,33 @@ fn main() -> int32 {
     }
     coming.close()
     check("command while rows come", mid.rows_affected == 2 and walked == 5_000, "{mid.rows_affected}, {walked} rows")
+    val pool = spawn<db.Pool>("postgres", dsn, os.get_env_or("KOLOQ_DB_PG_PASSWORD", ""), 2, 60_000)
+    var p1 : db.Connection = await pool.acquire()
+    val pid : int64 = backend_of(p1)
+    _ = p1.exec("BEGIN", [])
+    _ = p1.exec("UPDATE koloq_pg_real_people SET name = $1 WHERE name = $2", [db.string_val("zed"), db.string_val("ada")])
+    await pool.release(mov p1)
+    var p2 : db.Connection = await pool.acquire()
+    check("pool lends the same connection", backend_of(p2) == pid, "")
+    var still : db.Rows = p2.query("SELECT count(*) FROM koloq_pg_real_people WHERE name = $1", [db.string_val("ada")])
+    check("pool rolls back at release", still.next() and still.get_int_at(0) == 1, "")
+    still.close()
+    var p3 : db.Connection = await pool.acquire()
+    var exhausted : bool = false
+    try {
+        var p4 : db.Connection = await pool.acquire()
+    } catch (e : db.DbException) {
+        exhausted = e.retryable
+    }
+    check("pool exhausted", exhausted, "")
+    await pool.release(mov p3)
+    val borrower = spawn<Borrower>()
+    borrower.borrow_and_stop(pool)
+    time.sleep(time.Duration.from_millis(300))
+    var held : struct db.PoolStats = await pool.stats()
+    check("pool frees a stopped borrower's place", held.lent == 1 and held.open == 1, "open {held.open} lent {held.lent}")
+    await pool.release(mov p2)
+    await pool.close()
     _ = c.exec("DROP TABLE koloq_pg_real_people", [])
     c.close()
     return failures == 0 ? 0 : 1
