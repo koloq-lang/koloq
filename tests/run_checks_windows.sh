@@ -31,6 +31,10 @@ if ! (source build/kqc_choice.sh && KOLOQ_KQC=native kqc_choose); then
     exit 1
 fi
 echo "=== version: $(bash build/version.sh show) ==="
+# The native suite runs the tree's VM, vm/bin/kqvm, which vm/build/build_windows.sh copies there:
+# without it almost every stage fails, behind the grep below.
+VMBIN_OK=1
+[ -f vm/bin/kqvm.exe ] || VMBIN_OK=0
 VERSION_OK=1
 bash build/version.sh check || VERSION_OK=0
 DEVENV_OK=1
@@ -70,6 +74,10 @@ if grep -a -E -q "$FAILURES" "$WORK/gate.out"; then
     GATE=1
 else
     echo "gate: no failure reported -- check the counts above against the expected ones"
+fi
+if [ "$VMBIN_OK" -eq 0 ]; then
+    echo "vm/bin: FAILED -- vm/bin/kqvm.exe is missing: build/build.sh kqvm copies the tree's VM there"
+    GATE=1
 fi
 if [ "$VERSION_OK" -eq 0 ]; then
     echo "version: FAILED -- a derived constant disagrees with VERSION (build/version.sh sync)"
