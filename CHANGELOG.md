@@ -9,6 +9,12 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **Windows: following a child's output no longer wakes every 5 ms**: `Command.output()`
+  and `Child.stdout_ready`/`stderr_ready` wait for the child's pipes with overlapped I/O,
+  as `poll` does under POSIX, instead of looking at them every 5 ms. A launcher that
+  follows a quiet tool for 30 s used about 150 ms of CPU, now one clock tick (16 ms) or
+  less.
+
 - **Windows: process and fs behave as under POSIX** where they differed:
   - `fs.rename` replaces an existing file, as rename(2) does (a directory is still not
     replaced);

@@ -2207,8 +2207,81 @@ static HANDLE pal_win32_osfhandle(int fd) {
     return (HANDLE)h;
 }
 
+/* The read ends of the pipes a child writes to (pal_win32_child_stream): named pipes opened
+ * for overlapped I/O, so that a wait for their data blocks on an event instead of scanning
+ * them (an anonymous pipe has nothing to wait on). Known by their handle, checked against
+ * the descriptor's at each use; forgotten when closed (pal_fd_close). */
+#define PAL_WIN32_OVL_MAX 64
+static SRWLOCK g_pal_ovl_lock = SRWLOCK_INIT;
+static HANDLE g_pal_ovl[PAL_WIN32_OVL_MAX];
+
+static int pal_win32_ovl_add(HANDLE h) {
+    int ok = 0;
+    AcquireSRWLockExclusive(&g_pal_ovl_lock);
+    for (int i = 0; i < PAL_WIN32_OVL_MAX && !ok; i++) {
+        if (g_pal_ovl[i] == NULL) {
+            g_pal_ovl[i] = h;
+            ok = 1;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_pal_ovl_lock);
+    return ok;
+}
+
+static void pal_win32_ovl_forget(HANDLE h) {
+    AcquireSRWLockExclusive(&g_pal_ovl_lock);
+    for (int i = 0; i < PAL_WIN32_OVL_MAX; i++) {
+        if (g_pal_ovl[i] == h) {
+            g_pal_ovl[i] = NULL;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_pal_ovl_lock);
+}
+
+static int pal_win32_ovl_known(HANDLE h) {
+    int known = 0;
+    AcquireSRWLockShared(&g_pal_ovl_lock);
+    for (int i = 0; i < PAL_WIN32_OVL_MAX && !known; i++) {
+        known = (g_pal_ovl[i] == h);
+    }
+    ReleaseSRWLockShared(&g_pal_ovl_lock);
+    return known && GetFileType(h) == FILE_TYPE_PIPE;
+}
+
+/* A read of an overlapped pipe, waited for here: what _read gives -- the bytes, 0 at the
+ * end (the writer gone), -1 on an error. Its own event: two threads may read and wait at
+ * once. */
+static long pal_win32_ovl_read(HANDLE h, void* buf, DWORD n) {
+    if (n == 0) {
+        return 0;   /* a zero-byte read would wait for data */
+    }
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (ov.hEvent == NULL) {
+        return -1;
+    }
+    DWORD got = 0;
+    long r = -1;
+    if (ReadFile(h, buf, n, NULL, &ov) || GetLastError() == ERROR_IO_PENDING) {
+        if (GetOverlappedResult(h, &ov, &got, TRUE)) {
+            r = (long)got;
+        } else if (GetLastError() == ERROR_BROKEN_PIPE) {
+            r = 0;
+        }
+    } else if (GetLastError() == ERROR_BROKEN_PIPE) {
+        r = 0;
+    }
+    CloseHandle(ov.hEvent);
+    return r;
+}
+
 long pal_fd_read(int fd, void* buf, size_t len) {
     unsigned int n = (len > 0x7FFFFFFFu) ? 0x7FFFFFFFu : (unsigned int)len;
+    HANDLE h = pal_win32_osfhandle(fd);
+    if (h != INVALID_HANDLE_VALUE && pal_win32_ovl_known(h)) {
+        return pal_win32_ovl_read(h, buf, (DWORD)n);
+    }
     PAL_WIN32_IPH_BEGIN;
     int got = _read(fd, buf, n);
     PAL_WIN32_IPH_END;
@@ -2233,6 +2306,10 @@ int pal_fd_write_all(int fd, const void* data, size_t len) {
 
 void pal_fd_close(int fd) {
     if (fd >= 0) {
+        HANDLE h = pal_win32_osfhandle(fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            pal_win32_ovl_forget(h);
+        }
         PAL_WIN32_IPH_BEGIN;
         _close(fd);
         PAL_WIN32_IPH_END;
@@ -2298,34 +2375,108 @@ static int pal_win32_fd_readable(int fd) {
     return avail > 0;
 }
 
-int pal_fd_wait_readable(const int* fds, int n, int* readable) {
-    if (n <= 0) {
+/* Waits until one of `fds` is readable, `timeout_ms` at most (< 0: no bound), and marks
+ * each in `readable`; how many are. An overlapped pipe (a child's output) is waited on: a
+ * zero-byte read of it ends once data is there or its writer is gone, without taking any
+ * byte, and is cancelled when the wait ends otherwise. An anonymous pipe has nothing to
+ * wait on and is scanned every 5 ms, as before. Anything else counts as readable. */
+#define PAL_WIN32_WAIT_MAX 8
+static int pal_win32_wait_readable(const int* fds, int n, int* readable, int64_t timeout_ms) {
+    if (n <= 0 || n > PAL_WIN32_WAIT_MAX) {
         return -1;
     }
-    for (;;) {
-        int count = 0;
-        for (int k = 0; k < n; k++) {
+    HANDLE hs[PAL_WIN32_WAIT_MAX];
+    OVERLAPPED ovs[PAL_WIN32_WAIT_MAX];
+    int pending[PAL_WIN32_WAIT_MAX];
+    HANDLE events[PAL_WIN32_WAIT_MAX];
+    int event_of[PAL_WIN32_WAIT_MAX];
+    int ne = 0;
+    int scanned = 0;
+    int count = 0;
+    static char zero_buf[1];
+    for (int k = 0; k < n; k++) {
+        readable[k] = 0;
+        pending[k] = 0;
+        ovs[k].hEvent = NULL;
+        hs[k] = pal_win32_osfhandle(fds[k]);
+        if (hs[k] != INVALID_HANDLE_VALUE && pal_win32_ovl_known(hs[k])) {
+            memset(&ovs[k], 0, sizeof(ovs[k]));
+            ovs[k].hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+            if (ovs[k].hEvent == NULL) {
+                readable[k] = 1;   /* let the read wait */
+            } else if (!ReadFile(hs[k], zero_buf, 0, NULL, &ovs[k]) && GetLastError() == ERROR_IO_PENDING) {
+                pending[k] = 1;
+                events[ne] = ovs[k].hEvent;
+                event_of[ne] = k;
+                ne++;
+            } else {
+                readable[k] = 1;   /* data, the end, or an error: the read reports it */
+            }
+        } else if (hs[k] != INVALID_HANDLE_VALUE && GetFileType(hs[k]) == FILE_TYPE_PIPE) {
+            scanned = 1;
             readable[k] = pal_win32_fd_readable(fds[k]);
-            count += readable[k];
+        } else {
+            readable[k] = 1;
         }
-        if (count > 0) {
-            return count;
-        }
-        Sleep(5); /* an anonymous pipe cannot be waited on: scan it */
+        count += readable[k];
     }
+    ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(timeout_ms < 0 ? 0 : timeout_ms);
+    while (count == 0) {
+        DWORD slice = INFINITE;
+        if (timeout_ms >= 0) {
+            ULONGLONG now = GetTickCount64();
+            slice = (now >= deadline) ? 0 : (DWORD)(deadline - now);
+        }
+        if (scanned && (slice == INFINITE || slice > 5)) {
+            slice = 5;
+        }
+        if (ne > 0) {
+            DWORD r = WaitForMultipleObjects((DWORD)ne, events, FALSE, slice);
+            if (r == WAIT_FAILED) {
+                count = -1;
+                break;
+            }
+        } else {
+            Sleep(slice);
+        }
+        for (int e = 0; e < ne; e++) {
+            if (WaitForSingleObject(events[e], 0) == WAIT_OBJECT_0) {
+                readable[event_of[e]] = 1;
+                count++;
+            }
+        }
+        for (int k = 0; scanned && k < n; k++) {
+            if (!pending[k] && !readable[k] && ovs[k].hEvent == NULL) {
+                readable[k] = pal_win32_fd_readable(fds[k]);
+                count += readable[k];
+            }
+        }
+        if (count == 0 && timeout_ms >= 0 && GetTickCount64() >= deadline) {
+            break;
+        }
+    }
+    for (int k = 0; k < n; k++) {
+        if (pending[k]) {
+            DWORD got;
+            if (!readable[k]) {
+                CancelIoEx(hs[k], &ovs[k]);
+            }
+            GetOverlappedResult(hs[k], &ovs[k], &got, TRUE);   /* retired before its OVERLAPPED goes */
+        }
+        if (ovs[k].hEvent != NULL) {
+            CloseHandle(ovs[k].hEvent);
+        }
+    }
+    return count;
+}
+
+int pal_fd_wait_readable(const int* fds, int n, int* readable) {
+    return pal_win32_wait_readable(fds, n, readable, -1);
 }
 
 int pal_fd_ready(int fd, int64_t timeout_ms) {
-    ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(timeout_ms < 0 ? 0 : timeout_ms);
-    for (;;) {
-        if (pal_win32_fd_readable(fd)) {
-            return 1;
-        }
-        if (GetTickCount64() >= deadline) {
-            return 0;
-        }
-        Sleep(5);
-    }
+    int readable = 0;
+    return pal_win32_wait_readable(&fd, 1, &readable, timeout_ms < 0 ? 0 : timeout_ms) > 0;
 }
 
 /* ---- Child processes -------------------------------------------------------------- */
@@ -2572,6 +2723,42 @@ static int pal_win32_batch_line(pal_win32_buf_t* b, const char* script, const pa
 
 /* An inheritable handle for the child's stream `i` per `mode`, and this
  * process's end of a pipe in *parent (NULL if none). NULL on failure. */
+/* A pipe the child writes to and this process reads with overlapped I/O: a named pipe,
+ * its user's alone, one instance, local clients only, the child's end connected at once
+ * (nobody else can take the instance). Its read end is known as overlapped
+ * (pal_win32_ovl_add). 0 when it cannot be made: an anonymous pipe then. */
+static int pal_win32_overlapped_pipe(HANDLE* rd, HANDLE* wr, SECURITY_ATTRIBUTES* child_sa) {
+    static volatile LONG serial = 0;
+    char rnd[9];
+    pal_win32_random_name(rnd);
+    wchar_t name[96];
+    swprintf(name, 96, L"\\\\.\\pipe\\kqvm-%lu-%ld-%hs", (unsigned long)GetCurrentProcessId(),
+             (long)InterlockedIncrement(&serial), rnd);
+    PSECURITY_DESCRIPTOR sd = pal_win32_owner_only_sd(0);
+    if (sd == NULL) {
+        return 0;
+    }
+    SECURITY_ATTRIBUTES psa = {sizeof(psa), sd, FALSE};
+    HANDLE r = CreateNamedPipeW(name, PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                                1, 0, 65536, 0, &psa);
+    LocalFree(sd);
+    if (r == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    HANDLE w = CreateFileW(name, GENERIC_WRITE, 0, child_sa, OPEN_EXISTING, 0, NULL);
+    if (w == INVALID_HANDLE_VALUE || !pal_win32_ovl_add(r)) {
+        if (w != INVALID_HANDLE_VALUE) {
+            CloseHandle(w);
+        }
+        CloseHandle(r);
+        return 0;
+    }
+    *rd = r;
+    *wr = w;
+    return 1;
+}
+
 static HANDLE pal_win32_child_stream(int i, int mode, HANDLE* parent) {
     *parent = NULL;
     SECURITY_ATTRIBUTES sa;
@@ -2582,6 +2769,14 @@ static HANDLE pal_win32_child_stream(int i, int mode, HANDLE* parent) {
         HANDLE h = CreateFileW(L"NUL", i == 0 ? GENERIC_READ : GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                &sa, OPEN_EXISTING, 0, NULL);
         return (h == INVALID_HANDLE_VALUE) ? NULL : h;
+    }
+    if (mode == PAL_STDIO_PIPE && i > 0) {
+        HANDLE rd, wr;
+        if (pal_win32_overlapped_pipe(&rd, &wr, &sa)) {
+            *parent = rd;   /* never inherited: made without */
+            return wr;
+        }
+        /* else an anonymous pipe, scanned as before */
     }
     if (mode == PAL_STDIO_PIPE) {
         HANDLE rd, wr;
@@ -2893,6 +3088,7 @@ done:
             CloseHandle(child[i]); /* the child has its own copies */
         }
         if (parent[i] != NULL) {
+            pal_win32_ovl_forget(parent[i]);
             CloseHandle(parent[i]);
         }
     }

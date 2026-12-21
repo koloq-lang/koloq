@@ -469,8 +469,11 @@ const char* pal_path_separator(void);
  * and stdout/stderr into pipes it relays. POSIX: read/write/dup/dup2/pipe/
  * poll on descriptors. Windows: the CRT's own descriptor layer (_read, _dup2,
  * _pipe...; _dup2 onto 0-2 also moves the Win32 standard handle) -- except
- * poll, which has no counterpart for an anonymous pipe: there it is a scan of
- * PeekNamedPipe. Every descriptor these open is in binary mode.
+ * poll, which has no counterpart for an anonymous pipe. The pipes a child writes to
+ * (pal_process_spawn) are therefore named pipes read with overlapped I/O, and a wait
+ * for them blocks on an event (a zero-byte read, which ends once data is there or the
+ * writer is gone); any other pipe -- the DAP server's own -- is a scan of
+ * PeekNamedPipe every 5 ms. Every descriptor these open is in binary mode.
  */
 /* Reads up to `len` bytes: the count, 0 at end of file, -1 on error. An
  * interrupted call is retried. */

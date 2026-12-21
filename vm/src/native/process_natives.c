@@ -48,7 +48,8 @@
  *     and `fs_watch_poll`/`close`; the other six stay plain
  *     (`kill`/`signal`/`pid`/`pipe_write`/`pipe_close`/`take_output`).
  *   - `proc_communicate` drains stdout+stderr CONCURRENTLY via
- *     `pal_fd_wait_readable` (poll(2) on POSIX) on
+ *     `pal_fd_wait_readable` (poll(2) on POSIX, a wait on overlapped
+ *     reads on Windows) on
  *     both pipe fds at once, exactly avoiding the textbook subprocess
  *     deadlock a sequential read would risk (the child can fill its stderr
  *     OS pipe buffer and block while the parent is still stuck draining
