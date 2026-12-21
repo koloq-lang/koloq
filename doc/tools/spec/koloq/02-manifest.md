@@ -615,7 +615,14 @@ they mean, and the VS Code extension reads the same file to complete and documen
      table is read element by element.
      `codes = { unknown-table = "KAM-E001", unknown-key = "KAM-E002", common = "KAM-E121" }`
      gives the codes of the errors no table names: an unknown table, an unknown key, a
-     common rule (`unique`). Without `codes`, those errors have none.
+     common rule (`unique`). Without `codes`, those errors have none. A schema that gives
+     `common` also holds the manifest's tables it describes to the forms of its common rules:
+     a table its header declares has two levels at most (`[bus.actor.expose]` is refused), and
+     an element of an array table has no sub-table under a header of its own -- what details
+     it is written as dotted keys (`expose.jsonrpc = […]`) or an inline value:
+     `[bus.actor.expose]: an element of [[bus.actor]] has no sub-table: write expose.<key> = …
+     in the element, or an inline value`. A header is told by its line, whatever spaces come
+     before it or comment after it.
      `files = ["<kind>"]`: the presence of that `[[file]]` applies the schema to that file
      alone (a `security.toml` in a package without `[mesh]`); a kind no `[[file]]`
      declares is an error.
@@ -755,7 +762,12 @@ they mean, and the VS Code extension reads the same file to complete and documen
      exports); `function-of-package` (the function `key` names is the package's, of the
      `signature` given, `<class>` standing for the table's `class`: `[[bus.actor]] name =
      "pool": factory: make is fn (string) -> app.Pool, not fn () -> app.Pool`);
-     `subset-of` (the array `key` holds only elements of the array `of`); `route` (checked
+     `subset-of` (the array `key` holds only elements of the array `of`);
+     `implemented-interface` (each element of the array `key` is an actor interface the
+     package or a dependency exports, that the class the key `of` names implements, `../class`
+     reading the table that holds this one; with `kind = "member"`, each element is
+     `"<module>.<Interface>.<member>"` and the member one of the interface's: `jsonrpc in
+     expose: cart.Basket does not implement cart_api.CartApi`); `route` (checked
      before compiling: the route `key` names, `"<METHOD> <path>"`, names no parameter twice;
      `{key}` is in its path where the conditions `keyed` hold and refused elsewhere; its
      `message` or `signal` is a member of an interface an array of the table that holds it
