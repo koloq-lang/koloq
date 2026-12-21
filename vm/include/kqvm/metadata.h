@@ -8,7 +8,9 @@
  * - `api_data` (tag 20): the API a unit used of a library, one
  *   declaration per item (`module.path.Name#` and 16 hexadecimal digits);
  * - `api_index_data` (tag 21): the API a library offers, written
- *   by the linker into every `.kqs` and `.kqd`.
+ *   by the linker into every `.kqs` and `.kqd`;
+ * - `package_data` (tag 18) and `bus_data` (tag 23): the package a program
+ *   comes from and the names it declares on the bus, which `lang.vm` gives.
  * The check compares strings only: the fingerprints themselves are computed
  * in one place, the Koloq toolchain (kqtc.format.metadata.api).
  */
@@ -38,6 +40,13 @@ typedef struct kqvm_meta {
      * modules -- what the loader gives entries of its own at each load. */
     char** modules;
     size_t module_count;
+    /* The first `package_data` record: its name and version; NULL without one. */
+    char* package_name;
+    char* package_version;
+    /* The `bus_data` record, as `lang.vm` gives it: a line `name\tkind\tcontract,...` per
+     * name, joined by `\n` ("" for none declared); NULL, `has_bus` 0, without the record. */
+    int has_bus;
+    char* bus_names;
 } kqvm_meta_t;
 
 /* Whether the type name `name` is of one of the modules `m` lists: `<module>_...` (a module's

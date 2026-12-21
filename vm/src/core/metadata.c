@@ -19,7 +19,7 @@
 #include "kqvm/pal.h"
 
 /* The record tags this reader uses (doc/format/kqo.md section 5); the others are skipped. */
-enum { TAG_MODULE = 13, TAG_TERMINATOR = 15, TAG_API = 20, TAG_API_INDEX = 21 };
+enum { TAG_MODULE = 13, TAG_TERMINATOR = 15, TAG_PACKAGE = 18, TAG_API = 20, TAG_API_INDEX = 21, TAG_BUS = 23 };
 
 typedef struct meta_reader {
     const unsigned char* data;
@@ -145,6 +145,83 @@ static int meta_index(meta_reader_t* r) {
     return 1;
 }
 
+/* A `package_data` record: the name and the version of the first one (each unit of a program
+ * carries it); the checksum is not kept. */
+static int meta_package(meta_reader_t* r) {
+    kqvm_meta_t* m = r->out;
+    if (m->package_name != NULL) {
+        return 1;
+    }
+    return meta_text(r, &m->package_name) && meta_text(r, &m->package_version);
+}
+
+/* Appends `len` bytes of `s` to the text `*buf` holds (`*used` of `*cap` bytes), kept NUL-ended. */
+static int meta_append(char** buf, size_t* used, size_t* cap, const char* s, size_t len) {
+    if (*used + len + 1 > *cap) {
+        size_t bigger = *cap == 0 ? 64 : *cap;
+        while (*used + len + 1 > bigger) {
+            bigger *= 2;
+        }
+        char* grown = (char*)pal_alloc(bigger);
+        if (grown == NULL) {
+            return 0;
+        }
+        if (*buf != NULL) {
+            memcpy(grown, *buf, *used);
+            pal_free(*buf);
+        }
+        *buf = grown;
+        *cap = bigger;
+    }
+    memcpy(*buf + *used, s, len);
+    *used += len;
+    (*buf)[*used] = '\0';
+    return 1;
+}
+
+/* A `bus_data` record: the names a program declares, kept as `lang.vm` gives them, one line
+ * `name\tkind\tcontract,contract` per name, the lines joined by `\n`. */
+static int meta_bus(meta_reader_t* r) {
+    kqvm_meta_t* m = r->out;
+    if (m->has_bus) {
+        return meta_fail(r, "two bus_data records");
+    }
+    m->has_bus = 1;
+    char* text = NULL;
+    size_t used = 0;
+    size_t cap = 0;
+    int ok = meta_append(&text, &used, &cap, "", 0);
+    uint16_t count = (uint16_t)meta_le(r, 2);
+    for (uint16_t i = 0; ok && !r->error && i < count; i++) {
+        char* name = NULL;
+        char* kind = NULL;
+        if (!meta_text(r, &name) || !meta_text(r, &kind)) {
+            pal_free(name);
+            pal_free(kind);
+            break;
+        }
+        ok = (i == 0 || meta_append(&text, &used, &cap, "\n", 1)) && meta_append(&text, &used, &cap, name, strlen(name)) &&
+             meta_append(&text, &used, &cap, "\t", 1) && meta_append(&text, &used, &cap, kind, strlen(kind)) &&
+             meta_append(&text, &used, &cap, "\t", 1);
+        pal_free(name);
+        pal_free(kind);
+        uint16_t contracts = (uint16_t)meta_le(r, 2);
+        for (uint16_t c = 0; ok && !r->error && c < contracts; c++) {
+            char* contract = NULL;
+            if (!meta_text(r, &contract)) {
+                break;
+            }
+            ok = (c == 0 || meta_append(&text, &used, &cap, ",", 1)) && meta_append(&text, &used, &cap, contract, strlen(contract));
+            pal_free(contract);
+        }
+    }
+    m->bus_names = text;
+    if (!ok) {
+        return meta_fail(r, "out of memory");
+    }
+    return !r->error;
+}
+
 /* One record, after its tag: its length, then its content. The VM reads only the API records;
  * every other one, known or not, is skipped by its length. A known record is read within its
  * length, and what its content holds past what this reader knows is skipped: a record may
@@ -187,10 +264,14 @@ static int meta_record(meta_reader_t* r, uint16_t tag, size_t* api_capacity) {
         return meta_fail(r, "record runs past the section");
     }
     size_t end = r->pos + length;
-    if (tag == TAG_API || tag == TAG_API_INDEX || tag == TAG_MODULE) {
+    if (tag == TAG_API || tag == TAG_API_INDEX || tag == TAG_MODULE || tag == TAG_PACKAGE || tag == TAG_BUS) {
         size_t outer = r->size;
         r->size = end; /* a content that runs past its length is truncated */
-        int ok = tag == TAG_API ? meta_api(r, api_capacity) : tag == TAG_MODULE ? meta_module(r) : meta_index(r);
+        int ok = tag == TAG_API       ? meta_api(r, api_capacity)
+                 : tag == TAG_MODULE  ? meta_module(r)
+                 : tag == TAG_PACKAGE ? meta_package(r)
+                 : tag == TAG_BUS     ? meta_bus(r)
+                                      : meta_index(r);
         r->size = outer;
         if (!ok) {
             return 0;
@@ -310,6 +391,9 @@ void kqvm_meta_destroy(kqvm_meta_t* m) {
         pal_free(m->modules[i]);
     }
     pal_free(m->modules);
+    pal_free(m->package_name);
+    pal_free(m->package_version);
+    pal_free(m->bus_names);
     memset(m, 0, sizeof(*m));
 }
 

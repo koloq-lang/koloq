@@ -1,17 +1,22 @@
 /* Copyright (c) 2026 Koloq contributors
  * SPDX-License-Identifier: MIT OR Apache-2.0 */
-/* `lang.vm` (0x1F01-0x1F02): what a program reads of the VM it runs in -- its heaps, its
+/* `lang.vm` (0x1F01-0x1F04): what a program reads of the VM it runs in -- its heaps, its
  * collections, its actors and their mailboxes (kqvm_vm_metrics_collect, rt_admin.c), or the
- * calling actor's alone (kqvm_vm_metrics_own). Reads only. */
+ * calling actor's alone (kqvm_vm_metrics_own) -- and of itself: its package and the names it
+ * declares on the bus, from its metadata section (program.c). Reads only. */
 #include <stdio.h>
+#include <string.h>
 
 #include "kqvm/actor.h"
 #include "kqvm/cpu.h"
 #include "kqvm/native.h"
 #include "kqvm/opcode.h"
+#include "kqvm/vm.h"
 
 #define KQVM_NATIVE_ID_VM_METRICS 0x1F01u
 #define KQVM_NATIVE_ID_VM_OWN 0x1F02u
+#define KQVM_NATIVE_ID_VM_PACKAGE 0x1F03u
+#define KQVM_NATIVE_ID_VM_BUS_NAMES 0x1F04u
 
 /* The fields of lang.vm.VmMetrics, "|"-joined in the order the struct declares them (vm.kq
  * unpacks them); the durations in seconds. */
@@ -41,10 +46,46 @@ static int kqvm_native_vm_own(kqvm_cpu_t* cpu) {
     return kqvm_native_vm_write(cpu, &m);
 }
 
+/* The program the calling code belongs to: module 0 of the modules a loaded program lists. */
+static const kqvm_prog_t* kqvm_native_vm_program(kqvm_cpu_t* cpu) {
+    const kqvm_vm_t* vm = (const kqvm_vm_t*)cpu->vm;
+    if (vm == NULL || vm->prog == NULL) {
+        return NULL;
+    }
+    if (vm->prog->modules != NULL && vm->prog->module_count > 0 && vm->prog->modules[0] != NULL) {
+        return vm->prog->modules[0];
+    }
+    return vm->prog;
+}
+
+static int kqvm_native_vm_text(kqvm_cpu_t* cpu, const char* text) {
+    if (text == NULL) {
+        text = "";
+    }
+    uint64_t addr = kqvm_cpu_alloc_string_result(cpu, text, strlen(text));
+    kqvm_native_write_stack(cpu, 0, kqvm_val_address(KQVM_TYPE_STRING, addr));
+    return 1;
+}
+
+/* vm_package() -> string: `name\nversion` of the program's package, "" without one. */
+static int kqvm_native_vm_package(kqvm_cpu_t* cpu) {
+    const kqvm_prog_t* prog = kqvm_native_vm_program(cpu);
+    return kqvm_native_vm_text(cpu, prog != NULL ? prog->package : NULL);
+}
+
+/* vm_bus_names() -> string: a line `name\tkind\tcontract,...` per name the program declares
+ * on the bus, "" without any. */
+static int kqvm_native_vm_bus_names(kqvm_cpu_t* cpu) {
+    const kqvm_prog_t* prog = kqvm_native_vm_program(cpu);
+    return kqvm_native_vm_text(cpu, prog != NULL ? prog->bus_names : NULL);
+}
+
 int kqvm_native_dispatch_vm(kqvm_cpu_t* cpu, uint32_t native_id) {
     switch (native_id) {
         case KQVM_NATIVE_ID_VM_METRICS: return kqvm_native_vm_metrics(cpu);
         case KQVM_NATIVE_ID_VM_OWN: return kqvm_native_vm_own(cpu);
+        case KQVM_NATIVE_ID_VM_PACKAGE: return kqvm_native_vm_package(cpu);
+        case KQVM_NATIVE_ID_VM_BUS_NAMES: return kqvm_native_vm_bus_names(cpu);
         default:
             cpu->fault_opcode = KQVM_OP_CALLN;
             cpu->status = KQVM_STATUS_FAULTED;
