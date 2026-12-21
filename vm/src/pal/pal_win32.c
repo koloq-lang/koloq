@@ -1852,6 +1852,130 @@ int pal_fs_mode(const char* path) {
     return mode;
 }
 
+/* The SID `sid` is one fs.is_private lets have access: the user, SYSTEM, the Administrators. */
+static int pal_win32_private_sid(PSID sid, PSID user, PSID system, PSID admins) {
+    return EqualSid(sid, user) || EqualSid(sid, system) || EqualSid(sid, admins);
+}
+
+int pal_fs_is_private(const char* path) {
+    wchar_t* wpath = pal_win32_widen(path);
+    if (wpath == NULL) {
+        return -1;
+    }
+    /* The object itself, never a link's target (OPEN_REPARSE_POINT), a directory too
+     * (BACKUP_SEMANTICS); READ_CONTROL reads its owner and access list. */
+    HANDLE h = CreateFileW(wpath, READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) {
+        return -1;
+    }
+    int result = -1;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    HANDLE token = NULL;
+    TOKEN_USER* tu = NULL;
+    TOKEN_OWNER* to = NULL;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(h, &info)) {
+        goto done;
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        result = 0;   /* a symbolic link or a junction: not followed */
+        goto done;
+    }
+    DWORD need = 0;
+    SECURITY_INFORMATION what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    GetKernelObjectSecurity(h, what, NULL, 0, &need);
+    if (need == 0 || (sd = (PSECURITY_DESCRIPTOR)malloc(need)) == NULL
+        || !GetKernelObjectSecurity(h, what, sd, need, &need)) {
+        goto done;
+    }
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        goto done;
+    }
+    DWORD tneed = 0;
+    GetTokenInformation(token, TokenUser, NULL, 0, &tneed);
+    if (tneed == 0 || (tu = (TOKEN_USER*)malloc(tneed)) == NULL
+        || !GetTokenInformation(token, TokenUser, tu, tneed, &tneed)) {
+        goto done;
+    }
+    tneed = 0;
+    GetTokenInformation(token, TokenOwner, NULL, 0, &tneed);
+    if (tneed == 0 || (to = (TOKEN_OWNER*)malloc(tneed)) == NULL
+        || !GetTokenInformation(token, TokenOwner, to, tneed, &tneed)) {
+        goto done;
+    }
+    BYTE system_buf[SECURITY_MAX_SID_SIZE];
+    BYTE admins_buf[SECURITY_MAX_SID_SIZE];
+    DWORD system_size = sizeof(system_buf);
+    DWORD admins_size = sizeof(admins_buf);
+    PSID system = (PSID)system_buf;
+    PSID admins = (PSID)admins_buf;
+    if (!CreateWellKnownSid(WinLocalSystemSid, NULL, system, &system_size)
+        || !CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, admins, &admins_size)) {
+        goto done;
+    }
+    PSID owner = NULL;
+    BOOL defaulted = FALSE;
+    if (!GetSecurityDescriptorOwner(sd, &owner, &defaulted)) {
+        goto done;
+    }
+    /* The user's own: its owner is the user, or what the user's token makes the owner of
+     * what it creates (the Administrators for an elevated administrator). */
+    result = 0;
+    if (owner == NULL || !(EqualSid(owner, tu->User.Sid) || EqualSid(owner, to->Owner))) {
+        goto done;
+    }
+    BOOL present = FALSE;
+    PACL dacl = NULL;
+    if (!GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted)) {
+        result = -1;
+        goto done;
+    }
+    if (!present || dacl == NULL) {
+        goto done;    /* no access list: everyone may do everything */
+    }
+    /* Each entry that applies to the object itself: an allowing one names the user, SYSTEM
+     * or the Administrators; one that denies takes nothing away from privacy; any other
+     * kind of allowing entry (an object or callback one) is not judged, hence not private. */
+    for (DWORD i = 0; i < dacl->AceCount; i++) {
+        ACE_HEADER* ace = NULL;
+        if (!GetAce(dacl, i, (LPVOID*)&ace)) {
+            result = -1;
+            goto done;
+        }
+        if (ace->AceFlags & INHERIT_ONLY_ACE) {
+            continue;
+        }
+        if (ace->AceType == ACCESS_DENIED_ACE_TYPE || ace->AceType == ACCESS_DENIED_OBJECT_ACE_TYPE
+            || ace->AceType == ACCESS_DENIED_CALLBACK_ACE_TYPE || ace->AceType == ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE) {
+            continue;
+        }
+        if (ace->AceType != ACCESS_ALLOWED_ACE_TYPE) {
+            goto done;
+        }
+        ACCESS_ALLOWED_ACE* allowed = (ACCESS_ALLOWED_ACE*)ace;
+        if (allowed->Mask != 0 && !pal_win32_private_sid((PSID)&allowed->SidStart, tu->User.Sid, system, admins)) {
+            goto done;
+        }
+    }
+    result = 1;
+
+done:
+    {
+        DWORD err = GetLastError();
+        free(to);
+        free(tu);
+        if (token != NULL) {
+            CloseHandle(token);
+        }
+        free(sd);
+        CloseHandle(h);
+        SetLastError(result < 0 ? err : 0);
+    }
+    return result;
+}
+
 int pal_fs_set_mode(const char* path, int mode) {
     /* The mode on Windows: only the owner's write bit, as the read-only attribute. */
     wchar_t* wpath = pal_win32_widen(path);
@@ -2871,6 +2995,24 @@ int pal_win32_term_events(DWORD pid, HANDLE* term_ev, HANDLE* ready_ev) {
     return ok;
 }
 
+/* 1 when a process this one creates may leave the job it runs in: it runs in none, or its
+ * job allows it (JOB_OBJECT_LIMIT_BREAKAWAY_OK or SILENT_BREAKAWAY_OK). CreateProcessW
+ * fails with CREATE_BREAKAWAY_FROM_JOB otherwise. */
+static int pal_win32_may_break_away(void) {
+    BOOL in_job = FALSE;
+    if (!IsProcessInJob(GetCurrentProcess(), NULL, &in_job)) {
+        return 0;
+    }
+    if (!in_job) {
+        return 1;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+    if (!QueryInformationJobObject(NULL, JobObjectExtendedLimitInformation, &limits, sizeof(limits), NULL)) {
+        return 0;
+    }
+    return (limits.BasicLimitInformation.LimitFlags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)) != 0;
+}
+
 pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]) {
     HANDLE child[3] = {NULL, NULL, NULL};
     HANDLE parent[3] = {NULL, NULL, NULL};
@@ -2998,6 +3140,17 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
      * as on POSIX. Its own process group too, as on POSIX: a SIGINT reaches it alone, as a
      * CTRL_BREAK_EVENT (pal_process_signal), and the console's Ctrl+C does not. */
     DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP;
+    if (spec->detached) {
+        /* Detached: no console of its own nor this one's, no job of the VM's, and out of the
+         * job the VM itself runs in when that job allows it (a VM's own child jobs do,
+         * JOB_OBJECT_LIMIT_BREAKAWAY_OK below); otherwise -- a CI runner's job, say -- it
+         * stays in that job rather than not starting. */
+        flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_PROCESS_GROUP
+              | DETACHED_PROCESS;
+        if (pal_win32_may_break_away()) {
+            flags |= CREATE_BREAKAWAY_FROM_JOB;
+        }
+    }
     const wchar_t* app = (wapp[0] != L'\0') ? wapp : NULL;   /* NULL: CreateProcessW searches */
     if (!CreateProcessW(app, wcmd, NULL, NULL, list_n > 0, flags, wenv, wcwd, &si.StartupInfo, &pi)) {
         /* Not found by CreateProcessW's own search, which keeps its order (the system
@@ -3029,14 +3182,25 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
             goto done;
         }
     }
-    HANDLE job = CreateJobObjectW(NULL, NULL);
-    if (job != NULL && !AssignProcessToJobObject(job, pi.hProcess)) {
-        CloseHandle(job);   /* the VM's own job forbids it: the child alone, as before */
-        job = NULL;
-    }
+    HANDLE job = NULL;
     HANDLE term_ev = NULL;
     HANDLE ready_ev = NULL;
-    if (!pal_win32_term_events(pi.dwProcessId, &term_ev, &ready_ev)) {
+    if (!spec->detached) {
+        job = CreateJobObjectW(NULL, NULL);
+        if (job != NULL) {
+            /* What the child starts detached may leave the job (CREATE_BREAKAWAY_FROM_JOB);
+             * anything else stays in it, and a kill ends it. */
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+            memset(&limits, 0, sizeof(limits));
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+        }
+        if (job != NULL && !AssignProcessToJobObject(job, pi.hProcess)) {
+            CloseHandle(job);   /* the VM's own job forbids it: the child alone, as before */
+            job = NULL;
+        }
+    }
+    if (!spec->detached && !pal_win32_term_events(pi.dwProcessId, &term_ev, &ready_ev)) {
         /* Someone made its events first: they would stop it, or fake its listening. It
          * has not run yet; it goes, and the start fails. */
         DWORD err = GetLastError();
@@ -3049,7 +3213,9 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
         SetLastError(err);
         goto done;
     }
-    ResumeThread(pi.hThread);
+    if (!spec->detached) {
+        ResumeThread(pi.hThread);   /* a detached process was not created suspended */
+    }
     CloseHandle(pi.hThread);
     proc = (pal_process_t*)malloc(sizeof(pal_process_t));
     if (proc == NULL) {

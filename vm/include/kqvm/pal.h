@@ -395,6 +395,13 @@ int pal_fs_is_executable(const char* path);
  * 0444 or 0666 (plus 0111 for a directory), set from the owner's write bit (0200). */
 int pal_fs_mode(const char* path);
 int pal_fs_set_mode(const char* path, int mode);
+/* 1 when `path` is its user's alone: it belongs to the current user and no other account
+ * may read or write it; 0 when another may, or when it is a symbolic link (never followed:
+ * the link's target is checked by naming it); -1 when it cannot be read (errno). POSIX: the
+ * owner is geteuid() and mode & 077 is 0. Windows: the owner is the token's user (or its
+ * default owner, Administrators for an elevated one), and the access list allows only the
+ * user, SYSTEM and the Administrators -- a missing (NULL) list allows everyone. */
+int pal_fs_is_private(const char* path);
 
 /* os.rmdir (empty directory), or shutil.rmtree when `recursive` -- which
  * removes a symbolic link or a Windows junction met inside the tree as a
@@ -534,6 +541,12 @@ typedef struct {
     int stdio[3];               /* PAL_STDIO_* for the child's stdin, stdout, stderr */
     int new_group;              /* POSIX: its own process group even when its stdin is a terminal
                                  * (it is stopped by SIGTTIN if it reads it); Windows: always */
+    int detached;               /* outlives this process, which does not wait for it: POSIX, a new
+                                 * session (setsid) after a double fork, reparented to init;
+                                 * Windows, DETACHED_PROCESS, out of any job (breaking away from
+                                 * the VM's own when its job allows it). Its stdio must be
+                                 * PAL_STDIO_NULL; the process returned only gives its pid
+                                 * (pal_process_id) and is freed (never waited, killed, signalled). */
 } pal_spawn_spec_t;
 
 typedef struct pal_process pal_process_t;

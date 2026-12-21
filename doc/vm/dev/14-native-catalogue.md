@@ -36,13 +36,13 @@
 0x0410–0x041B  sys             0x0E01         net (resolve)     0x1701–0x170D  lang.ffi
 0x0501–0x0507  actor           0x0E10–0x0E2A  net.socket        0x1801–0x1803  datetime/tz
    (except 0x0503: root)       0x0F01–0x0F63  crypto.*          0x1901–0x1907  term
-0x0510–0x0519  root (map)      0x1001–0x1010  process           0x1A01–0x1A1B  net.tls
+0x0510–0x0519  root (map)      0x1001–0x1011  process           0x1A01–0x1A1B  net.tls
 0x0520–0x0525  root (language) 0x1101–0x1104  signal            0x1B01–0x1B0E  unicode
 0x0601–0x0608  convert         0x1201–0x1208  lang.dynlib
 0x0701–0x0711  text            0x1301–0x1308  regex
 0x0801–0x0802  random
 0x0901–0x0907  os
-0x0A01–0x0A1D  fs  (of which 0x0A13–0x0A16: fs.watch)
+0x0A01–0x0A1E  fs  (of which 0x0A13–0x0A16: fs.watch)
 0x1F01–0x1F02  lang.vm
 0x2001–0x200A  metrics, metrics.health
 ```
@@ -387,7 +387,7 @@ Range `0x1401`–`0x1408`, `src/native/compress_natives.c`. Dependency: the syst
 
 ## 14.7 `fs`
 
-Range `0x0A01`–`0x0A1D`, `src/native/fs_natives.c`. State: the lock table. Calls to
+Range `0x0A01`–`0x0A1E`, `src/native/fs_natives.c`. State: the lock table. Calls to
 the system go through the PAL (`pal_fs_*`, `pal_file_info`, `pal_dir_*`).
 
 | id | name | role |
@@ -418,6 +418,7 @@ the system go through the PAL (`pal_fs_*`, `pal_file_info`, `pal_dir_*`).
 | `0x0A1B` | `FS_IS_EXECUTABLE` | a regular file the user can execute (`pal_fs_is_executable`) |
 | `0x0A1C` | `FS_MODE` | permission bits, `-1` if unreadable (`pal_fs_mode`) |
 | `0x0A1D` | `FS_SET_MODE` | `chmod` (`pal_fs_set_mode`); success boolean |
+| `0x0A1E` | `FS_PRIVATE` | 1 when the path is its user's alone (POSIX: owner `geteuid()`, `mode & 077 == 0`; Windows: owner the user, an access list for the user, SYSTEM and the Administrators alone), 0 otherwise or for a symbolic link (never followed), -1 if unreadable (`pal_fs_is_private`) |
 
 - The tests (`EXISTS`, `IS_*`) return `false` on a missing or inaccessible path; the
   actions return a success boolean.
@@ -473,7 +474,7 @@ sequenceDiagram
 
 ## 14.9 `process`
 
-Range `0x1001`–`0x1010`, `src/native/process_natives.c`. State: the child table.
+Range `0x1001`–`0x1011`, `src/native/process_natives.c`. State: the child table.
 Everything goes through the PAL (`pal_process_*`, `pal_fd_*`): `fork`, `execvp`,
 `waitpid`, `kill`, `poll` on POSIX; `CreateProcessW` on Windows.
 
@@ -495,6 +496,7 @@ Everything goes through the PAL (`pal_process_*`, `pal_fd_*`): `fork`, `execvp`,
 | `0x100E` | `PROC_START_GROUP` | `PROC_START` with one more argument, `new_group`: a process group of the child's own even when its stdin is a terminal (POSIX); handle, `-1` on failure, **blocking** |
 | `0x100F` | `PROC_TERMINATE` | `SIGTERM` to the child's group, up to `grace_ms` for the group to end, then `SIGKILL` to it (`pal_process_terminate`, `pal_process_group_alive`, `pal_process_kill`); false when the `SIGTERM` could not be sent; **blocking** |
 | `0x1010` | `PROC_SIGNAL_OF` | The signal this VM ended an ended child with where its exit status cannot tell it (`pal_process_end_signal`: Windows, 9 after `PROC_KILL`, 15 after `SIGTERM` or `PROC_TERMINATE`), 0 otherwise and always 0 on POSIX |
+| `0x1011` | `PROC_START_DETACHED` | `PROC_START` without the three stdio modes (the null device): a process this VM does not wait for (POSIX: a double fork and `setsid`, reparented to init; Windows: `DETACHED_PROCESS`, out of the VM's job when the job allows it). Its pid, -1 on failure; no handle; **blocking** |
 
 - **`exec` failure detected at start.** On POSIX (`pal_process_spawn`), an extra pipe
   marked `FD_CLOEXEC` links the child to the parent: a successful `exec` closes it

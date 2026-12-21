@@ -1,6 +1,6 @@
 /* Copyright (c) 2026 Koloq contributors
  * SPDX-License-Identifier: MIT OR Apache-2.0 */
-/* `process` (16 ids, `0x1001`-`0x1010`): launching and
+/* `process` (17 ids, `0x1001`-`0x1011`): launching and
  * communicating with subprocesses. Every OS interaction goes
  * through the PAL's child-process and descriptor families (pal.h):
  * fork/execvp/waitpid/kill/poll on POSIX, CreateProcessW and friends on
@@ -98,6 +98,7 @@
 #define KQVM_NATIVE_ID_PROC_START_GROUP 0x100Eu
 #define KQVM_NATIVE_ID_PROC_TERMINATE 0x100Fu
 #define KQVM_NATIVE_ID_PROC_SIGNAL_OF 0x1010u
+#define KQVM_NATIVE_ID_PROC_START_DETACHED 0x1011u
 
 #define KQVM_PROC_STDIO_INHERIT 0
 #define KQVM_PROC_STDIO_PIPE 1
@@ -326,7 +327,11 @@ static char* kqvm_proc_read_string_copy(kqvm_cpu_t* cpu, size_t offset, size_t* 
  * proc_start(prog, args_joined, env_keys_joined, env_vals_joined, cwd,
  *             stdin_mode, stdout_mode, stderr_mode, is_shell) -> int64;
  * proc_start_group(the same..., new_group) -> int64, the same with the
- * choice of a process group of the child's own (pal_spawn_spec_t.new_group).
+ * choice of a process group of the child's own (pal_spawn_spec_t.new_group);
+ * proc_start_detached(prog, args_joined, env_keys_joined, env_vals_joined, cwd,
+ * is_shell) -> int64, a process this one does not wait for (pal_spawn_spec_t.detached),
+ * its standard streams on the null device: its pid, or -1. No handle: nothing to wait for,
+ * read or stop.
  * Routed through the blocking mechanism (a spawn may wait on the
  * system): fork/exec/PATH-resolution contention is
  * bounded in practice but not instantaneous by contract.
@@ -344,6 +349,7 @@ typedef struct {
     int32_t stderr_mode;
     int is_shell;
     int new_group;
+    int detached;
 } kqvm_proc_start_ctx_t;
 
 static void kqvm_proc_start_ctx_free(kqvm_proc_start_ctx_t* ctx) {
@@ -388,6 +394,7 @@ static kqvm_val_t kqvm_proc_start_work(kqvm_cpu_t* cpu, void* raw_ctx, int* out_
     spec.cwd = ctx->cwd;
     spec.shell = ctx->is_shell;
     spec.new_group = ctx->new_group;
+    spec.detached = ctx->detached;
     spec.stdio[0] = ctx->stdin_mode;
     spec.stdio[1] = ctx->stdout_mode;
     spec.stdio[2] = ctx->stderr_mode;
@@ -425,6 +432,11 @@ static kqvm_val_t kqvm_proc_start_work(kqvm_cpu_t* cpu, void* raw_ctx, int* out_
         errno = cause;
         return kqvm_val_i64(KQVM_TYPE_INT64, -1);
     }
+    if (spec.detached) {
+        int64_t pid = pal_process_id(proc);
+        pal_process_free(proc);
+        return kqvm_val_i64(KQVM_TYPE_INT64, pid);
+    }
 
     kqvm_proc_child_t* c = (kqvm_proc_child_t*)malloc(sizeof(kqvm_proc_child_t));
     c->proc = proc;
@@ -446,7 +458,9 @@ static kqvm_val_t kqvm_proc_start_work(kqvm_cpu_t* cpu, void* raw_ctx, int* out_
     return kqvm_val_i64(KQVM_TYPE_INT64, handle);
 }
 
-static int kqvm_native_proc_start_common(kqvm_cpu_t* cpu, uint32_t native_id, int with_group) {
+/* `mode`: 0 proc_start, 1 proc_start_group (one more argument, new_group), 2
+ * proc_start_detached (no stdio arguments: the null device). */
+static int kqvm_native_proc_start_common(kqvm_cpu_t* cpu, uint32_t native_id, int mode) {
     if (kqvm_cpu_blocking_resume(cpu, native_id)) {
         return 1;
     }
@@ -462,21 +476,21 @@ static int kqvm_native_proc_start_common(kqvm_cpu_t* cpu, uint32_t native_id, in
     char* env_vals_joined = kqvm_proc_read_string_copy_len(cpu, d0 + d1 + d2, &d3, &vals_len);
     size_t d4;
     char* cwd = kqvm_proc_read_string_copy(cpu, d0 + d1 + d2 + d3, &d4);
-    size_t off5 = d0 + d1 + d2 + d3 + d4;
-    size_t d5;
-    kqvm_val_t stdin_v = kqvm_native_read_stack(cpu, off5, &d5);
-    size_t off6 = off5 + d5;
-    size_t d6;
-    kqvm_val_t stdout_v = kqvm_native_read_stack(cpu, off6, &d6);
-    size_t off7 = off6 + d6;
-    size_t d7;
-    kqvm_val_t stderr_v = kqvm_native_read_stack(cpu, off7, &d7);
-    size_t off8 = off7 + d7;
+    size_t off8 = d0 + d1 + d2 + d3 + d4;
+    int32_t stdio_modes[3] = {KQVM_PROC_STDIO_NULL, KQVM_PROC_STDIO_NULL, KQVM_PROC_STDIO_NULL};
+    if (mode != 2) {
+        for (int i = 0; i < 3; i++) {
+            size_t di;
+            kqvm_val_t v = kqvm_native_read_stack(cpu, off8, &di);
+            stdio_modes[i] = (int32_t)v.as.i64;
+            off8 += di;
+        }
+    }
     size_t d8;
     kqvm_val_t shell_v = kqvm_native_read_stack(cpu, off8, &d8);
     size_t delta = off8 + d8;
     int new_group = 0;
-    if (with_group) {
+    if (mode == 1) {
         size_t d9;
         kqvm_val_t group_v = kqvm_native_read_stack(cpu, delta, &d9);
         new_group = (group_v.as.i64 != 0);
@@ -492,11 +506,12 @@ static int kqvm_native_proc_start_common(kqvm_cpu_t* cpu, uint32_t native_id, in
         ctx->env_vals = kqvm_proc_split_fields(env_vals_joined ? env_vals_joined : "", vals_len, &env_vals_count);
     }
     ctx->cwd = (cwd != NULL) ? cwd : (char*)calloc(1, 1);
-    ctx->stdin_mode = (int32_t)stdin_v.as.i64;
-    ctx->stdout_mode = (int32_t)stdout_v.as.i64;
-    ctx->stderr_mode = (int32_t)stderr_v.as.i64;
+    ctx->stdin_mode = stdio_modes[0];
+    ctx->stdout_mode = stdio_modes[1];
+    ctx->stderr_mode = stdio_modes[2];
     ctx->is_shell = (shell_v.as.i64 != 0);
     ctx->new_group = new_group;
+    ctx->detached = (mode == 2);
 
     free(args_joined);
     free(env_keys_joined);
@@ -511,6 +526,10 @@ static int kqvm_native_proc_start(kqvm_cpu_t* cpu) {
 
 static int kqvm_native_proc_start_group(kqvm_cpu_t* cpu) {
     return kqvm_native_proc_start_common(cpu, KQVM_NATIVE_ID_PROC_START_GROUP, 1);
+}
+
+static int kqvm_native_proc_start_detached(kqvm_cpu_t* cpu) {
+    return kqvm_native_proc_start_common(cpu, KQVM_NATIVE_ID_PROC_START_DETACHED, 2);
 }
 
 /* ---- Wait / try_wait ----------------------------------------------------
@@ -1222,6 +1241,7 @@ int kqvm_native_dispatch_process(kqvm_cpu_t* cpu, uint32_t native_id) {
         case KQVM_NATIVE_ID_PROC_START_GROUP: return kqvm_native_proc_start_group(cpu);
         case KQVM_NATIVE_ID_PROC_TERMINATE: return kqvm_native_proc_terminate(cpu);
         case KQVM_NATIVE_ID_PROC_SIGNAL_OF: return kqvm_native_proc_signal_of(cpu);
+        case KQVM_NATIVE_ID_PROC_START_DETACHED: return kqvm_native_proc_start_detached(cpu);
         default:
             cpu->fault_opcode = KQVM_OP_CALLN;
             cpu->status = KQVM_STATUS_FAULTED;

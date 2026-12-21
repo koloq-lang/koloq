@@ -53,6 +53,7 @@
 #define KQVM_NATIVE_ID_FS_IS_EXECUTABLE 0x0A1Bu
 #define KQVM_NATIVE_ID_FS_MODE 0x0A1Cu
 #define KQVM_NATIVE_ID_FS_SET_MODE 0x0A1Du
+#define KQVM_NATIVE_ID_FS_PRIVATE 0x0A1Eu
 
 /* fs.watch's own 4 ids (fs_watch_natives.c) -- fall INSIDE this file's
  * own 0x0A01-0x0A1A band, so kqvm_native_dispatch_fs's own switch below
@@ -290,6 +291,24 @@ static int kqvm_native_fs_set_mode(kqvm_cpu_t* cpu) {
     size_t d1;
     kqvm_val_t mode_v = kqvm_native_read_stack(cpu, d0, &d1);
     kqvm_native_write_stack(cpu, d0 + d1, kqvm_val_bool(KQVM_FS_CAUSE(cpu, pal_fs_set_mode(path, (int)mode_v.as.i64))));
+    return 1;
+}
+
+/* fs_private(path: string) -> int32 -- 1 when the path is its user's alone, 0 when another
+ * account may read or write it (or it is a symbolic link), -1 when it cannot be read
+ * (pal_fs_is_private) */
+static int kqvm_native_fs_private(kqvm_cpu_t* cpu) {
+    char path[4096];
+    size_t d0;
+    if (!kqvm_fs_read_path(cpu, 0, path, sizeof(path), &d0)) {
+        cpu->fault_opcode = KQVM_OP_CALLN;
+        cpu->status = KQVM_STATUS_FAULTED;
+        return 0;
+    }
+    kqvm_native_os_error_begin(cpu);
+    int r = pal_fs_is_private(path);
+    (void)kqvm_fs_caught(cpu, r >= 0);
+    kqvm_native_write_stack(cpu, d0, kqvm_val_i64(KQVM_TYPE_INT32, r));
     return 1;
 }
 
@@ -773,6 +792,7 @@ int kqvm_native_dispatch_fs(kqvm_cpu_t* cpu, uint32_t native_id) {
         case KQVM_NATIVE_ID_FS_IS_EXECUTABLE: return kqvm_native_fs_is_executable(cpu);
         case KQVM_NATIVE_ID_FS_MODE: return kqvm_native_fs_mode(cpu);
         case KQVM_NATIVE_ID_FS_SET_MODE: return kqvm_native_fs_set_mode(cpu);
+        case KQVM_NATIVE_ID_FS_PRIVATE: return kqvm_native_fs_private(cpu);
 #if KQVM_ENABLE_FS_WATCH
         case KQVM_NATIVE_ID_FS_WATCH_OPEN:
         case KQVM_NATIVE_ID_FS_WATCH_POLL:

@@ -72,6 +72,18 @@ What the next published build brings, gathered here until it is cut.
   --heap-size`, a kit command's `KOLOQ_<COMMAND>_HEAP_SIZE`) and what a small machine needs.
   The specs said that a heap given at run time could not be smaller than the declared one;
   it can, as the VM always did, and they now say so.
+- **`Command.detached()` starts a process this program never waits for** (KAM 16.2, r. 1),
+  and gives its pid: under POSIX in a session of its own (`setsid`) after a second fork, so
+  that `init` takes it and it never leads its session; under Windows with
+  `DETACHED_PROCESS`, out of the job the VM gives its children and out of the VM's own job
+  when that job allows it (the jobs the VM makes now do, `JOB_OBJECT_LIMIT_BREAKAWAY_OK`,
+  for this alone). Its standard streams are the null device. Native `proc_start_detached`
+  (`0x1011`).
+- **`fs.is_private(path)`** (KAM 16.2, r. 2): the path belongs to the current user and no
+  other account may read or write it -- under POSIX owner `geteuid()` and `mode & 0o077 ==
+  0`, under Windows an owner and an access list for the user, `SYSTEM` and the
+  Administrators alone. A symbolic link is not followed and is not private. Native
+  `fs_private` (`0x0A1E`).
 - **`Child.terminate(grace)` stops a child and what it started, in two steps**: `SIGTERM` to
   its process group, then `SIGKILL` to the group if a process of it still runs after the
   grace, and the child's status. `signal(SIGTERM)` reached the child alone: a shell stopped,

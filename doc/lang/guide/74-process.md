@@ -46,6 +46,7 @@ fn run() var -> ExitStatus        // waits; inherited stdio by default
 fn output() var -> Output         // waits; forces stdout+stderr to PIPE and captures them
 fn output_timeout(timeout: time.Duration) var -> Output   // the same, killed past the delay
 fn start() var -> Child           // returns immediately (named `start`, not `spawn` — `spawn` is reserved for actors)
+fn detached() var -> int32        // returns immediately; a process this program never waits for: its pid
 ```
 
 ```koloq
@@ -182,6 +183,29 @@ _ = daemon.terminate(time.Duration.from_seconds(cast<int64>(2)))   // the whole 
 
 Under Windows the child always has its own process group and job; `new_group()` changes
 nothing, and `terminate` ends the job at once (no gentle stop): code 1, as `kill`.
+
+### Detached processes
+
+`detached()` starts a process that outlives this program and that it neither waits for
+nor reads — a daemon, a server another command will talk to — and gives its pid:
+
+```koloq no-check
+var pid : int32 = process.Command.create("kamd").arg("--serve").detached()
+io.println("started as {pid}")
+```
+
+Under POSIX the process runs in a **session of its own** (`setsid`): out of this program's
+process group, so the terminal's Ctrl-C and its hang-up do not reach it; and after a second
+fork, so that it never leads its session (it cannot take a terminal back) and is handed to
+`init` (or a subreaper) at once: it never lingers as this program's zombie. Under Windows
+it has no console (`DETACHED_PROCESS`) and belongs to no job of the VM's: not the job the VM
+gives each child, and not the VM's own when that job lets a process leave it (a VM's job
+does; a CI runner's may not, and the process then stays in it).
+
+Its standard input, output and error are the null device, whatever `stdin()`, `stdout()`,
+`stderr()` or `input()` asked: no stream ties it to this program. The program, arguments,
+environment, directory and `shell` are honoured as for `start()`. There is no `Child`:
+nothing to wait for; stop it by other means (its own protocol, its pid).
 
 ## 74.4 `ExitStatus`
 

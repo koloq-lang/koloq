@@ -178,7 +178,7 @@ int kqvm_native_dispatch_serialize(kqvm_cpu_t* cpu, uint32_t native_id);
 #endif
 
 #if KQVM_ENABLE_FS
-/* Covers all 25 `fs` ids (fs.kq: FS_EXISTS 0x0A01 .. FS_SET_MODE 0x0A1D),
+/* Covers all 30 `fs` ids (fs.kq: FS_EXISTS 0x0A01 .. FS_PRIVATE 0x0A1E),
  * all wired -- this band also CONTAINS `fs.watch`'s own 4 ids (0x0A13-
  * 0x0A16, KQVM_ENABLE_FS_WATCH below): kqvm_native_dispatch_fs's own
  * switch (fs_natives.c) delegates those 4 cases to
@@ -188,7 +188,7 @@ int kqvm_native_dispatch_serialize(kqvm_cpu_t* cpu, uint32_t native_id);
  * top-level module-range entry would never be reached.
  */
 #define KQVM_NATIVE_ID_FS_MIN 0x0A01u
-#define KQVM_NATIVE_ID_FS_MAX 0x0A1Du
+#define KQVM_NATIVE_ID_FS_MAX 0x0A1Eu
 int kqvm_native_dispatch_fs(kqvm_cpu_t* cpu, uint32_t native_id);
 #endif
 
@@ -203,7 +203,7 @@ int kqvm_native_dispatch_fs_watch(kqvm_cpu_t* cpu, uint32_t native_id);
 
 #if KQVM_ENABLE_PROCESS
 #define KQVM_NATIVE_ID_PROCESS_MIN 0x1001u
-#define KQVM_NATIVE_ID_PROCESS_MAX 0x1010u
+#define KQVM_NATIVE_ID_PROCESS_MAX 0x1011u
 int kqvm_native_dispatch_process(kqvm_cpu_t* cpu, uint32_t native_id);
 #endif
 

@@ -1405,6 +1405,17 @@ int pal_fs_set_mode(const char* path, int mode) {
     return chmod(path, (mode_t)(mode & 07777)) == 0;
 }
 
+int pal_fs_is_private(const char* path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        return -1;
+    }
+    if (S_ISLNK(st.st_mode)) {
+        return 0; /* never followed: whoever made the link chose its target */
+    }
+    return st.st_uid == geteuid() && (st.st_mode & 077) == 0;
+}
+
 int pal_fs_copy_mode(const char* src, const char* dst) {
     struct stat st;
     return stat(src, &st) == 0 && chmod(dst, st.st_mode & 07777) == 0;
@@ -1790,6 +1801,20 @@ static int pal_posix_find_program(const char* name, char** envp, const char* cwd
     return found_denied ? EACCES : ENOENT;
 }
 
+/* What a spawned process tells its parent through the exec-failure pipe: one record per
+ * write, atomic (well under PIPE_BUF). A failing chdir, setsid, fork or exec sends its errno;
+ * a detached spawn's intermediate process sends the pid of the process it forked. Only
+ * write(2): the caller is a child of a fork, where nothing else is safe. */
+enum { PAL_POSIX_SPAWN_ERRNO = 1, PAL_POSIX_SPAWN_PID = 2 };
+
+static void pal_posix_spawn_report(int fd, int kind, int value) {
+    if (fd >= 0) {
+        int rec[2] = {kind, value};
+        ssize_t unused = write(fd, rec, sizeof(rec));
+        (void)unused;
+    }
+}
+
 pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]) {
     int child_fds[3];
     int failed = 0;
@@ -1844,13 +1869,16 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
         fcntl(errpipe[1], F_SETFD, FD_CLOEXEC);
     }
 
-    int own_group = spec->new_group || !isatty(child_fds[0] >= 0 ? child_fds[0] : STDIN_FILENO);
+    /* A detached process has a session of its own instead (setsid, in the child). */
+    int own_group = !spec->detached && (spec->new_group || !isatty(child_fds[0] >= 0 ? child_fds[0] : STDIN_FILENO));
 
     char exec_path[4096];
     int not_found = pal_posix_find_program(argv[0], envp, spec->cwd, exec_path, sizeof(exec_path));
     pid_t pid = -1;
     if (not_found != 0) {
         errno = not_found; /* no child: the spawn fails here, with execvp's cause */
+    } else if (spec->detached && errpipe[0] < 0) {
+        errno = EMFILE;    /* no pipe, no way to learn the detached process's pid */
     } else {
         pid = fork();
     }
@@ -1862,6 +1890,25 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
         }
         if (errpipe[0] >= 0) {
             close(errpipe[0]);
+        }
+        if (spec->detached) {
+            /* A session of its own, out of this process's group and terminal; then a second
+             * fork, whose child is no session leader (it can never take a terminal back) and,
+             * once this intermediate process ends, is init's: nobody has to wait for it. The
+             * intermediate sends its pid, and the parent reaps the intermediate at once. */
+            if (setsid() < 0) {
+                pal_posix_spawn_report(errpipe[1], PAL_POSIX_SPAWN_ERRNO, errno);
+                _exit(127);
+            }
+            pid_t grandchild = fork();
+            if (grandchild < 0) {
+                pal_posix_spawn_report(errpipe[1], PAL_POSIX_SPAWN_ERRNO, errno);
+                _exit(127);
+            }
+            if (grandchild > 0) {
+                pal_posix_spawn_report(errpipe[1], PAL_POSIX_SPAWN_PID, (int)grandchild);
+                _exit(0);
+            }
         }
         static const int std_fds[3] = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO};
         for (int i = 0; i < 3; i++) {
@@ -1877,11 +1924,7 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
             }
         }
         if (spec->cwd != NULL && spec->cwd[0] != '\0' && chdir(spec->cwd) != 0) {
-            int err = errno;
-            if (errpipe[1] >= 0) {
-                ssize_t unused = write(errpipe[1], &err, sizeof(err));
-                (void)unused;
-            }
+            pal_posix_spawn_report(errpipe[1], PAL_POSIX_SPAWN_ERRNO, errno);
             _exit(127);
         }
         if (envp != NULL) {
@@ -1889,13 +1932,7 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
         }
         pal_runtime_undo_in_child();
         execv(exec_path, argv);
-        {
-            int err = errno;
-            if (errpipe[1] >= 0) {
-                ssize_t unused = write(errpipe[1], &err, sizeof(err));
-                (void)unused;
-            }
-        }
+        pal_posix_spawn_report(errpipe[1], PAL_POSIX_SPAWN_ERRNO, errno);
         _exit(127);
     }
 
@@ -1909,12 +1946,35 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
     }
     int spawn_failed = (pid < 0);
     int cause = spawn_failed ? errno : 0;
+    pid_t detached_pid = -1;
     if (pid > 0 && errpipe[0] >= 0) {
-        int spawn_errno = 0;
-        ssize_t got = read(errpipe[0], &spawn_errno, sizeof(spawn_errno));
-        spawn_failed = (got == (ssize_t)sizeof(spawn_errno));
-        if (spawn_failed) {
-            cause = spawn_errno; /* why the child's chdir or exec failed */
+        /* Records until the end of the pipe, which comes once every process that holds its
+         * write end has exec'd or ended: the child, and for a detached spawn its own child. */
+        int rec[2];
+        ssize_t got;
+        for (;;) {
+            do {
+                got = read(errpipe[0], rec, sizeof(rec));
+            } while (got < 0 && errno == EINTR);
+            if (got != (ssize_t)sizeof(rec)) {
+                break;
+            }
+            if (rec[0] == PAL_POSIX_SPAWN_PID) {
+                detached_pid = (pid_t)rec[1];
+            } else if (rec[0] == PAL_POSIX_SPAWN_ERRNO) {
+                spawn_failed = 1;
+                cause = rec[1]; /* why the child's setsid, fork, chdir or exec failed */
+            }
+        }
+        if (spec->detached) {
+            int status;
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            } /* the intermediate process, which ended at once */
+            if (!spawn_failed && detached_pid <= 0) {
+                spawn_failed = 1;
+                cause = ECHILD;
+            }
+        } else if (spawn_failed) {
             int status;
             waitpid(pid, &status, 0); /* reap: the child already _exit(127)'d */
         }
@@ -1933,9 +1993,9 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
     }
     /* This process's pipe ends are private since their creation (pal_posix_setup_stream):
      * a later child, or one another thread forks meanwhile, does not inherit them. */
-    proc->pid = pid;
+    proc->pid = spec->detached ? detached_pid : pid;
     proc->own_group = own_group;
-    proc->reaped = 0;
+    proc->reaped = spec->detached; /* not this process's child: never waited for */
     if (own_group) {
         setpgid(pid, pid);   /* also here: a kill before the child ran its own setpgid finds the group */
     }
