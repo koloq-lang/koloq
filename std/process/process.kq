@@ -102,6 +102,8 @@ fn __proc_communicate_timeout(handle : int64, timeout_ms : int64) -> bool
 fn __proc_start_group(prog : string, args_joined : string, env_keys_joined : string, env_vals_joined : string, cwd : string, stdin_mode : int32, stdout_mode : int32, stderr_mode : int32, is_shell : bool, new_group : bool) -> int64
 #native(function="proc_terminate", id=0x100F)
 fn __proc_terminate(handle : int64, grace_ms : int64) -> bool
+#native(function="proc_signal_of", id=0x1010)
+fn __proc_signal_of(handle : int64) -> int32
 
 // A Child and its pipes own the child's entry: the collector frees it (its pipes closed, the
 // process left running) when the last of them dies (finaliser kind 4).
@@ -223,15 +225,21 @@ export class ExitStatus {
     }
 }
 
-// Builds an ExitStatus from a raw __proc_wait code. On POSIX, negative means terminated
-// by signal -code (the wait status's signal number, negated). Windows has no signals:
-// there the code is the process's 32-bit exit code read as signed, negative for `exit -1`
-// or a crash's NTSTATUS (0xC0000005 is -1073741819), and never a signal.
-fn _make_exit_status(raw_code : int32) -> ExitStatus {
+// Builds an ExitStatus from a raw __proc_wait code and the child's __proc_signal_of. On
+// POSIX, negative means terminated by signal -code (the wait status's signal number,
+// negated). Windows has no signals: there the code is the process's 32-bit exit code read
+// as signed, negative for `exit -1` or a crash's NTSTATUS (0xC0000005 is -1073741819), and
+// a signal only when this VM stopped the child itself (`end_sig`, 9 for `kill`, 15 for
+// SIGTERM and `terminate`), which its exit code alone cannot tell.
+fn _make_exit_status(raw_code : int32, end_sig : int32) -> ExitStatus {
     var status : ExitStatus = ExitStatus()
     if raw_code < 0 and os.platform() != "windows" {
         status._has_signal = true
         status._signal = -raw_code
+        status._code = raw_code
+    } else if end_sig > 0 {
+        status._has_signal = true
+        status._signal = end_sig
         status._code = raw_code
     } else {
         status._code = raw_code
@@ -367,7 +375,7 @@ export exclusive class Child {
     fn wait() -> ExitStatus {
         self._check_live()
         var code : int32 = __proc_wait(self._handle)
-        return _make_exit_status(code)
+        return _make_exit_status(code, __proc_signal_of(self._handle))
     }
 
     /# Waits for termination with a maximum delay. @param timeout Maximum wait. @returns `true` if the child terminated within `timeout` (status then readable via `wait`), `false` if still running. #/
@@ -390,9 +398,11 @@ export exclusive class Child {
     then, if some process of the group still runs after `grace`, SIGKILL to the group;
     and waits for the child. The group is the child's own when its standard input is not
     a terminal, or when it was started with `Command.new_group()`; otherwise SIGTERM and
-    SIGKILL reach the child alone. Windows has no gentle stop: the child and what it
-    started (its job) end at once, as with `kill`. A child that already ended gives its
-    status.
+    SIGKILL reach the child alone. Under Windows, SIGTERM reaches a child that is a Koloq VM
+    (its handler, or its end), and what it started (its job) is ended when `grace` runs out;
+    any other program and its job end at once, read as `signal()` 15. A child that already
+    ended gives its status. On every system, what a child started outlives the VM that
+    started it (the VM's end stops nothing): `terminate` is how a program stops it.
     @param grace  How long the group has to end after SIGTERM.
     @returns      The child's exit status (`signal()` 15 when SIGTERM ended it, 9 when SIGKILL did).
     @throws ProcessException  If the SIGTERM cannot be sent.
@@ -403,10 +413,10 @@ export exclusive class Child {
             throw __proc_failed("cannot terminate the process")
         }
         var code : int32 = __proc_wait(self._handle)
-        return _make_exit_status(code)
+        return _make_exit_status(code, __proc_signal_of(self._handle))
     }
 
-    /# Sends a specific signal to the child (to the child alone, never to its group: see `terminate`). @param sig The signal. @throws ProcessException If sending fails. #/
+    /# Sends a specific signal to the child (to the child alone, never to its group: see `terminate`). Under Windows only SIGTERM and SIGINT exist for another process: SIGTERM reaches a child Koloq VM and ends any other program at once (`signal()` 15), SIGINT is a Ctrl+Break. @param sig The signal. @throws ProcessException If sending fails. #/
     fn signal(sig : enum os.signal.Signal) {
         self._check_live()
         var sig_val : int32 = cast<int32>(sig)
@@ -519,7 +529,7 @@ export class Command {
         self._new_group = false
     }
 
-    /# Creates a builder for the given program (direct exec, no shell interpretation). @param prog Executable name or path (resolved via PATH if not absolute). @returns A new command builder. #/
+    /# Creates a builder for the given program (direct exec, no shell interpretation). @param prog Executable name or path: a bare name is looked up in the directories of PATH, in order (the child's PATH when its environment is replaced). Under Windows the name is first looked up as the system does (the system directories before PATH, with `.exe` added), then in each directory of PATH with the extensions of PATHEXT, as a shell does (`npm` finds `npm.cmd`); and a batch file (`.bat`, `.cmd`) runs in cmd with each argument escaped so that cmd reads none of it as its own syntax (`&`, `|`, `%NAME%`...); an argument holding a line break cannot be passed to a batch file (ProcessException). @returns A new command builder. #/
     static fn create(prog : string) -> Command {
         var c : Command = Command()
         c._program = prog

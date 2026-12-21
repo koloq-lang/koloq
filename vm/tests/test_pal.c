@@ -125,7 +125,8 @@ static HANDLE hold(const char* path) {
 }
 
 /* pal_fs_rename under Windows: a file held for a moment is renamed once released; one held
- * throughout fails after the bound, with the system's error; an existing target fails at once. */
+ * throughout fails after the bound, with the system's error; an existing file is replaced,
+ * as rename(2) does, and an existing directory is not. */
 static void test_rename_retry(void) {
     char tmp[512], dir[512], a[600], b[600], c[600];
     assert(pal_fs_default_temp_dir(tmp, sizeof(tmp)));
@@ -155,11 +156,54 @@ static void test_rename_retry(void) {
     CloseHandle(held);
 
     t0 = pal_time_monotonic_ns();
-    assert(!pal_fs_rename(b, c));                             /* the target exists: no retry */
-    assert(GetLastError() == ERROR_ALREADY_EXISTS);
+    assert(pal_fs_rename(b, c));                              /* an existing file: replaced */
     assert(pal_time_monotonic_ns() - t0 < 500000000ULL);
+    assert(pal_fopen(b, "rb") == NULL);
+
+    char sub[600];
+    assert(pal_path_join(dir, "sub", sub, sizeof(sub)) && pal_fs_mkdir(sub, 0));
+    assert(!pal_fs_rename(c, sub));                           /* an existing directory: kept */
+    f = pal_fopen(c, "rb");
+    assert(f != NULL);
+    fclose(f);
 
     assert(pal_fs_rmdir(dir, 1));
+}
+
+int pal_win32_term_events(DWORD pid, HANDLE* term_ev, HANDLE* ready_ev);
+
+/* The SIGTERM events a parent makes for a child (pal_process_spawn): refused when another
+ * process made either name first, as a squatter waiting for that pid would. The pid is
+ * one no process has (pids are below 2^26). */
+static void test_term_events_squatted(void) {
+    const DWORD pid = 0xFFFFFFF0u;
+    wchar_t name[64];
+    HANDLE t = NULL, r = NULL;
+
+    assert(pal_win32_term_events(pid, &t, &r) && t != NULL && r != NULL);
+    HANDLE t2 = NULL, r2 = NULL;
+    assert(!pal_win32_term_events(pid, &t2, &r2));            /* they exist: ours, held */
+    assert(GetLastError() == ERROR_ALREADY_EXISTS && t2 == NULL && r2 == NULL);
+    CloseHandle(t);
+    CloseHandle(r);
+
+    swprintf(name, 64, L"Local\\kqvm-term-%lu", (unsigned long)pid);
+    HANDLE squat = CreateEventW(NULL, FALSE, FALSE, name);
+    assert(squat != NULL);
+    assert(!pal_win32_term_events(pid, &t, &r));              /* the stop event squatted */
+    assert(GetLastError() == ERROR_ALREADY_EXISTS && t == NULL && r == NULL);
+    CloseHandle(squat);
+
+    swprintf(name, 64, L"Local\\kqvm-ready-%lu", (unsigned long)pid);
+    squat = CreateEventW(NULL, TRUE, TRUE, name);
+    assert(squat != NULL);
+    assert(!pal_win32_term_events(pid, &t, &r));              /* the ready event squatted */
+    assert(GetLastError() == ERROR_ALREADY_EXISTS && t == NULL && r == NULL);
+    CloseHandle(squat);
+
+    assert(pal_win32_term_events(pid, &t, &r));               /* free again */
+    CloseHandle(t);
+    CloseHandle(r);
 }
 #endif
 
@@ -169,6 +213,7 @@ int main(void) {
     test_fopen_read_write();
 #ifdef _WIN32
     test_rename_retry();
+    test_term_events_squatted();
 #endif
 
     void* mem = pal_alloc(64);

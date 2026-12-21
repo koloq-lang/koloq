@@ -1997,6 +1997,11 @@ int pal_process_group_alive(pal_process_t* p) {
     return !p->reaped;
 }
 
+int pal_process_end_signal(const pal_process_t* p) {
+    (void)p;   /* the wait status carries the signal */
+    return 0;
+}
+
 int64_t pal_process_id(const pal_process_t* p) {
     return (int64_t)p->pid;
 }

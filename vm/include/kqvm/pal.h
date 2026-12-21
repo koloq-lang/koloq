@@ -555,14 +555,16 @@ int pal_process_poll(pal_process_t* p, int32_t* out_code);  /* 1 ended, 0 runnin
 int pal_process_kill(pal_process_t* p);
 
 /* Sends `os_signum` (from pal_signal_os_number). Windows has no signals for
- * another process: SIGTERM ends it as Popen.send_signal does there (exit code
- * 1), anything else fails. 1/0. */
+ * another process: SIGTERM reaches a child VM through an event its parent made at
+ * spawn, and ends any other child as Popen.send_signal does there (exit code 1);
+ * SIGINT is a CTRL_BREAK_EVENT; anything else fails. 1/0. */
 int pal_process_signal(pal_process_t* p, int os_signum);
 
 /* Asks the child and what it started to end: SIGTERM to its process group on POSIX
  * (to the child alone when it shares this process's group, its stdin being a terminal);
- * on Windows, which has no gentle stop, the job ends at once, as pal_process_kill. 1 when
- * sent or when nothing is left to stop, 0 on failure (errno). */
+ * on Windows SIGTERM to a child VM (as pal_process_signal), what it started being ended
+ * with its job when the grace runs out, and any other child and its job at once, as
+ * pal_process_kill. 1 when sent or when nothing is left to stop, 0 on failure (errno). */
 int pal_process_terminate(pal_process_t* p);
 
 /* 1 while a process of the child's group still runs (POSIX, its own group: the child, even
@@ -571,6 +573,12 @@ int pal_process_terminate(pal_process_t* p);
 int pal_process_group_alive(pal_process_t* p);
 
 int64_t pal_process_id(const pal_process_t* p);
+
+/* The signal the VM itself ended the child with, where the exit status cannot tell it
+ * (Windows, whose stop is an exit code like any other): 9 after pal_process_kill, 15 after
+ * pal_process_signal(SIGTERM) or pal_process_terminate, once the child has ended by it; 0
+ * when it ended by itself, and always 0 on POSIX, whose status carries the signal. */
+int pal_process_end_signal(const pal_process_t* p);
 
 /* Releases the record; does not stop the child. NULL is ignored. */
 void pal_process_free(pal_process_t* p);

@@ -32,6 +32,7 @@
 #include <io.h>
 #include <direct.h>
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <malloc.h>
@@ -339,6 +340,95 @@ int64_t pal_sys_process_id(void) {
 static int g_pal_signal_pipe_read_fd = -1;
 static int g_pal_signal_pipe_write_fd = -1;
 
+/* SIGTERM from a parent VM. Windows cannot send a signal to another process: the parent
+ * (pal_process_spawn) creates two events named after the child's pid while the child is
+ * still suspended, readable by their user alone -- "kqvm-term-<pid>", which asks for the
+ * stop, and "kqvm-ready-<pid>", which the child sets once it listens. A child VM that
+ * finds them, made by its own token owner, sets the second and waits on the first: the
+ * SIGTERM goes to its handler, else ends it as SIGTERM's default action does (code
+ * PAL_WIN32_STOP_CODE), and is dropped while ignored. A child that is not a VM never sets
+ * the second, and its parent ends it at once. */
+#define PAL_WIN32_SIGTERM_DEFAULT 0
+#define PAL_WIN32_SIGTERM_CAUGHT 1
+#define PAL_WIN32_SIGTERM_IGNORED 2
+static volatile LONG g_pal_win32_sigterm = PAL_WIN32_SIGTERM_DEFAULT;
+
+/* The exit code of a child the VM stopped, as Popen.terminate gives there; also the code a
+ * child VM ends with on a SIGTERM it does not catch. */
+#define PAL_WIN32_STOP_CODE 1
+
+static void pal_win32_term_names(DWORD pid, wchar_t* term, wchar_t* ready, size_t cap) {
+    swprintf(term, cap, L"Local\\kqvm-term-%lu", (unsigned long)pid);
+    swprintf(ready, cap, L"Local\\kqvm-ready-%lu", (unsigned long)pid);
+}
+
+static DWORD WINAPI pal_win32_term_listener(LPVOID arg) {
+    HANDLE ev = (HANDLE)arg;
+    while (WaitForSingleObject(ev, INFINITE) == WAIT_OBJECT_0) {
+        LONG d = InterlockedCompareExchange(&g_pal_win32_sigterm, 0, 0);
+        if (d == PAL_WIN32_SIGTERM_CAUGHT) {
+            unsigned char b = (unsigned char)SIGTERM;
+            int written = _write(g_pal_signal_pipe_write_fd, &b, 1);
+            (void)written;
+        } else if (d == PAL_WIN32_SIGTERM_DEFAULT) {
+            TerminateProcess(GetCurrentProcess(), PAL_WIN32_STOP_CODE);
+        }
+    }
+    return 0;
+}
+
+/* 1 when the object's owner is this process's token owner: an event of the same name made
+ * by another user of the session is not its parent's. */
+static int pal_win32_owned_by_us(HANDLE obj) {
+    int same = 0;
+    DWORD need = 0;
+    GetKernelObjectSecurity(obj, OWNER_SECURITY_INFORMATION, NULL, 0, &need);
+    PSECURITY_DESCRIPTOR sd = need > 0 ? (PSECURITY_DESCRIPTOR)malloc(need) : NULL;
+    HANDLE token = NULL;
+    if (sd != NULL && GetKernelObjectSecurity(obj, OWNER_SECURITY_INFORMATION, sd, need, &need)
+        && OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        PSID owner = NULL;
+        BOOL defaulted = FALSE;
+        DWORD tneed = 0;
+        GetTokenInformation(token, TokenOwner, NULL, 0, &tneed);
+        TOKEN_OWNER* to = tneed > 0 ? (TOKEN_OWNER*)malloc(tneed) : NULL;
+        if (to != NULL && GetTokenInformation(token, TokenOwner, to, tneed, &tneed)
+            && GetSecurityDescriptorOwner(sd, &owner, &defaulted) && owner != NULL) {
+            same = EqualSid(owner, to->Owner) != 0;
+        }
+        free(to);
+        CloseHandle(token);
+    }
+    free(sd);
+    return same;
+}
+
+/* At start: listen for a parent VM's SIGTERM when it made the events. */
+static void pal_win32_term_listen(void) {
+    wchar_t term[64];
+    wchar_t ready[64];
+    pal_win32_term_names(GetCurrentProcessId(), term, ready, 64);
+    HANDLE ev = OpenEventW(SYNCHRONIZE | READ_CONTROL, FALSE, term);
+    if (ev == NULL) {
+        return;
+    }
+    HANDLE ack = OpenEventW(EVENT_MODIFY_STATE | READ_CONTROL, FALSE, ready);
+    if (ack != NULL && pal_win32_owned_by_us(ev) && pal_win32_owned_by_us(ack)) {
+        HANDLE th = CreateThread(NULL, 0, pal_win32_term_listener, ev, 0, NULL);
+        if (th != NULL) {
+            CloseHandle(th);
+            SetEvent(ack);
+            ev = NULL;   /* the listener keeps it */
+        }
+    }
+    if (ack != NULL) {
+        CloseHandle(ack);
+    }
+    if (ev != NULL) {
+        CloseHandle(ev);
+    }
+}
+
 static void __cdecl kqvm_pal_signal_dispatch(int os_signum) {
     signal(os_signum, kqvm_pal_signal_dispatch);
     /* a Ctrl+Break is the SIGINT a parent sends (pal_process_signal: CTRL_C_EVENT cannot be sent to
@@ -400,6 +490,9 @@ int pal_signal_os_number(int32_t koloq_signal_value) {
 }
 
 int pal_signal_install(int os_signum) {
+    if (os_signum == SIGTERM) {
+        InterlockedExchange(&g_pal_win32_sigterm, PAL_WIN32_SIGTERM_CAUGHT);
+    }
     if (os_signum == SIGINT) {
         (void)signal(SIGBREAK, kqvm_pal_signal_dispatch);   /* SIGINT from a parent, sent as CTRL_BREAK_EVENT */
     }
@@ -412,6 +505,9 @@ int pal_signal_install_unless_ignored(int os_signum) {
 }
 
 int pal_signal_restore_default(int os_signum) {
+    if (os_signum == SIGTERM) {
+        InterlockedExchange(&g_pal_win32_sigterm, PAL_WIN32_SIGTERM_DEFAULT);
+    }
     if (os_signum == SIGINT) {
         (void)signal(SIGBREAK, SIG_DFL);
     }
@@ -419,6 +515,9 @@ int pal_signal_restore_default(int os_signum) {
 }
 
 int pal_signal_set_ignore(int os_signum) {
+    if (os_signum == SIGTERM) {
+        InterlockedExchange(&g_pal_win32_sigterm, PAL_WIN32_SIGTERM_IGNORED);
+    }
     if (os_signum == SIGINT) {
         (void)signal(SIGBREAK, SIG_IGN);
     }
@@ -436,8 +535,9 @@ int pal_signal_raise_self(int os_signum) {
 static UINT g_pal_win32_saved_output_cp = 0;
 
 void pal_runtime_init(void) {
-    /* Nothing to do: Windows has no SIGPIPE (a write to a closed socket or
-     * pipe already fails with an error) and no transparent huge pages. */
+    /* Windows has no SIGPIPE (a write to a closed socket or pipe already fails with an
+     * error) and no transparent huge pages. A parent VM's SIGTERM comes by an event. */
+    pal_win32_term_listen();
 }
 
 char** pal_main_args(int* argc, char** argv) {
@@ -1575,9 +1675,13 @@ int pal_fs_remove(const char* path) {
     return ok;
 }
 
+static int pal_win32_replace_posix(const wchar_t* wsrc, const wchar_t* wdst);
+
 int pal_fs_rename(const char* src, const char* dst) {
-    /* MoveFileExW with no flag: what os.rename does on Windows, failing when
-     * `dst` exists rather than replacing it. A file another process holds for a
+    /* rename(2): a file that exists at `dst` is replaced, as under POSIX. MoveFileExW
+     * with no flag first; when it refuses because `dst` exists and is a file, the
+     * replacement of pal_fs_replace (POSIX semantics, else MOVEFILE_REPLACE_EXISTING).
+     * A directory at `dst` is never replaced. A file another process holds for a
      * moment -- an antivirus or the indexer reading what was just written --
      * makes it fail with ERROR_ACCESS_DENIED or ERROR_SHARING_VIOLATION: those
      * two alone are tried again, for about three seconds in all (10 ms doubled
@@ -1587,12 +1691,24 @@ int pal_fs_rename(const char* src, const char* dst) {
     int ok = 0;
     if (wsrc != NULL && wdst != NULL) {
         DWORD wait = 10, waited = 0;
+        int replace = 0;
         for (;;) {
-            if (MoveFileExW(wsrc, wdst, 0)) {
+            if (replace ? (pal_win32_replace_posix(wsrc, wdst) ||
+                           MoveFileExW(wsrc, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                        : MoveFileExW(wsrc, wdst, 0)) {
                 ok = 1;
                 break;
             }
             DWORD err = GetLastError();
+            if (!replace && (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS)) {
+                DWORD attrs = GetFileAttributesW(wdst);
+                if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    replace = 1;
+                    continue;
+                }
+                SetLastError(err);
+                break;
+            }
             if ((err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION) || waited >= 3000) {
                 break;
             }
@@ -1908,34 +2024,83 @@ static void pal_win32_random_name(char out[9]) {
     out[8] = '\0';
 }
 
+/* A security descriptor that gives the current user, and SYSTEM, full access, and nobody
+ * else: protected, so nothing is inherited from the directory above. The 0600 of mkstemp,
+ * and with `inherit` (objects and containers created inside get it too) the 0700 of
+ * mkdtemp. NULL when the user cannot be read. Freed with LocalFree. */
+static PSECURITY_DESCRIPTOR pal_win32_owner_only_sd(int inherit) {
+    HANDLE token = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        return NULL;
+    }
+    PSECURITY_DESCRIPTOR sd = NULL;
+    DWORD need = 0;
+    GetTokenInformation(token, TokenUser, NULL, 0, &need);
+    TOKEN_USER* tu = need > 0 ? (TOKEN_USER*)malloc(need) : NULL;
+    LPWSTR sid = NULL;
+    if (tu != NULL && GetTokenInformation(token, TokenUser, tu, need, &need) && ConvertSidToStringSidW(tu->User.Sid, &sid)) {
+        wchar_t sddl[256];
+        const wchar_t* flags = inherit ? L"OICI" : L"";
+        if (swprintf(sddl, 256, L"D:P(A;%ls;FA;;;%ls)(A;%ls;FA;;;SY)", flags, sid, flags) > 0) {
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL)) {
+                sd = NULL;
+            }
+        }
+        LocalFree(sid);
+    }
+    free(tu);
+    CloseHandle(token);
+    return sd;
+}
+
 FILE* pal_fs_mkstemp(const char* dir, const char* prefix, const char* suffix, char* out_path, size_t cap) {
+    /* Created private, as mkstemp's 0600: its user (and SYSTEM) alone, whatever the
+     * directory passes on -- a temporary directory others may read included. */
+    PSECURITY_DESCRIPTOR sd = pal_win32_owner_only_sd(0);
+    if (sd == NULL) {
+        return NULL;
+    }
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE}; /* not inherited by children, as _O_NOINHERIT */
+    FILE* fh = NULL;
     for (int attempt = 0; attempt < 100; attempt++) {
         char rnd[9];
         pal_win32_random_name(rnd);
         int n = snprintf(out_path, cap, "%s\\%s%s%s", dir, prefix, rnd, suffix);
         if (n < 0 || (size_t)n >= cap) {
-            return NULL;
+            break;
         }
         wchar_t* wpath = pal_win32_widen(out_path);
         if (wpath == NULL) {
-            return NULL;
+            break;
         }
-        /* O_EXCL: created by this call or not at all, as mkstemp. */
-        int fd = _wopen(wpath, _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+        /* CREATE_NEW: created by this call or not at all, as mkstemp's O_EXCL. */
+        HANDLE h = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_NEW,
+                               FILE_ATTRIBUTE_NORMAL, NULL);
+        DWORD err = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
         free(wpath);
-        if (fd >= 0) {
-            FILE* fh = _fdopen(fd, "w+b");
+        if (h != INVALID_HANDLE_VALUE) {
+            int fd = _open_osfhandle((intptr_t)h, _O_RDWR | _O_BINARY);
+            if (fd < 0) {
+                CloseHandle(h);
+                pal_fs_remove(out_path);
+                break;
+            }
+            fh = _fdopen(fd, "w+b");
             if (fh == NULL) {
                 _close(fd);
                 pal_fs_remove(out_path);
             }
-            return fh;
+            break;
         }
-        if (errno != EEXIST) {
-            return NULL;
+        if (err != ERROR_FILE_EXISTS && err != ERROR_ALREADY_EXISTS) {
+            SetLastError(err);
+            break;
         }
     }
-    return NULL;
+    DWORD last = GetLastError();
+    LocalFree(sd);
+    SetLastError(last);
+    return fh;
 }
 
 int pal_fs_mkdtemp(const char* dir, const char* prefix, const char* suffix, char* out_path, size_t cap) {
@@ -1950,13 +2115,20 @@ int pal_fs_mkdtemp(const char* dir, const char* prefix, const char* suffix, char
         if (wpath == NULL) {
             return 0;
         }
-        BOOL made = CreateDirectoryW(wpath, NULL);
+        /* Private, as mkdtemp's 0700, and what it will hold inherits that. */
+        PSECURITY_DESCRIPTOR sd = pal_win32_owner_only_sd(1);
+        SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
+        BOOL made = sd != NULL && CreateDirectoryW(wpath, &sa);
         DWORD err = made ? 0 : GetLastError();
+        if (sd != NULL) {
+            LocalFree(sd);
+        }
         free(wpath);
         if (made) {
             return 1;
         }
-        if (err != ERROR_ALREADY_EXISTS) {
+        if (sd == NULL || err != ERROR_ALREADY_EXISTS) {
+            SetLastError(err);
             return 0;
         }
     }
@@ -2164,6 +2336,10 @@ struct pal_process {
                      * the child alone */
     DWORD pid;
     int32_t code;   /* the exit code, once h is NULL */
+    int end_sig;    /* the signal the VM ended it with (9, 15), 0 while it ended by itself */
+    HANDLE term_ev; /* its SIGTERM event and the event it sets once it listens (a child VM,
+                     * pal_win32_term_listen); NULL once it ended, or when they could not be made */
+    HANDLE ready_ev;
 };
 
 /* Growable UTF-8 buffer for building the command line. */
@@ -2232,6 +2408,168 @@ static void pal_win32_quote_arg(pal_win32_buf_t* b, const char* arg) {
     }
 }
 
+/* The value of `key` for the child: from its new environment when there is one (names
+ * compared without case, as Windows does), else this process's. malloc'd, or NULL. */
+static char* pal_win32_child_env(const pal_spawn_spec_t* spec, const char* key) {
+    if (spec->env_count == 0) {
+        return pal_env_get(key);
+    }
+    size_t klen = strlen(key);
+    for (int i = 0; i < spec->env_count; i++) {
+        const char* e = spec->env[i];
+        if (_strnicmp(e, key, klen) == 0 && e[klen] == '=') {
+            return _strdup(e + klen + 1);
+        }
+    }
+    return NULL;
+}
+
+/* 1 when `path` (UTF-8) is a file, not a directory. */
+static int pal_win32_is_file(const char* path) {
+    wchar_t* w = pal_win32_widen(path);
+    DWORD a = (w != NULL) ? GetFileAttributesW(w) : INVALID_FILE_ATTRIBUTES;
+    free(w);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+/* The file a shell would run for a bare `name`, once CreateProcessW's own search (which
+ * adds `.exe` alone) found nothing: each directory of the child's PATH in order, the name
+ * itself when it has an extension, then the name with each extension of PATHEXT
+ * (".COM;.EXE;.BAT;.CMD" without one) -- so that `npm` finds `npm.cmd`, as execvp finds a
+ * script on POSIX. Not the working directory, which is no directory of PATH. A name with a
+ * directory or a drive is not searched. malloc'd UTF-8, or NULL. */
+static char* pal_win32_find_program(const pal_spawn_spec_t* spec) {
+    const char* name = spec->program;
+    if (name[0] == '\0' || strpbrk(name, "/\\:") != NULL) {
+        return NULL;
+    }
+    char* path = pal_win32_child_env(spec, "PATH");
+    char* pathext = pal_win32_child_env(spec, "PATHEXT");
+    const char* exts = (pathext != NULL && pathext[0] != '\0') ? pathext : ".COM;.EXE;.BAT;.CMD";
+    int has_ext = strchr(name, '.') != NULL;
+    char* found = NULL;
+    const char* p = path;
+    while (p != NULL && found == NULL) {
+        const char* end = strchr(p, ';');
+        size_t dlen = (end != NULL) ? (size_t)(end - p) : strlen(p);
+        if (dlen >= 2 && p[0] == '"' && p[dlen - 1] == '"') {
+            p++;                                       /* a quoted entry, as cmd takes it */
+            dlen -= 2;
+        }
+        if (dlen > 0) {
+            size_t cap = dlen + strlen(name) + strlen(exts) + 3;
+            char* cand = (char*)malloc(cap);
+            if (cand != NULL) {
+                int sep = (p[dlen - 1] == '\\' || p[dlen - 1] == '/');
+                int base = snprintf(cand, cap, "%.*s%s%s", (int)dlen, p, sep ? "" : "\\", name);
+                if (has_ext && pal_win32_is_file(cand)) {
+                    found = cand;
+                }
+                const char* x = exts;
+                while (found == NULL && x != NULL && *x != '\0') {
+                    const char* xend = strchr(x, ';');
+                    size_t xlen = (xend != NULL) ? (size_t)(xend - x) : strlen(x);
+                    if (xlen > 0) {
+                        snprintf(cand + base, cap - (size_t)base, "%.*s", (int)xlen, x);
+                        if (pal_win32_is_file(cand)) {
+                            found = cand;
+                        }
+                    }
+                    x = (xend != NULL) ? xend + 1 : NULL;
+                }
+                if (found == NULL) {
+                    free(cand);
+                }
+            }
+        }
+        p = (end != NULL) ? end + 1 : NULL;
+    }
+    free(path);
+    free(pathext);
+    return found;
+}
+
+/* 1 when `path` names a batch file, which CreateProcessW would hand to cmd with its
+ * arguments as they are. */
+static int pal_win32_is_batch(const char* path) {
+    size_t n = strlen(path);
+    return n >= 4 && (_stricmp(path + n - 4, ".bat") == 0 || _stricmp(path + n - 4, ".cmd") == 0);
+}
+
+/* One argument of a batch file, for the line cmd reads (pal_win32_batch_line): quoted
+ * unless it holds only letters, digits and #$*+-./:?@\_ (and other characters than
+ * ASCII, C1 controls excepted), a quote inside doubled, and each % written %%cd:~,% -- an
+ * empty substring of %cd% that cmd expands to nothing, so that %NAME% inside is never
+ * expanded. The rules of Rust's standard library since CVE-2024-24576 (BatBadBut): cmd
+ * would otherwise take & | < > ^ in an argument for its own syntax, or expand a
+ * variable in it. 0 for a line break, which ends cmd's line and cannot be escaped. */
+static int pal_win32_batch_arg(pal_win32_buf_t* b, const char* arg) {
+    static const char unquoted[] = "#$*+-./:?@\\_";
+    int quote = arg[0] == '\0' || arg[strlen(arg) - 1] == '\\';
+    for (const unsigned char* c = (const unsigned char*)arg; *c != '\0'; c++) {
+        if (*c == '\n' || *c == '\r') {
+            return 0;
+        }
+        if (*c < 0x80 && !isalnum(*c) && strchr(unquoted, *c) == NULL) {
+            quote = 1;
+        }
+        if (*c == 0xC2 && c[1] >= 0x80 && c[1] <= 0x9F) {
+            quote = 1;                                 /* U+0080..U+009F */
+        }
+    }
+    if (quote) {
+        pal_win32_buf_add(b, "\"", 1);
+    }
+    size_t backslashes = 0;
+    for (const char* c = arg; *c != '\0'; c++) {
+        if (*c == '\\') {
+            backslashes++;
+        } else {
+            if (*c == '"') {
+                pal_win32_buf_repeat(b, '\\', backslashes);
+                pal_win32_buf_add(b, "\"", 1);
+            } else if (*c == '%') {
+                pal_win32_buf_add(b, "%%cd:~,", 7);
+            }
+            backslashes = 0;
+        }
+        pal_win32_buf_add(b, c, 1);
+    }
+    if (quote) {
+        pal_win32_buf_repeat(b, '\\', backslashes);
+        pal_win32_buf_add(b, "\"", 1);
+    }
+    return 1;
+}
+
+/* The line that runs the batch file `script` with `spec`'s arguments through cmd, whose
+ * full path goes in `app`: `cmd.exe /e:ON /v:OFF /d /c ""script" args"` -- extensions on
+ * (the %cd% above needs them), delayed expansion off (no !NAME!), no AutoRun. 0 with
+ * ERROR_INVALID_PARAMETER when an argument cannot be passed safely. */
+static int pal_win32_batch_line(pal_win32_buf_t* b, const char* script, const pal_spawn_spec_t* spec, wchar_t* app, size_t app_cap) {
+    UINT n = GetSystemDirectoryW(app, (UINT)app_cap);
+    if (n == 0 || n + 9 > app_cap) {
+        return 0;
+    }
+    wcscpy(app + n, L"\\cmd.exe");
+    if (strchr(script, '"') != NULL || script[strlen(script) - 1] == '\\') {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    pal_win32_buf_add(b, "cmd.exe /e:ON /v:OFF /d /c \"\"", 29);
+    pal_win32_buf_add(b, script, strlen(script));
+    pal_win32_buf_add(b, "\"", 1);
+    for (int i = 0; i < spec->arg_count; i++) {
+        pal_win32_buf_add(b, " ", 1);
+        if (!pal_win32_batch_arg(b, spec->args[i])) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+    }
+    pal_win32_buf_add(b, "\"", 1);
+    return 1;
+}
+
 /* An inheritable handle for the child's stream `i` per `mode`, and this
  * process's end of a pipe in *parent (NULL if none). NULL on failure. */
 static HANDLE pal_win32_child_stream(int i, int mode, HANDLE* parent) {
@@ -2290,6 +2628,54 @@ static DWORD pal_win32_inheritable_sockets(HANDLE* out, DWORD cap) {
     return n;
 }
 
+/* The SIGTERM events of a child still suspended (pal_win32_term_listen), its user's alone.
+ * 0 when one of them already exists (ERROR_ALREADY_EXISTS): another process made it. 1
+ * otherwise, the two NULL when they could not be made: the child is then stopped at once,
+ * as one that is not a VM. Not static: test_pal.c squats the names. */
+int pal_win32_term_events(DWORD pid, HANDLE* term_ev, HANDLE* ready_ev);
+int pal_win32_term_events(DWORD pid, HANDLE* term_ev, HANDLE* ready_ev) {
+    *term_ev = NULL;
+    *ready_ev = NULL;
+    PSECURITY_DESCRIPTOR sd = pal_win32_owner_only_sd(0);
+    if (sd == NULL) {
+        return 1;
+    }
+    wchar_t term[64];
+    wchar_t ready[64];
+    pal_win32_term_names(pid, term, ready, 64);
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
+    int ok = 1;
+    SetLastError(0);   /* CreateEventW tells an existing name only by it */
+    HANDLE t = CreateEventW(&sa, FALSE, FALSE, term);
+    if (t != NULL && GetLastError() == ERROR_ALREADY_EXISTS) {
+        ok = 0;
+    }
+    HANDLE r = NULL;
+    if (ok && t != NULL) {
+        SetLastError(0);   /* CreateEventW tells an existing name only by it */
+        r = CreateEventW(&sa, TRUE, FALSE, ready);
+        if (r != NULL && GetLastError() == ERROR_ALREADY_EXISTS) {
+            ok = 0;
+        }
+    }
+    LocalFree(sd);
+    if (ok && t != NULL && r != NULL) {
+        *term_ev = t;
+        *ready_ev = r;
+        return 1;
+    }
+    if (t != NULL) {
+        CloseHandle(t);
+    }
+    if (r != NULL) {
+        CloseHandle(r);
+    }
+    if (!ok) {
+        SetLastError(ERROR_ALREADY_EXISTS);
+    }
+    return ok;
+}
+
 pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]) {
     HANDLE child[3] = {NULL, NULL, NULL};
     HANDLE parent[3] = {NULL, NULL, NULL};
@@ -2299,6 +2685,10 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
     wchar_t* wenv = NULL;
     LPPROC_THREAD_ATTRIBUTE_LIST attrs = NULL;
     pal_win32_buf_t cmd = {NULL, 0, 0, 0};
+    char* found = NULL;      /* the program found on the PATH (pal_win32_find_program) */
+    wchar_t* wfound = NULL;
+    wchar_t wapp[MAX_PATH];  /* cmd.exe, for a batch file */
+    wapp[0] = L'\0';
     int ok = 0;
 
     for (int i = 0; i < 3; i++) {
@@ -2319,6 +2709,13 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
         pal_win32_buf_add(&cmd, spec->program, strlen(spec->program));
         pal_win32_buf_add(&cmd, "\"", 1);
         free(comspec);
+    } else if (pal_win32_is_batch(spec->program)) {
+        /* A batch file named as such: through cmd, its arguments escaped, never as
+         * CreateProcessW would run it (cmd with the arguments as they are). */
+        found = pal_win32_find_program(spec);
+        if (!pal_win32_batch_line(&cmd, (found != NULL) ? found : spec->program, spec, wapp, sizeof(wapp) / sizeof(wapp[0]))) {
+            goto done;
+        }
     } else {
         pal_win32_quote_arg(&cmd, spec->program);
         for (int i = 0; i < spec->arg_count; i++) {
@@ -2406,13 +2803,56 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
      * as on POSIX. Its own process group too, as on POSIX: a SIGINT reaches it alone, as a
      * CTRL_BREAK_EVENT (pal_process_signal), and the console's Ctrl+C does not. */
     DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP;
-    if (!CreateProcessW(NULL, wcmd, NULL, NULL, list_n > 0, flags, wenv, wcwd, &si.StartupInfo, &pi)) {
-        goto done;
+    const wchar_t* app = (wapp[0] != L'\0') ? wapp : NULL;   /* NULL: CreateProcessW searches */
+    if (!CreateProcessW(app, wcmd, NULL, NULL, list_n > 0, flags, wenv, wcwd, &si.StartupInfo, &pi)) {
+        /* Not found by CreateProcessW's own search, which keeps its order (the system
+         * directories before PATH) and adds `.exe` alone: the PATH with the extensions of
+         * PATHEXT, as a shell looks (`npm` is `npm.cmd`). */
+        DWORD err = GetLastError();
+        if (spec->shell || app != NULL || (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND)
+            || (found = pal_win32_find_program(spec)) == NULL) {
+            SetLastError(err);
+            goto done;
+        }
+        if (pal_win32_is_batch(found)) {
+            free(cmd.p);
+            memset(&cmd, 0, sizeof(cmd));
+            free(wcmd);
+            wcmd = NULL;
+            if (!pal_win32_batch_line(&cmd, found, spec, wapp, sizeof(wapp) / sizeof(wapp[0]))
+                || cmd.failed || (wcmd = pal_win32_widen(cmd.p)) == NULL) {
+                goto done;
+            }
+            app = wapp;
+        } else {
+            if ((wfound = pal_win32_widen(found)) == NULL) {
+                goto done;
+            }
+            app = wfound;
+        }
+        if (!CreateProcessW(app, wcmd, NULL, NULL, list_n > 0, flags, wenv, wcwd, &si.StartupInfo, &pi)) {
+            goto done;
+        }
     }
     HANDLE job = CreateJobObjectW(NULL, NULL);
     if (job != NULL && !AssignProcessToJobObject(job, pi.hProcess)) {
         CloseHandle(job);   /* the VM's own job forbids it: the child alone, as before */
         job = NULL;
+    }
+    HANDLE term_ev = NULL;
+    HANDLE ready_ev = NULL;
+    if (!pal_win32_term_events(pi.dwProcessId, &term_ev, &ready_ev)) {
+        /* Someone made its events first: they would stop it, or fake its listening. It
+         * has not run yet; it goes, and the start fails. */
+        DWORD err = GetLastError();
+        TerminateProcess(pi.hProcess, PAL_WIN32_STOP_CODE);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        if (job != NULL) {
+            CloseHandle(job);
+        }
+        SetLastError(err);
+        goto done;
     }
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
@@ -2421,6 +2861,10 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
         if (job != NULL) {
             CloseHandle(job);
         }
+        if (term_ev != NULL) {
+            CloseHandle(term_ev);
+            CloseHandle(ready_ev);
+        }
         CloseHandle(pi.hProcess);
         goto done;
     }
@@ -2428,6 +2872,9 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
     proc->job = job;
     proc->pid = pi.dwProcessId;
     proc->code = 0;
+    proc->end_sig = 0;
+    proc->term_ev = term_ev;
+    proc->ready_ev = ready_ev;
 
     /* Our pipe ends become CRT descriptors, binary. */
     for (int i = 0; i < 3; i++) {
@@ -2457,6 +2904,8 @@ done:
     free(wcmd);
     free(wcwd);
     free(wenv);
+    free(found);
+    free(wfound);
     if (!ok) {
         for (int i = 0; i < 3; i++) {
             pal_fd_close(parent_fds[i]);
@@ -2470,22 +2919,56 @@ done:
  * keeps a record of every child until it exits; on POSIX a reaped child holds
  * nothing of the system's, here an open handle would stay -- one handle per
  * command a program ran. */
+static void pal_win32_close_term_events(pal_process_t* p);
+
 static void pal_win32_process_ended(pal_process_t* p, DWORD code) {
     p->code = pal_win32_exit_code(code);
+    if (code != PAL_WIN32_STOP_CODE) {
+        p->end_sig = 0;   /* it ended by itself before the stop reached it, or its handler ended it */
+    }
     CloseHandle(p->h);
     p->h = NULL;
+    pal_win32_close_term_events(p);
     if (p->job != NULL) {
         CloseHandle(p->job);   /* without KILL_ON_JOB_CLOSE: what it left running goes on */
         p->job = NULL;
     }
 }
 
-/* The child and everything it started (its job), else the child alone. */
-static int pal_win32_process_terminate(pal_process_t* p) {
-    if (p->job != NULL && TerminateJobObject(p->job, 1)) {
-        return 1;
+static void pal_win32_close_term_events(pal_process_t* p) {
+    if (p->term_ev != NULL) {
+        CloseHandle(p->term_ev);
+        p->term_ev = NULL;
     }
-    return TerminateProcess(p->h, 1) != 0;
+    if (p->ready_ev != NULL) {
+        CloseHandle(p->ready_ev);
+        p->ready_ev = NULL;
+    }
+}
+
+/* SIGTERM to a child VM that listens (pal_win32_term_listen): 1 when asked, 0 when the
+ * child does not listen -- not a VM, or not yet started -- and must be stopped at once. */
+static int pal_win32_ask_stop(pal_process_t* p) {
+    if (p->ready_ev == NULL || WaitForSingleObject(p->ready_ev, 0) != WAIT_OBJECT_0 || !SetEvent(p->term_ev)) {
+        return 0;
+    }
+    if (p->end_sig == 0) {
+        p->end_sig = 15;   /* kept if it ends by SIGTERM's default action (PAL_WIN32_STOP_CODE) */
+    }
+    return 1;
+}
+
+/* The child and everything it started (its job), else the child alone, ended with
+ * PAL_WIN32_STOP_CODE; `sig` is the signal it stands for (9 or 15), which the status gives
+ * (pal_process_end_signal) unless the child had already ended by itself. */
+static int pal_win32_process_terminate(pal_process_t* p, int sig) {
+    int running = WaitForSingleObject(p->h, 0) == WAIT_TIMEOUT;
+    int ok = (p->job != NULL && TerminateJobObject(p->job, PAL_WIN32_STOP_CODE))
+        || TerminateProcess(p->h, PAL_WIN32_STOP_CODE) != 0;
+    if (ok && running) {
+        p->end_sig = sig;   /* a SIGKILL after a SIGTERM the child did not end by is what ended it */
+    }
+    return ok;
 }
 
 int pal_process_wait(pal_process_t* p, int32_t* out_code) {
@@ -2522,12 +3005,14 @@ int pal_process_poll(pal_process_t* p, int32_t* out_code) {
 
 int pal_process_kill(pal_process_t* p) {
     /* An ended child: nothing to kill, as kill() of a reaped pid on POSIX. */
-    return p->h != NULL && pal_win32_process_terminate(p);
+    return p->h != NULL && pal_win32_process_terminate(p, 9);
 }
 
 int pal_process_signal(pal_process_t* p, int os_signum) {
     if (os_signum == SIGTERM && p->h != NULL) {
-        return pal_win32_process_terminate(p); /* SIGTERM: TerminateProcess, here of the job */
+        /* To a child VM, its SIGTERM; any other child ends at once, as Popen.send_signal does
+         * there (TerminateProcess, here of the job). */
+        return pal_win32_ask_stop(p) || pal_win32_process_terminate(p, 15);
     }
     if (os_signum == SIGINT && p->h != NULL) {
         /* SIGINT interrupts the child (koloq-mcp's koloq_repl interrupts an entry this way and keeps
@@ -2540,10 +3025,11 @@ int pal_process_signal(pal_process_t* p, int os_signum) {
     return 0;
 }
 
-/* No gentle stop for another process here: the child and its job end at once, as
- * pal_process_signal's SIGTERM. Nothing left to stop (the child ended) is a success. */
+/* SIGTERM, as pal_process_signal's: a child VM gets it, and what it started stays until the
+ * grace runs out (the job is ended then); any other child and its job end at once. Nothing
+ * left to stop (the child ended) is a success. */
 int pal_process_terminate(pal_process_t* p) {
-    return p->h == NULL || pal_win32_process_terminate(p);
+    return p->h == NULL || pal_win32_ask_stop(p) || pal_win32_process_terminate(p, 15);
 }
 
 /* The job's processes while it is known; once the child has ended its job is closed
@@ -2565,6 +3051,10 @@ int64_t pal_process_id(const pal_process_t* p) {
     return (int64_t)p->pid;
 }
 
+int pal_process_end_signal(const pal_process_t* p) {
+    return p->h == NULL ? p->end_sig : 0;
+}
+
 void pal_process_free(pal_process_t* p) {
     if (p != NULL) {
         if (p->h != NULL) {
@@ -2573,6 +3063,7 @@ void pal_process_free(pal_process_t* p) {
         if (p->job != NULL) {
             CloseHandle(p->job);
         }
+        pal_win32_close_term_events(p);
         free(p);
     }
 }

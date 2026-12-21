@@ -9,6 +9,23 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **Windows: process and fs behave as under POSIX** where they differed:
+  - `fs.rename` replaces an existing file, as rename(2) does (a directory is still not
+    replaced);
+  - the temporary files and directories of `fs.temp` are private to their user, whatever the
+    directory passes on;
+  - a child stopped by `kill()` reads as `signal()` 9, by `signal(SIGTERM)` or `terminate`
+    as 15, instead of the exit code 1;
+  - SIGTERM reaches a child that is a Koloq VM, its handler included, and `terminate(grace)`
+    gives it the grace; any other program still ends at once;
+  - `Command.create` finds a bare name with the extensions of PATHEXT (`npm` is `npm.cmd`),
+    and runs a batch file with each argument escaped for cmd, so that `&`, `|` or `%NAME%`
+    in an argument are passed on as they are (CVE-2024-24576); an argument holding a line
+    break cannot be passed to a batch file.
+
+  The VM has one native more (`proc_signal_of`): files built for an earlier version are
+  refused, as for any new version.
+
 - **An actor that fails and is not restarted closes what it held**: a connection, a TLS
   session, a file or a child process its objects held without closing it is closed as soon
   as the actor fails with nobody to take the failure (no caller waiting, no supervision, or

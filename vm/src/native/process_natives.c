@@ -1,6 +1,6 @@
 /* Copyright (c) 2026 Koloq contributors
  * SPDX-License-Identifier: MIT OR Apache-2.0 */
-/* `process` (15 ids, `0x1001`-`0x100F`): launching and
+/* `process` (16 ids, `0x1001`-`0x1010`): launching and
  * communicating with subprocesses. Every OS interaction goes
  * through the PAL's child-process and descriptor families (pal.h):
  * fork/execvp/waitpid/kill/poll on POSIX, CreateProcessW and friends on
@@ -96,6 +96,7 @@
 #define KQVM_NATIVE_ID_PROC_COMMUNICATE_TIMEOUT 0x100Du
 #define KQVM_NATIVE_ID_PROC_START_GROUP 0x100Eu
 #define KQVM_NATIVE_ID_PROC_TERMINATE 0x100Fu
+#define KQVM_NATIVE_ID_PROC_SIGNAL_OF 0x1010u
 
 #define KQVM_PROC_STDIO_INHERIT 0
 #define KQVM_PROC_STDIO_PIPE 1
@@ -719,6 +720,19 @@ static int kqvm_native_proc_pid(kqvm_cpu_t* cpu) {
     return 1;
 }
 
+/* proc_signal_of(handle) -> int32: the signal the VM ended an ended child with where its
+ * exit status cannot say it (pal_process_end_signal), 0 otherwise. */
+static int kqvm_native_proc_signal_of(kqvm_cpu_t* cpu) {
+    size_t d0;
+    kqvm_val_t handle_v = kqvm_native_read_stack(cpu, 0, &d0);
+    pal_mutex_lock(g_kqvm_proc_mutex);
+    kqvm_proc_child_t* c = kqvm_proc_table_get_locked(handle_v.as.i64);
+    int32_t sig = (c != NULL) ? (int32_t)pal_process_end_signal(c->proc) : 0;
+    pal_mutex_unlock(g_kqvm_proc_mutex);
+    kqvm_native_write_stack(cpu, d0, kqvm_val_i64(KQVM_TYPE_INT32, sig));
+    return 1;
+}
+
 /* ---- Pipes ---------------------------------------------------------------
  * `proc_pipe_read` is routed through the blocking mechanism (a pipe stays
  * empty for as long as the child writes nothing) and is a
@@ -1206,6 +1220,7 @@ int kqvm_native_dispatch_process(kqvm_cpu_t* cpu, uint32_t native_id) {
         case KQVM_NATIVE_ID_PROC_COMMUNICATE_TIMEOUT: return kqvm_native_proc_communicate_timeout(cpu);
         case KQVM_NATIVE_ID_PROC_START_GROUP: return kqvm_native_proc_start_group(cpu);
         case KQVM_NATIVE_ID_PROC_TERMINATE: return kqvm_native_proc_terminate(cpu);
+        case KQVM_NATIVE_ID_PROC_SIGNAL_OF: return kqvm_native_proc_signal_of(cpu);
         default:
             cpu->fault_opcode = KQVM_OP_CALLN;
             cpu->status = KQVM_STATUS_FAULTED;
