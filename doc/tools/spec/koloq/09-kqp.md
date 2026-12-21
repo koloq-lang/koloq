@@ -129,7 +129,7 @@ abi     = "koloq-1.0.0-alpha.1"
 packages = ["core 0.3.1", "json 1.1.0"]
 
 [needs]
-services = ["cnx:shop.database"]
+services = ["kam:shop.database"]
 external = ["ext:pgsql"]
 
 [contents]
@@ -179,7 +179,7 @@ sha256 = "…"
    the schema files of 9.13, which `[contents]` lists. Any other unknown key makes the
    archive `not a valid .kqp: unknown key '<key>' in the top level of kqp.toml`.
 4 quater. `[needs]`: what the package's descriptors (7.3 rule 5) need from where it is deployed:
-   `services`, the `cnx:` targets, and `external`, the `ext:` targets, each sorted, without
+   `services`, the `kam:` targets, and `external`, the `ext:` targets, each sorted, without
    repeats; absent when they name none. A deployment compares them with what it offers.
 5. `[native]`: the C libraries the programs of `bin/`, or whoever uses the library part (a
    provider of a service), need through `lang.ffi`, the union of the `[native]` tables

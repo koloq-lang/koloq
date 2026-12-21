@@ -814,7 +814,7 @@ the `PATH`).
 4. Writes an index, `<target>/doc/index.html` or `index.md`, listing the packages,
    members and dependencies; a package without documented symbols is listed without a
    link. Under a package whose actor descriptors need services or external dependencies
-   (7.3 rule 5), a line says so: `Needs: services cnx:shop.cache, cnx:shop.database;
+   (7.3 rule 5), a line says so: `Needs: services kam:shop.cache, kam:shop.database;
    external ext:pgsql` (each list sorted, a part absent when empty).
 5. Prints one line per package on stderr, and the index's path on stdout. Status 0.
 

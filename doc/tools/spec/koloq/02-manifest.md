@@ -682,7 +682,7 @@ they mean, and the VS Code extension reads the same file to complete and documen
    published name, `"media.player"`), `key` (`"retry_limit"`), `module`, `class`
    (`"<module>.<Class>"`, or relative to the package's module: `"Basket"`, `"store.Basket"`,
    rule 8), `interface` (`"<module>.<Interface>"`), `member` (`"<module>.<Interface>.<member>"`),
-   `function` (`"<module>.<function>"`, relative like a class), `target` (`"cnx:<name>"`, `"ext:<name>"`), `published` (`"cnx:<name>"` or `"cnx:<prefix>.*"`,
+   `function` (`"<module>.<function>"`, relative like a class), `target` (`"kam:<name>"`, `"ext:<name>"`), `published` (`"kam:<name>"` or `"kam:<prefix>.*"`,
    never `ext:`), `array`, `value` (typed by
    `typed-by`).
 4. **What a build does.** After the resolution, before compiling, each package of the
@@ -717,8 +717,9 @@ they mean, and the VS Code extension reads the same file to complete and documen
    nor mesh's)`; `interval in [durability] is a duration ("15min"), not 15`;
    `"exactly-once" is not allowed for delivery in [messages] ("at-most-once",
    "at-least-once")`; `caller_share in [mailbox] must be in ]0, 1], not 1.5`;
-   `the key 'Customer' of [attributes] is not a key ("retry_limit")`; `the name 'ext:stripe' in
-   [access.name."ext:stripe"] is not a published name ("cnx:<name>" or "cnx:<prefix>.*")`;
+   `the key 'Customer' of [attributes] is not a key ("retry_limit")`; `[[access.interface]]
+   target = "cart_api.CartApi.add": target is an interface ("<module>.<Interface>"), not
+   "cart_api.CartApi.add"`;
    `unknown table [acess] (not a table of mesh's)` in a `[[file]]`;
    `error[KAM-E102]: koloq.toml:5: [[bus.actor]] name = "cart": needs class (<its about>)`;
    `interval in [durability] has no effect without checkpoint = "interval"`; `keep_images
@@ -749,10 +750,10 @@ they mean, and the VS Code extension reads the same file to complete and documen
      keyed = …, code = … }]`, made only where its `with` holds:
      `class-in-package` (the class `key` names is the package's, an actor's with `kind =
      "actor"`); `one-name-per-class` (no two tables of the path name one class);
-     `member-of-implemented` (the table's `<member>` names a member of an interface the
-     descriptor's class implements: `[messages."cart_api.CartApi.ad"]: cart.Cart implements no
-     member cart_api.CartApi.ad`); `member-of-dependency` (of an interface a dependency
-     exports); `function-of-package` (the function `key` names is the package's, of the
+     `member-of-implemented` (the member the key `key` names, or else the table's `<member>`,
+     is a message of an interface the descriptor's class implements: `[[message]] name =
+     "cart_api.CartApi.ad": cart_api.CartApi.ad is not a message of an interface cart.Cart
+     implements`); `member-of-dependency` (of an interface a dependency exports); `function-of-package` (the function `key` names is the package's, of the
      `signature` given, `<class>` standing for the table's `class`: `[[bus.actor]] name =
      "pool": factory: make is fn (string) -> app.Pool, not fn () -> app.Pool`);
      `subset-of` (the array `key` holds only elements of the array `of`); `route` (checked
