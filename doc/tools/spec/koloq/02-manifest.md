@@ -622,8 +622,10 @@ they mean, and the VS Code extension reads the same file to complete and documen
      an element of an array table has no sub-table under a header of its own -- what details
      it is written as dotted keys (`expose.jsonrpc = […]`) or an inline value:
      `[bus.actor.expose]: an element of [[bus.actor]] has no sub-table: write expose.<key> = …
-     in the element, or an inline value`. A header is told by its line, whatever spaces come
-     before it or comment after it.
+     in the element, or an inline value`; an array table is never written as one table
+     (`[call]`: `[[call]] is an array table: write each element under its own [[call]]
+     header`). A header is told by its line, whatever spaces come before it or comment after
+     it.
      `files = ["<kind>"]`: the presence of that `[[file]]` applies the schema to that file
      alone (a `security.toml` in a package without `[mesh]`); a kind no `[[file]]`
      declares is an error.
