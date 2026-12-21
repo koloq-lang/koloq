@@ -1,0 +1,150 @@
+/*
+Two ordinary programs, run without `--host` or `--node`, that become participants: each calls
+net.link.participate with its identity, then links to the other by two local sockets, as nodes do.
+part-a starts itself again as part-b, which binds a counter to its identity; part-a calls it through
+a reference `remote` makes, then closes the link. An empty identity is refused, and so is a second
+call; a program that `--node` named otherwise is refused the identity it asks for.
+*/
+
+program participants
+
+import io
+import os
+import fs
+import fs.temp
+import sys
+import time
+import process
+import net.socket
+import net.link
+
+actor interface CounterApi {
+    fn add(n : int64) -> int64
+}
+
+actor class Counter extends Actor implements CounterApi {
+    var total : int64 = 0
+
+    fn add(n : int64) var -> int64 {
+        self.total = self.total + n
+        return self.total
+    }
+}
+
+// What a link's `lost` said, kept until it is asked.
+actor class Watcher extends Actor {
+    var said : string = ""
+
+    fn watch(l : net.link.Link) var {
+        subscribe l.lost
+    }
+
+    fn on_lost(reason : string) handles net.link.Link.lost var {
+        self.said = reason
+    }
+
+    fn said_so_far() -> string {
+        return self.said
+    }
+}
+
+fn wait_for(w : Watcher) -> string {
+    // as long as the other program runs: the case's own time limit bounds it
+    var said : string = await w.said_so_far()
+    while said == "" {
+        time.sleep(time.Duration.from_millis(10))
+        said = await w.said_so_far()
+    }
+    return said
+}
+
+fn local_socket() -> net.socket.Socket {
+    return net.socket.Socket.create(net.socket.AddressFamily.LOCAL, net.socket.SocketType.STREAM)
+}
+
+// The program started again, with `vm_args` before it and `mode` and `path` after it.
+fn start(args : array<string, 0>, vm_args : array<string>, mode : string, path : string) -> process.Child {
+    var cmd : process.Command = process.Command.create(os.get_env_or("KOLOQ_CHECK_VM", "kqvm"))
+    for var a in vm_args {
+        _ = cmd.arg(a)
+    }
+    _ = cmd.arg(args[0])
+    _ = cmd.arg(mode)
+    _ = cmd.arg(path)
+    return cmd.start()
+}
+
+fn try_participate(name : string) -> string {
+    try {
+        net.link.participate(name)
+        return "accepted"
+    } catch (e : net.link.LinkException) {
+        return e.message
+    }
+}
+
+fn main() -> int32 {
+    var args : array<string, 0> = os.args()
+    if args.len() > 2 and args[1] == "peer" {
+        return peer(args[2])
+    }
+    if args.len() > 2 and args[1] == "named" {
+        // started with `--node part-x`: another identity is refused, its own accepted
+        val other : string = try_participate("part-b")
+        val own : string = try_participate("part-x")
+        return other.contains("another identity") and own == "accepted" ? 0 : 5
+    }
+    io.println("part-a: an empty identity: {try_participate("")}")
+    io.println("part-a: participates: {try_participate("part-a")}")
+    io.println("part-a: again: {try_participate("part-a")}")
+
+    var path : string = fs.temp.temp_dir() + "/kq_part_{sys.process_id()}.sock"
+    if fs.exists(path) {
+        fs.remove(path)
+    }
+    var server : net.socket.Socket = local_socket()
+    server.bind_path(path)
+    server.listen(4)
+    var c : process.Child = start(args, [], "peer", path)
+    var control : net.socket.Socket = server.accept()
+    var data : net.socket.Socket = server.accept()
+    val l : net.link.Link = net.link.adopt_local("part-b", control.raw(), data.raw())
+    var ready : net.socket.Socket = server.accept()   // part-b bound its counter
+    ready.close()
+    var its_peer : string = await l.peer()
+    io.println("part-a: linked to {its_peer}")
+    val counter : CounterApi = net.link.remote<CounterApi>(l, "cnx://test/shop/counter/1", 1)
+    var a : int64 = await counter.add(5)
+    var b : int64 = await counter.add(7)
+    io.println("part-a: the counter of part-b says {a}, then {b}")
+    await l.close()
+    io.println("part-b ended: {c.wait().code()}")
+    server.close()
+    fs.remove(path)
+
+    var named : process.Child = start(args, ["--node", "part-x"], "named", path)
+    io.println("a program named part-x by --node ended: {named.wait().code()}")
+    return 0
+}
+
+// part-b: a participant, its counter bound to its identity; 0 when part-a closes its link.
+fn peer(path : string) -> int32 {
+    net.link.participate("part-b")
+    var control : net.socket.Socket = local_socket()
+    control.connect_path(path)
+    var data : net.socket.Socket = local_socket()
+    data.connect_path(path)
+    try {
+        val l : net.link.Link = net.link.adopt_local("part-a", control.raw(), data.raw())
+        val w : Watcher = spawn<Watcher>()
+        await w.watch(l)
+        val counter : Counter = spawn<Counter>()
+        net.link.bind(counter, "cnx://test/shop/counter/1", 1, 1)
+        var ready : net.socket.Socket = local_socket()
+        ready.connect_path(path)
+        ready.close()
+        return wait_for(w) == "closed by the peer" ? 0 : 3
+    } catch (e : net.link.LinkException) {
+        return 4
+    }
+}

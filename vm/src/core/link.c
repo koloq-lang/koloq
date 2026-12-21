@@ -133,6 +133,47 @@ const char* kqvm_link_node(void) {
     return g_node;
 }
 
+/* A participant's state: 0 none, 1 being made (its identity written), 2 made. Claimed by a
+ * compare-and-swap, so that two actors asking at once make one participant; published once the
+ * identity is written, so that whoever sees it made reads the whole identity. */
+#if defined(_MSC_VER)
+#include <intrin.h>
+static volatile long g_participant = 0;
+#define KQVM_LINK_CLAIM(p) (_InterlockedCompareExchange((p), 1, 0) == 0)
+#define KQVM_LINK_PUBLISH(p) ((void)_InterlockedExchange((p), 2))
+#define KQVM_LINK_RELEASE(p) ((void)_InterlockedExchange((p), 0))
+#define KQVM_LINK_STATE(p) _InterlockedCompareExchange((p), 0, 0)
+#else
+static long g_participant = 0;
+static int kqvm_link_claim(long* p) {
+    long expected = 0;
+    return __atomic_compare_exchange_n(p, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+#define KQVM_LINK_CLAIM(p) kqvm_link_claim(p)
+#define KQVM_LINK_PUBLISH(p) __atomic_store_n((p), 2, __ATOMIC_RELEASE)
+#define KQVM_LINK_RELEASE(p) __atomic_store_n((p), 0, __ATOMIC_RELEASE)
+#define KQVM_LINK_STATE(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#endif
+
+int kqvm_link_participate(const char* name) {
+    size_t n = name != NULL ? strlen(name) : 0;
+    if (n == 0 || n > KQVM_LINK_NODE_MAX) return KQVM_LINK_PARTICIPATE_INVALID;
+    if (!KQVM_LINK_CLAIM(&g_participant)) return KQVM_LINK_PARTICIPATE_AGAIN;
+    /* claimed: no other call writes the identity now, and only `--node` wrote it before */
+    if (g_node[0] != '\0' && strcmp(g_node, name) != 0) {
+        KQVM_LINK_RELEASE(&g_participant);
+        return KQVM_LINK_PARTICIPATE_OTHER_NAME;
+    }
+    /* no link is held before: nobody reads the identity while it is written */
+    kqvm_link_set_node(name);
+    KQVM_LINK_PUBLISH(&g_participant);
+    return KQVM_LINK_PARTICIPATE_OK;
+}
+
+int kqvm_link_is_participant(void) {
+    return KQVM_LINK_STATE(&g_participant) == 2;
+}
+
 static void links_init(void) {
     /* the first link is opened by one native call at a time: the VM's thread that adopts */
     if (g_links_mutex == NULL) {

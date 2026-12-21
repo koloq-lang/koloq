@@ -43,6 +43,7 @@
 0x0801–0x0802  random
 0x0901–0x0907  os
 0x0A01–0x0A1D  fs  (of which 0x0A13–0x0A16: fs.watch)
+0x1D01–0x1D0D  net.link
 0x1F01–0x1F02  lang.vm
 0x2001–0x200A  metrics, metrics.health
 ```
@@ -1225,7 +1226,38 @@ executable (`kqvm_bind_libraries`).
   the next allocation (the instance created by `CREATE`, the value returned by
   `INVOKE` before its `Any` is allocated).
 
-## 14.30 `lang.vm`
+## 14.30 `net.link`
+
+Range `0x1D01`–`0x1D0D`, `src/native/link_natives.c`, over `src/core/link.c` (the links) and
+`src/core/remote.c` (the identities). Class `process` of the mask (`kqvm.md` 7.1); an isolated
+copy refuses the whole family. Only in a node: `kqvm --host` with its identity (`--node`), or a
+participant, a program that gave itself one (`LINK_PARTICIPATE`); elsewhere `LINK_ADOPT`,
+`LINK_BIND`, `LINK_REMOTE` and `LINK_MOVED` refuse.
+
+| id | name | role |
+|---|---|---|
+| `0x1D01` | `LINK_ADOPT` | `(peer, control, data, tls) -> int64`: the two connections taken out of `net.socket`'s or `net.tls`'s table, the handshake made on a background thread; the link's handle, open or refused, `0` when nothing could be kept |
+| `0x1D02` | `LINK_IS_OPEN` | `(h) -> bool` |
+| `0x1D03` | `LINK_PEER` | `(h) -> string`: the peer's identity |
+| `0x1D04` | `LINK_REASON` | `(h) -> string`: why it is refused or lost |
+| `0x1D05` | `LINK_STATUS` | `(h) -> int32`: open, refused or lost |
+| `0x1D06` | `LINK_CLOSE` | `(h) -> bool`: whether it was open |
+| `0x1D07` | `LINK_WATCH` | `(h) -> bool`: the calling actor told when the link is lost |
+| `0x1D08` | `LINK_IS_NODE` | `() -> bool`: a node or a participant |
+| `0x1D09` | `LINK_BIND` | `(actor, url, epoch, since) -> int32`: `0` bound; `1` not a node; `2` the actor nil or not of this node; `3` the identity empty or too long; `4` another actor bound to it; `5` out of memory; `6` `since` > `epoch` |
+| `0x1D0A` | `LINK_UNBIND` | `(url) -> bool`: whether an actor was bound to it |
+| `0x1D0B` | `LINK_REMOTE` | `<I>(h, url, epoch, probe) -> I`: a reference typed by the contract `I`, the actor bound here or its proxy; throws `LinkException` |
+| `0x1D0C` | `LINK_MOVED` | `(url, node) -> int32`: `0` noted; `1` not a node; `3` the identity empty or too long; `5` out of memory; `7` the node empty or too long; `8` the node is this one |
+| `0x1D0D` | `LINK_PARTICIPATE` | `(name) -> int32`: `0` the program holds links under `name` from now on; `1` a participant already; `2` `--node` gave it another identity; `3` the name empty, holding a NUL or longer than 255 bytes |
+
+- `LINK_PARTICIPATE` claims the state by a compare-and-swap (`kqvm_link_participate`,
+  `src/core/link.c`): two actors that call it at once, one wins, the other is told `1`. The
+  identity is written before the state is published, so that `kqvm_link_is_participant` read
+  as true implies the identity is set. A participant does not stop an actor alone when it
+  fails (`actor_registry.fatal_stops_actor`, which `--host` sets): the program keeps its own
+  rule.
+
+## 14.31 `lang.vm`
 
 Range `0x1F01`–`0x1F02`, `src/native/vm_natives.c`. Reads only; class `process` of the mask
 (`kqvm.md` 7.1), as the administration of the actors.
@@ -1244,7 +1276,7 @@ Range `0x1F01`–`0x1F02`, `src/native/vm_natives.c`. Reads only; class `process
   collection that goes on into the mature and old generations counts once, timed from its
   start to its end. An actor whose heap is given back keeps its statistics
   (`released_stats`): `gc_count` and `gc_time_total` never go down.
-## 14.31 `metrics`
+## 14.32 `metrics`
 
 Range `0x2001`–`0x200A`, `src/native/metrics_natives.c`. Class `service` of the mask
 (`kqvm.md` 7.1), as `log`. The store of the whole process: the families (a name, a kind, its
@@ -1274,7 +1306,7 @@ whole store. Nothing is freed before the process ends: the store holds 4096 fami
   order they were made; a whole number under 2^53 in full, another in the shortest form that
   reads back the same. A histogram's buckets are kept per bound and cumulated when written.
 
-## 14.32 Invariants to preserve
+## 14.33 Invariants to preserve
 
 - **A published identifier never changes and is never reused**: an identifier without
   a native (`0x1707`, `0x0010`, `0x0204`) stays a hole.

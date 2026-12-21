@@ -1,11 +1,13 @@
 /* Copyright (c) 2026 Koloq contributors
  * SPDX-License-Identifier: MIT OR Apache-2.0 */
-/* `net.link` (12 ids, 0x1D01-0x1D0C): a link to another node given its two connections
+/* `net.link` (13 ids, 0x1D01-0x1D0D): a link to another node given its two connections
  * (link.h); an actor of this node bound to its identity, and a reference to an actor by its
  * identity (remote.h). `adopt` takes the connections out of `net.socket`'s or `net.tls`'s table
  * -- they are the link's from then on, refused or not -- and makes the handshake on a background
  * thread (kqvm_cpu_blocking_start): it waits for the peer. A refusal is kept as a link that is not
- * open, so that its handle says why. Only in a node: `kqvm --host`, with its identity (`--node`).
+ * open, so that its handle says why. Only in a node: `kqvm --host` with its identity (`--node`), or a
+ * participant, a program that gave itself one (`participate`) -- `--host` stops an actor alone when
+ * it fails, which a participant does not ask of the program.
  *
  * Failure handling is soft, as every native's: the Koloq side raises LinkException. */
 #include "kqvm/native.h"
@@ -36,6 +38,7 @@
 #define KQVM_NATIVE_ID_LINK_UNBIND  0x1D0Au
 #define KQVM_NATIVE_ID_LINK_REMOTE  0x1D0Bu
 #define KQVM_NATIVE_ID_LINK_MOVED   0x1D0Cu
+#define KQVM_NATIVE_ID_LINK_PARTICIPATE 0x1D0Du
 
 static void kqvm_link_read_text(kqvm_cpu_t* cpu, uint64_t str_addr, char* out, size_t cap) {
     uint32_t len = 0;
@@ -51,8 +54,9 @@ static void kqvm_link_write_text(kqvm_cpu_t* cpu, size_t delta, const char* text
     kqvm_native_write_stack(cpu, delta, kqvm_val_address(KQVM_TYPE_STRING, addr));
 }
 
-/* Whether this process is a node: `kqvm --host`, and an identity. */
+/* Whether this process is a node: an identity, and `kqvm --host` or a participant. */
 static int kqvm_link_in_node(kqvm_cpu_t* cpu) {
+    if (kqvm_link_is_participant()) return 1;
     return cpu->actor_registry != NULL && cpu->actor_registry->fatal_stops_actor && kqvm_link_node()[0] != '\0';
 }
 
@@ -124,7 +128,7 @@ static int kqvm_native_link_adopt(kqvm_cpu_t* cpu) {
     const char* refusal = NULL;
     int status = KQVM_LINK_REFUSED;
     if (!kqvm_link_in_node(cpu)) {
-        refusal = "a link is made only in a node: kqvm --host --node NAME";
+        refusal = "a link is made only in a node: kqvm --host --node NAME, or a participant (net.link.participate)";
         status = KQVM_LINK_UNAVAILABLE;
     } else if (!have_control || !have_data) {
         refusal = tls ? "a connection is closed, given away, or its TLS handshake not done"
@@ -299,7 +303,7 @@ static int kqvm_native_link_remote(kqvm_cpu_t* cpu) {
     const char* refusal = NULL;
     uint64_t id = KQVM_ACTOR_NIL;
     if (!kqvm_link_in_node(cpu)) {
-        refusal = "a reference by identity is made only in a node: kqvm --host --node NAME";
+        refusal = "a reference by identity is made only in a node: kqvm --host --node NAME, or a participant (net.link.participate)";
     } else if (cd == NULL || cd->kind != KQVM_TDK_CLASS || !cd->is_actor || name == NULL) {
         refusal = "the reference is typed by an actor class or an actor interface";
     } else if (!kqvm_link_read_url(cpu, url_v.as.u64, url)) {
@@ -319,6 +323,25 @@ static int kqvm_native_link_remote(kqvm_cpu_t* cpu) {
     return 1;
 }
 
+/* link_participate(name : string) -> int32: KQVM_LINK_PARTICIPATE_* -- 0 the program holds links
+ * under `name` from now on; 1 it is a participant already; 2 `kqvm --node` gave it another
+ * identity; 3 the name is empty, holds a NUL or is longer than an identity may be. */
+static int kqvm_native_link_participate(kqvm_cpu_t* cpu) {
+    size_t d0;
+    kqvm_val_t name_v = kqvm_native_read_stack(cpu, 0, &d0);
+    uint32_t len = 0;
+    const uint8_t* bytes = kqvm_string_bytes(cpu->mem, name_v.as.u64, &len);
+    char name[KQVM_LINK_NODE_MAX + 1];
+    int64_t result = KQVM_LINK_PARTICIPATE_INVALID;
+    if (bytes != NULL && len > 0 && len <= KQVM_LINK_NODE_MAX && memchr(bytes, 0, len) == NULL) {
+        memcpy(name, bytes, len);
+        name[len] = '\0';
+        result = kqvm_link_participate(name);
+    }
+    kqvm_native_write_stack(cpu, d0, kqvm_val_i64(KQVM_TYPE_INT32, result));
+    return 1;
+}
+
 int kqvm_native_dispatch_link(kqvm_cpu_t* cpu, uint32_t native_id) {
     switch (native_id) {
         case KQVM_NATIVE_ID_LINK_ADOPT: return kqvm_native_link_adopt(cpu);
@@ -333,6 +356,7 @@ int kqvm_native_dispatch_link(kqvm_cpu_t* cpu, uint32_t native_id) {
         case KQVM_NATIVE_ID_LINK_UNBIND: return kqvm_native_link_unbind(cpu);
         case KQVM_NATIVE_ID_LINK_REMOTE: return kqvm_native_link_remote(cpu);
         case KQVM_NATIVE_ID_LINK_MOVED: return kqvm_native_link_moved(cpu);
+        case KQVM_NATIVE_ID_LINK_PARTICIPATE: return kqvm_native_link_participate(cpu);
         default: break;
     }
     cpu->fault_opcode = KQVM_OP_CALLN;

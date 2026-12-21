@@ -69,6 +69,20 @@ typedef void (*kqvm_link_lost_fn)(uint64_t link, int status, void* arg);
 void kqvm_link_set_node(const char* node);
 const char* kqvm_link_node(void);
 
+/* What kqvm_link_participate says. */
+enum {
+    KQVM_LINK_PARTICIPATE_OK = 0,
+    KQVM_LINK_PARTICIPATE_AGAIN = 1,       /* the program is a participant already */
+    KQVM_LINK_PARTICIPATE_OTHER_NAME = 2,  /* `kqvm --node` gave it another identity */
+    KQVM_LINK_PARTICIPATE_INVALID = 3      /* the name is empty or longer than KQVM_LINK_NODE_MAX */
+};
+/* Makes of this program a participant (`net.link.participate`): it holds links under the identity
+ * `name` as a node does, without `kqvm --host`. Once: a second call is refused, and so is a name
+ * other than the one `kqvm --node` gave. Safe from any thread. */
+int kqvm_link_participate(const char* name);
+/* Whether this program is a participant. */
+int kqvm_link_is_participant(void);
+
 /* The handshake on both lanes with the node `peer`, then the link held: its handle, or 0 with why
  * in `reason` (`cap` bytes) and *status. The connections are the link's from this call on, even
  * when it is refused (then closed). Blocks for the handshake, KQVM_LINK_PAIR_TIMEOUT_MS at most. */
