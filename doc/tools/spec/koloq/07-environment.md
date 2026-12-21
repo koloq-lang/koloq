@@ -101,7 +101,7 @@ directory, and the `runtime/` directory of a package.
      `ready` (`"start"`, the default, or `"explicit"`) and `ready_timeout` (a duration in a
      string, as `time.span` reads it, over 0: `"8s"`); another key, or another value, is an
      error naming the file;
-   - a target is an actor class of the application (`shop.LocalCache`), a service (`cnx:…`) or
+   - a target is an actor class of the application (`shop.LocalCache`), a service (`kam:…`) or
      an external dependency (`ext:…`);
    - once the graph is built, each descriptor's `[actor].class` and each target without a
      prefix must be an actor class of what was built -- a library's classes as it offers them,
