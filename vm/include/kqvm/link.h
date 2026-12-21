@@ -22,7 +22,7 @@
 #define KQVM_LINK_PAIR_TIMEOUT_MS 10000u                    /* a handshake not done by then: refused */
 #define KQVM_LINK_NODE_MAX 255u                             /* the longest node identity */
 #define KQVM_LINK_REASON_MAX 256u
-#define KQVM_LINK_USER_MAX 127u                             /* the longest user of the system a link proves */
+#define KQVM_LINK_USER_MAX 255u                             /* the longest user of the system a link proves (a SID's text, 184 at most) */
 #define KQVM_LINK_NAME_MAX 255u                             /* the longest package or namespace of a caller */
 
 /* One lane's connection: a socket, and the TLS session over it (NULL for none). */

@@ -102,10 +102,11 @@ there.
 it is bound, the package and the namespace the program gave (`net.link.identity`), this node; the
 other strings empty -- `application` is empty while no application is deployed. The node that reads
 it refuses a caller whose node is not the link's peer (reason 1), and one whose strings hold a
-U+001F or a NUL (reason 6); it keeps the rest for `lang.actor.call_origin`, but its `principal` is
-the user the link proved, never what the sender wrote: on a link over local sockets the user of the
-system the peer runs as (its number on POSIX, its SID on Windows), empty under TLS, where the
-certificate proves the node and no user.
+U+001F or a NUL (reason 6). It keeps the rest for `lang.actor.call_origin` as the sender declared
+it -- its kind, package, application, namespace and actor, which it cannot check --, but its
+`principal` is the user the link proved, never what the sender wrote: on a link over local sockets
+the user of the system the peer runs as (its number on POSIX, its SID on Windows), empty under TLS,
+where the certificate proves the node and no user.
 
 **A failure without a writing.** An exception whose object has no writing comes back by its class
 and its text. This program then raises that class when it has it and the class descends from

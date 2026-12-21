@@ -655,6 +655,7 @@ static kqvm_actor_message_t* kqvm_actor_message_new(uint64_t method_id, const kq
     msg->chain = NULL;
     msg->caller = NULL;
     msg->is_hook = 0;
+    msg->caller_given = 0;
     msg->next = NULL;
     return msg;
 }

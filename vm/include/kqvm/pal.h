@@ -790,8 +790,10 @@ int pal_socket_peer_addr(pal_socket_t sock, char* out, size_t cap, uint16_t* out
 /* The family of `sock`, as PAL_NET_*; -1 when it is not a socket of a family known here. */
 int pal_socket_family(pal_socket_t sock);
 
-/* Who is at the other end of a connected local socket: the user (a number on POSIX, a SID on
- * Windows, as text) and the process. 1, or 0 with the cause (pal_os_error_take). */
+/* Who is at the other end of a connected local socket, as the kernel says (SO_PEERCRED, getpeereid,
+ * SIO_AF_UNIX_GETPEERPID and the process's token), never what the peer sends: the user (a number on
+ * POSIX, a SID on Windows, as text) and the process. 1, or 0 with the cause (pal_os_error_take) --
+ * also when the user does not fit in `user_cap` bytes: never cut short. */
 int pal_socket_peer_identity(pal_socket_t sock, char* user, size_t user_cap, int64_t* out_pid);
 
 /* Whether the processes this one starts get `sock` (1), or not (0, the default). */

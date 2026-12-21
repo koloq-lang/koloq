@@ -531,6 +531,8 @@ static void test_isolated(kqvm_actor_registry_t* reg, uint64_t proxy) {
 /* A MESSAGE from the peer: to `target`, `method` with `arg` (none when < 0). */
 static const char* g_call_id = NULL;   /* the next MESSAGEs' call id (NULL: none) and delay */
 static uint64_t g_delay_ms = 0;
+static const char* g_caller_package = NULL;   /* the next MESSAGEs' caller package, `g_caller_package_len` bytes */
+static uint32_t g_caller_package_len = 0;
 
 static void send_message(pairs_t* p, const char* target, const char* node, const char* method, const uint8_t sig[16],
                          int64_t arg, uint64_t sequence, uint64_t correlation) {
@@ -552,6 +554,8 @@ static void send_message(pairs_t* p, const char* target, const char* node, const
     m.call_kind = 2;
     m.correlation = correlation;
     m.caller.kind = 1;
+    m.caller.package.bytes = g_caller_package != NULL ? g_caller_package : "";
+    m.caller.package.len = g_caller_package != NULL ? g_caller_package_len : 0;
     m.caller.node.bytes = node;
     m.caller.node.len = (uint32_t)strlen(node);
     m.call_id.bytes = g_call_id != NULL ? g_call_id : "";
@@ -614,6 +618,20 @@ static uint64_t test_coming_in(kqvm_actor_registry_t* reg) {
     CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text) ==
           KQVM_FRAME_OK && reason == KQVM_REFUSED_RIGHT, "a caller not of the link's node: refused, reason %u", reason);
     free(f);
+    /* a caller whose strings hold a unit separator or a NUL, which part its text: refused */
+    static const char* const bad_packages[2] = {"sh\x1fop", "sh\0op"};
+    for (int i = 0; i < 2; i++) {
+        g_caller_package = bad_packages[i];
+        g_caller_package_len = 5;
+        send_message(&p, "cnx://node-a/counter", "node-b", "sum", g_sig_sum, 1, 2, 79);
+        f = read_control(&p, &len);
+        CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text) ==
+              KQVM_FRAME_OK && reason == KQVM_REFUSED_UNREADABLE, "a caller holding %s: refused, reason %u",
+              i == 0 ? "U+001F" : "a NUL", reason);
+        free(f);
+    }
+    g_caller_package = NULL;
+    g_caller_package_len = 0;
     send_message(&p, "cnx://node-a/counter", "node-b", "nothing", g_sig_sum, 1, 3, 80);
     f = read_control(&p, &len);
     CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text) ==

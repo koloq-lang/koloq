@@ -179,10 +179,12 @@ principal, user, user namespace. `lang.actor` cuts it into the structure.
   actor else, by its identity when it is bound. The package and the namespace are what the program
   gave (`LINK_IDENTITY`), the node this one's. The actor's identity is read when the native is
   called: an actor unbound after sending is read without it.
-- A call from another node keeps the text its `MESSAGE` gave (`kqvm_actor_message_t.caller`,
-  copied into `kqvm_actor_t.msg_caller` when it runs), with `principal` replaced by the user the
-  link proved (`kqvm_link_peer_user`). A caller whose strings hold a U+001F or a NUL is refused
-  (`REFUSAL` reason 6).
+- A call from another node keeps the text its `MESSAGE` gave (`kqvm_actor_message_t.caller`, given
+  to `kqvm_actor_t.msg_caller` when it runs: no copy), with `principal` replaced by the user the
+  link proved (`kqvm_link_peer_user`). Two fields are proven: `node`, refused unless it is the
+  link's peer (`REFUSAL` reason 1), and `principal`. The others -- the kind (any of 1 to 5),
+  package, application, namespace, actor -- are what the sending node declares. A caller whose
+  strings hold a U+001F or a NUL is refused (reason 6).
 - A hook's message (`onBeforeMessage`, `onAfterMessage`; `kqvm_actor_message_t.is_hook`) leaves the
   caller of the message it runs within. Outside a message (the root's code), the program.
 
@@ -1249,7 +1251,7 @@ executable (`kqvm_bind_libraries`).
 ## 14.30 `net.link`
 
 Range `0x1D01`–`0x1D0E`, `src/native/link_natives.c`, over `src/core/link.c` (the links) and
-`src/core/remote.c` (the identities). Class `process` of the mask (`kqvm.md` 7.1); an isolated
+`src/core/rt_remote.c` (the identities). Class `process` of the mask (`kqvm.md` 7.1); an isolated
 copy refuses the whole family. Only in a node: `kqvm --host` with its identity (`--node`), or a
 participant, a program that gave itself one (`LINK_PARTICIPATE`); elsewhere `LINK_ADOPT`,
 `LINK_BIND`, `LINK_REMOTE` and `LINK_MOVED` refuse.

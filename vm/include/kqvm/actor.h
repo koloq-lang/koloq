@@ -131,6 +131,8 @@ typedef struct kqvm_actor_message {
     char* caller;
     /* a message a hook (onBeforeMessage, onAfterMessage) runs in: the caller stays its message's */
     uint8_t is_hook;
+    /* `caller` given to the actor that runs it (kqvm_actor_t.msg_caller) */
+    uint8_t caller_given;
 
     struct kqvm_actor_message* next; /* intrusive singly-linked FIFO */
 } kqvm_actor_message_t;
@@ -354,8 +356,9 @@ typedef struct kqvm_actor {
      * none): set and read under the lock of rt_remote.c (kqvm_remote_set_chain) */
     char* msg_chain;
     /* the caller of the in-flight message (lang.actor.call_origin): its sender (KQVM_ACTOR_NO_SENDER
-     * for the runtime), and the text a call from another node came with (malloc'd; NULL for a
-     * message of this process); a hook's message keeps those of the message it runs within */
+     * for the runtime), and the text a call from another node came with, which its message gave
+     * (malloc'd, owned here; NULL for a message of this process); a hook's message keeps those of the
+     * message it runs within */
     uint64_t msg_caller_sender;
     char* msg_caller;
     /* the in-flight message is a signal): the type that declares it and its rank (what the

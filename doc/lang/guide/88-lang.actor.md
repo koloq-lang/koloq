@@ -460,8 +460,8 @@ struct lang.actor.CallOrigin {
 }
 ```
 
-`call_origin()` says who the current message comes from, as the runtime established it: nobody
-makes it up or changes it. A message the program sends from its main code comes from the program
+`call_origin()` says who the current message comes from, as the runtime established it: the code of
+the program does not write it. A message the program sends from its main code comes from the program
 (`2`); one an actor sends, from that actor (`1`), with its URL when it is bound to one
 ([`net.link.bind`](141-net.link.md#1413-actors-by-their-identity)); a timer's firing, the news of a
 watch, `init` and `onStart` come from the runtime (`5`). In `onBeforeMessage` and
@@ -470,10 +470,13 @@ program. Its `package` and `namespace` are what the program gave once with
 [`net.link.identity`](141-net.link.md#1414-a-participant), empty before; its `node` is the node's
 or the participant's identity.
 
-A call from another node keeps the caller its node wrote, but `principal` is the user its link
-proved, never what the other node wrote: on a link between two programs of one machine, the user
-of the system the other runs as -- its number on POSIX, its SID on Windows --; under TLS, empty,
-since the certificate proves the node and no user. `signer`, `level`, `application`, `user` and
+A call from another node keeps the caller its node wrote. Two of its fields are **proven** by the
+link: `node`, which must be the link's peer, and `principal`, the user the link proved, never what
+the other node wrote -- on a link between two programs of one machine, the user of the system the
+other runs as (its number on POSIX, its SID on Windows); under TLS, empty, since the certificate
+proves the node and no user. The others -- `kind`, `package`, `application`, `namespace`,
+`actor_url` -- are what the other node **declares**: its runtime writes them, but this node cannot
+check them. A rule that trusts them trusts that node. `signer`, `level`, `application`, `user` and
 `user_namespace` are empty in this version.
 
 ```koloq

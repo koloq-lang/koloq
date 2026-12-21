@@ -178,13 +178,20 @@ static void kqvm_vm_actor_rebuild_transients(kqvm_cpu_t* cpu) {
 }
 
 /* The caller of the message the actor runs now (lang.actor.call_origin): its sender, and the text a
- * call from another node came with (copied; NULL for none). An allocation that fails leaves no text:
- * the caller is then read from the sender alone. */
-static void kqvm_vm_actor_set_caller(kqvm_actor_t* actor, uint64_t sender, const char* caller) {
+ * call from another node came with, which the message gives to the actor -- its handling outlives
+ * the message, freed once the scheduler ran it the first time. Its frame laid out again (after
+ * onBeforeMessage) finds the text given already and keeps it. NULL `msg`: none (a resume). */
+static void kqvm_vm_actor_set_caller(kqvm_actor_t* actor, uint64_t sender, kqvm_actor_message_t* msg) {
     actor->msg_caller_sender = sender;
-    if (actor->msg_caller == NULL && caller == NULL) return;   /* the common case */
-    free(actor->msg_caller);
-    actor->msg_caller = caller != NULL ? strdup(caller) : NULL;
+    if (msg != NULL && msg->caller != NULL) {
+        free(actor->msg_caller);
+        actor->msg_caller = msg->caller;
+        msg->caller = NULL;
+        msg->caller_given = 1;
+    } else if ((msg == NULL || !msg->caller_given) && actor->msg_caller != NULL) {
+        free(actor->msg_caller);
+        actor->msg_caller = NULL;
+    }
 }
 
 /* The resume of an actor made from an image in progress: its frames are laid already
@@ -236,7 +243,8 @@ void kqvm_vm_actor_setup_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor
     actor->msg_remote_link = msg->remote_link;
     actor->msg_remote_correlation = msg->remote_correlation;
     kqvm_remote_set_chain(actor, msg->chain);
-    if (!msg->is_hook) kqvm_vm_actor_set_caller(actor, msg->sender_id, msg->caller);
+    /* the message gives its caller to the actor: it is the actor's own (not const), the scheduler's */
+    if (!msg->is_hook) kqvm_vm_actor_set_caller(actor, msg->sender_id, (kqvm_actor_message_t*)msg);
     actor->msg_reply_slot_addr = 0;
     actor->msg_return_type = KQVM_TYPE_NONE;
     cpu->last_uncaught_exc_addr = 0;
