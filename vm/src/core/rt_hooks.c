@@ -132,6 +132,8 @@ static void kqvm_actor_hook_save(kqvm_actor_t* actor) {
 int kqvm_actor_hook_end(kqvm_actor_t* actor, uint64_t* out_exc) {
     kqvm_cpu_t* cpu = &actor->cpu;
     int ok = cpu->status == KQVM_STATUS_RUNNING;
+    /* lang.actor.stop reached the hook: its message ends where it stood, whatever state it had */
+    int terminated = cpu->status == KQVM_STATUS_TERMINATED;
     *out_exc = ok ? 0 : cpu->last_uncaught_exc_addr;
     uint64_t exc = actor->hook_wait.exc;
     if (actor->hook_wait.exc_slot >= 0) {
@@ -158,6 +160,9 @@ int kqvm_actor_hook_end(kqvm_actor_t* actor, uint64_t* out_exc) {
     actor->msg_is_lifecycle = actor->hook_wait.is_lifecycle;
     actor->msg_fn_name_idx = actor->hook_wait.fn_name_idx;
     actor->msg_fn_names = actor->hook_wait.fn_names;
+    if (terminated) {
+        cpu->status = KQVM_STATUS_TERMINATED;
+    }
     return ok;
 }
 
@@ -310,14 +315,14 @@ static void kqvm_actor_begin_message(kqvm_actor_registry_t* reg, kqvm_actor_t* a
             }
             if (ok) {
                 kqvm_vm_actor_enter_handler(actor, actor->hook_wait.handler_done);
-            } else {
+            } else if (actor->cpu.status != KQVM_STATUS_TERMINATED) {   /* stopped: abandoned as it runs */
                 actor->cpu.status = KQVM_STATUS_FAULTED;
                 actor->cpu.last_uncaught_exc_addr = exc;
             }
         }
         /* the deterministic mode's fault `kill` (determinism.h): the message fails as it starts,
          * as if its handler had raised -- onError, the caller's exception or supervision */
-        if (kqvm_det_faults_any() && actor->cpu.status != KQVM_STATUS_FAULTED && kqvm_det_fault(KQVM_DET_FAULT_KILL)) {
+        if (kqvm_det_faults_any() && actor->cpu.status == KQVM_STATUS_RUNNING && kqvm_det_fault(KQVM_DET_FAULT_KILL)) {
             static const char why[] = "killed by an injected fault";
             uint64_t exc = kqvm_cpu_new_exception(&actor->cpu, "koloq_actor_exception", why, sizeof why - 1);
             if (exc != 0) {

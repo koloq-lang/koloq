@@ -742,6 +742,13 @@ static void kqvm_actor_end_release(kqvm_actor_t* actor) {
 static void kqvm_actor_end_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor) {
     kqvm_cpu_t* cpu = &actor->cpu;
     for (;;) {
+        if (cpu->status == KQVM_STATUS_TERMINATED) {
+            /* lang.actor.stop reached the hook that just ran: the message ends where it stood,
+             * its caller gets the stop, not a reply */
+            kqvm_actor_clear_stop_interrupted(reg, actor);
+            kqvm_actor_abandon_message(reg, actor);
+            return;
+        }
         switch (actor->msg_end.step) {
         case KQVM_END_ON_ERROR:
             actor->msg_end.step = KQVM_END_ON_FAILURE;
@@ -840,6 +847,9 @@ static void kqvm_actor_drive_message(kqvm_actor_registry_t* reg, kqvm_actor_t* a
         }
         uint64_t hook_exc = 0;
         int hook_ok = kqvm_actor_hook_end(actor, &hook_exc);
+        if (cpu->status == KQVM_STATUS_TERMINATED) {
+            break;                            /* stopped while the hook ran: abandoned below */
+        }
         if (hook_step == KQVM_HOOK_STEP_END) {
             kqvm_actor_end_message(reg, actor);
             return;
