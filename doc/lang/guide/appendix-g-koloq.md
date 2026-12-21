@@ -1518,15 +1518,15 @@ class = "shop.Gateway"
 start = "boot"                       # or "on-demand", the default
 
 [relations]
-requires = ["shop.LocalCache", "cnx:shop.database", "ext:pgsql"]
-wants = ["cnx:shop.cache"]
+requires = ["shop.LocalCache", "kam:shop.database", "ext:pgsql"]
+wants = ["kam:shop.cache"]
 ready = "explicit"                   # or "start", the default
 ready_timeout = "8s"
 ```
 
 A target without a prefix (`shop.LocalCache`) must be an actor class of what was built, as
 must `[actor].class`; a cycle through the relations other than `wants` is refused, naming
-it. The services (`cnx:`) and external dependencies (`ext:`) go to the `.kqp`'s `[needs]`.
+it. The services (`kam:`) and external dependencies (`ext:`) go to the `.kqp`'s `[needs]`.
 
 **Where they go.** Every `koloq build` rebuilds `target/<profile>/runtime/<package>/`
 for each package of the graph that has descriptors — the root, each workspace member,
@@ -1898,7 +1898,7 @@ dependencies are already in your repository and are not copied.
 **`koloq doc [--deps] [--format html|md] [--private] [--target-dir <dir>]`** runs koloq-doc
 ([Appendix F](appendix-f-koloq-doc.md)) on each package's source directory and writes
 the result to `<target-dir>/doc/<package>/`, with an index page listing every package
-and its version -- and what its actors' descriptors need, `Needs: services cnx:…; external
+and its version -- and what its actors' descriptors need, `Needs: services kam:…; external
 ext:…` ([`runtime/`](#runtime-the-actors-descriptors)). In a workspace, every member is documented (or the one given with
 `-p`). `--deps` documents the packages of the resolved graph too, from their sources
 in the store, so the documentation matches the lock. `--format` is `html` by default. `--private` includes symbols
