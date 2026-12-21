@@ -441,6 +441,46 @@ lang.actor.refuse_arrivals(noisy, db, 5000) // noisy may not call db for 5 s
 The four functions are of the class `process` of a mask ([88.5](#885-limited-actors)): a
 limited actor cannot change the node's policy (`CapabilityException`).
 
+## 88.8 Who a Message Comes From
+
+```koloq no-check
+lang.actor.call_origin() -> struct lang.actor.CallOrigin
+struct lang.actor.CallOrigin {
+    kind : int32            // 1 actor, 2 program, 3 client, 4 operator, 5 runtime
+    package : string        // the package of the code that sent it
+    application : string    // its application, "<namespace>/<application>"
+    signer : string         // the signer of that package
+    level : string          // its level of trust
+    namespace : string      // the namespace of the sender
+    node : string           // the node it left from
+    actor_url : string      // the URL of the actor that sent it, when bound to one
+    principal : string      // the user a link proved
+    user : string           // the end user it acts for
+    user_namespace : string // that user's namespace
+}
+```
+
+`call_origin()` says who the current message comes from, as the runtime established it: nobody
+makes it up or changes it. A message the program sends from its main code comes from the program
+(`2`); one an actor sends, from that actor (`1`), with its URL when it is bound to one
+([`net.link.bind`](141-net.link.md#1413-actors-by-their-identity)); a timer's firing, the news of a
+watch, `init` and `onStart` come from the runtime (`5`). In `onBeforeMessage` and
+`onAfterMessage`, it is the caller of the message they run around; outside any message, the
+program. Its `package` and `namespace` are what the program gave once with
+[`net.link.identity`](141-net.link.md#1414-a-participant), empty before; its `node` is the node's
+or the participant's identity.
+
+A call from another node keeps the caller its node wrote, but `principal` is the user its link
+proved, never what the other node wrote: on a link between two programs of one machine, the user
+of the system the other runs as -- its number on POSIX, its SID on Windows --; under TLS, empty,
+since the certificate proves the node and no user. `signer`, `level`, `application`, `user` and
+`user_namespace` are empty in this version.
+
+```koloq
+val who : struct lang.actor.CallOrigin = lang.actor.call_origin()
+io.println("{who.kind} '{who.actor_url}'")   // prints 2 ''
+```
+
 ---
 
 ## Example Demonstrator

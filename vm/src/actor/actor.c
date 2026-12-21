@@ -170,6 +170,7 @@ void kqvm_actor_registry_destroy(kqvm_actor_registry_t* reg) {
         pal_free(actor->checkpoint);
         kqvm_call_context_release(actor->cpu.call_ctx);
         kqvm_cancel_token_release(actor->cpu.call_token);
+        free(actor->msg_caller);
         pal_free(actor->restart_times);
         for (uint32_t a = 0; actor->init_args != NULL && a < actor->init_arg_count; a++) {
             kqvm_value_transfer_drop(actor->init_args[a]);
@@ -325,6 +326,8 @@ kqvm_actor_t* kqvm_actor_spawn(kqvm_actor_registry_t* reg, const kqvm_rtti_table
     memset(actor, 0, sizeof(*actor));
     actor->epoch = 1;
     actor->msg_chain = NULL;
+    actor->msg_caller_sender = KQVM_ACTOR_NO_SENDER;
+    actor->msg_caller = NULL;
 
     if (!kqvm_mem_init_shared(&actor->mem, globals, heap_size, stack_size)) {
         pal_free(actor);
@@ -575,6 +578,7 @@ void kqvm_actor_destroy(kqvm_actor_registry_t* reg, kqvm_actor_t* actor) {
     kqvm_cancel_token_release(actor->cpu.call_token);
     pal_free(actor->restart_times);
     free(actor->msg_chain);
+    free(actor->msg_caller);
     for (uint32_t i = 0; actor->init_args != NULL && i < actor->init_arg_count; i++) {
         kqvm_value_transfer_drop(actor->init_args[i]);
     }
@@ -649,6 +653,8 @@ static kqvm_actor_message_t* kqvm_actor_message_new(uint64_t method_id, const kq
     msg->remote_correlation = 0;
     msg->deadline_ns = 0;
     msg->chain = NULL;
+    msg->caller = NULL;
+    msg->is_hook = 0;
     msg->next = NULL;
     return msg;
 }
@@ -719,11 +725,12 @@ int kqvm_actor_mailbox_post(kqvm_actor_t* actor, uint64_t method_id, const kqvm_
 int kqvm_actor_mailbox_post_remote_unscheduled(kqvm_actor_t* actor, uint64_t method_id, const kqvm_val_t* args,
                                               uint32_t arg_count, kqvm_actor_msg_kind_t kind, uint64_t link,
                                               uint64_t remote_correlation, uint64_t deadline_ns,
-                                              struct kqvm_cancel_token* token, char* chain) {
+                                              struct kqvm_cancel_token* token, char* chain, char* caller) {
     kqvm_actor_message_t* msg = kqvm_actor_message_new(method_id, args, arg_count, KQVM_ACTOR_NO_SENDER, kind, 0, 0, 0);
     if (msg == NULL) {
         kqvm_cancel_token_release(token);
         free(chain);
+        free(caller);
         return 0;
     }
     msg->remote_link = link;
@@ -731,6 +738,7 @@ int kqvm_actor_mailbox_post_remote_unscheduled(kqvm_actor_t* actor, uint64_t met
     msg->deadline_ns = deadline_ns;
     msg->token = token;   /* the message owns it now: its destruction gives it back */
     msg->chain = chain;
+    msg->caller = caller;
     pal_mutex_lock(actor->mailbox_mutex);
     kqvm_actor_mailbox_append_locked(actor, msg);
     pal_mutex_unlock(actor->mailbox_mutex);
@@ -963,6 +971,7 @@ void kqvm_actor_message_destroy(kqvm_actor_message_t* msg) {
     }
     pal_free(msg->image_fields);
     free(msg->chain);
+    free(msg->caller);
     kqvm_call_context_release(msg->ctx);
     kqvm_cancel_token_release(msg->token);
     pal_free(msg);

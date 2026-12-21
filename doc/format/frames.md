@@ -41,8 +41,8 @@ does not know is skipped by its length.
 the declaring type's canonical name `str`, the method's name `str`, its signature's hash (16
 bytes); the call's kind `u8` (1 without a reply, 2 `await`, 3 `async`); correlation `u64` (0
 exactly when there is no reply); the delay left in milliseconds `u64`, a duration; the wait
-chain, `u16` then as many URLs; the caller (its kind `u8`, 1 to 5, then nine `str`, as an image's
-message); the call id `str`; the call context (cancelled `u8`, its values `u8`, 8 at most, each
+chain, `u16` then as many URLs; the caller (its kind `u8`, 1 to 5, then ten `str`: package,
+application, signer, level, namespace, node, actor, principal, user, user namespace); the call id `str`; the call context (cancelled `u8`, its values `u8`, 8 at most, each
 a key and a value of 256 bytes at most); `traceparent`, `tracestate`; the call's age in
 milliseconds `u64`; the arguments' count `u32` (32 at most), their bytes' length `u32` and their
 bytes -- the records they reach (a count, then each record), then each argument's shape and value,
@@ -97,6 +97,15 @@ on which node, for which actor, and the caller raises `FrozenException` with it.
 version's addition: a reader of an earlier one refuses the `REFUSAL` as malformed, and its call
 waits for its delay. A `REPLY` whose frozen value finds no room on the caller's node raises the same
 there.
+
+**The caller.** A `MESSAGE` writes who sends it: the program (2) or the actor (1) by its URL when
+it is bound, the package and the namespace the program gave (`net.link.identity`), this node; the
+other strings empty -- `application` is empty while no application is deployed. The node that reads
+it refuses a caller whose node is not the link's peer (reason 1), and one whose strings hold a
+U+001F or a NUL (reason 6); it keeps the rest for `lang.actor.call_origin`, but its `principal` is
+the user the link proved, never what the sender wrote: on a link over local sockets the user of the
+system the peer runs as (its number on POSIX, its SID on Windows), empty under TLS, where the
+certificate proves the node and no user.
 
 **A failure without a writing.** An exception whose object has no writing comes back by its class
 and its text. This program then raises that class when it has it and the class descends from

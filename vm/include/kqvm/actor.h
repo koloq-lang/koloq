@@ -125,6 +125,12 @@ typedef struct kqvm_actor_message {
     /* the wait chain a call from another node came with (3.5 r. 20): its keys, each ended by '\n'
      * (malloc'd; NULL for none) */
     char* chain;
+    /* the caller a call from another node came with (lang.actor.call_origin): its kind, a digit, then
+     * the ten strings of the caller, each after a U+001F (malloc'd; NULL for a message of this
+     * process, whose caller is its sender) */
+    char* caller;
+    /* a message a hook (onBeforeMessage, onAfterMessage) runs in: the caller stays its message's */
+    uint8_t is_hook;
 
     struct kqvm_actor_message* next; /* intrusive singly-linked FIFO */
 } kqvm_actor_message_t;
@@ -347,6 +353,11 @@ typedef struct kqvm_actor {
     /* the wait chain of the in-flight message from another node, as it came (malloc'd; NULL for
      * none): set and read under the lock of rt_remote.c (kqvm_remote_set_chain) */
     char* msg_chain;
+    /* the caller of the in-flight message (lang.actor.call_origin): its sender (KQVM_ACTOR_NO_SENDER
+     * for the runtime), and the text a call from another node came with (malloc'd; NULL for a
+     * message of this process); a hook's message keeps those of the message it runs within */
+    uint64_t msg_caller_sender;
+    char* msg_caller;
     /* the in-flight message is a signal): the type that declares it and its rank (what the
      * debugger names); written with msg_expects_reply */
     int msg_is_signal;
@@ -1907,16 +1918,17 @@ int kqvm_actor_mailbox_post_and_schedule(struct kqvm_scheduler* sched, kqvm_acto
  * without a sender nor a correlation of this process, its reply going back by `link` under the
  * caller's `remote_correlation` (remote.h), not run past `deadline_ns` (monotonic; 0 for none) nor once
  * `token` is cancelled (a reference taken over; NULL for none), with the wait chain `chain` it came
- * with (taken over; NULL for none). 0 when an allocation fails (`token` released, `chain` freed). */
+ * with and its caller's text `caller` (kqvm_actor_message_t.caller), both taken over (NULL for none).
+ * 0 when an allocation fails (`token` released, `chain` and `caller` freed). */
 int kqvm_actor_mailbox_post_remote(struct kqvm_scheduler* sched, kqvm_actor_t* actor, uint64_t method_id,
                                   const kqvm_val_t* args, uint32_t arg_count, kqvm_actor_msg_kind_t kind, uint64_t link,
                                   uint64_t remote_correlation, uint64_t deadline_ns, struct kqvm_cancel_token* token,
-                                  char* chain);
+                                  char* chain, char* caller);
 /* The same, not scheduled: the caller holds the scheduler's lock, or there is none. */
 int kqvm_actor_mailbox_post_remote_unscheduled(kqvm_actor_t* actor, uint64_t method_id, const kqvm_val_t* args,
                                               uint32_t arg_count, kqvm_actor_msg_kind_t kind, uint64_t link,
                                               uint64_t remote_correlation, uint64_t deadline_ns,
-                                              struct kqvm_cancel_token* token, char* chain);
+                                              struct kqvm_cancel_token* token, char* chain, char* caller);
 
 /* Posts a message as kqvm_actor_mailbox_post does, with what an image's record of it holds: its
  * first arrival (ms since the epoch, 0 when not noted) and the bytes of its record from its

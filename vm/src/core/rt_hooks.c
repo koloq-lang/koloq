@@ -141,6 +141,7 @@ static int kqvm_actor_run_hook_sync(kqvm_actor_registry_t* reg, kqvm_actor_t* ac
     msg.correlation_id = 0;
     msg.timer_name_idx = 0;
     msg.is_lifecycle = 1;
+    msg.is_hook = 1;   /* its caller stays the one of the message it runs within */
     msg.is_signal = 0;
     msg.signal_type = 0;
     msg.signal_rank = 0;

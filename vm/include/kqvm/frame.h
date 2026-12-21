@@ -103,7 +103,7 @@ kqvm_frame_status_t kqvm_frame_head(const uint8_t* buf, size_t len, uint32_t max
 
 typedef struct {
     uint8_t kind;               /* the values of mesh.CallerKind, 1 to 5 */
-    kqvm_frame_str_t package, signer, level, namespace_, node, actor, principal, user, user_namespace;
+    kqvm_frame_str_t package, application, signer, level, namespace_, node, actor, principal, user, user_namespace;
 } kqvm_frame_caller_t;
 
 typedef struct {

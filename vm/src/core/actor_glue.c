@@ -177,6 +177,16 @@ static void kqvm_vm_actor_rebuild_transients(kqvm_cpu_t* cpu) {
     }
 }
 
+/* The caller of the message the actor runs now (lang.actor.call_origin): its sender, and the text a
+ * call from another node came with (copied; NULL for none). An allocation that fails leaves no text:
+ * the caller is then read from the sender alone. */
+static void kqvm_vm_actor_set_caller(kqvm_actor_t* actor, uint64_t sender, const char* caller) {
+    actor->msg_caller_sender = sender;
+    if (actor->msg_caller == NULL && caller == NULL) return;   /* the common case */
+    free(actor->msg_caller);
+    actor->msg_caller = caller != NULL ? strdup(caller) : NULL;
+}
+
 /* The resume of an actor made from an image in progress: its frames are laid already
  * (kqvm_vm_lay_frames); the message they run is the one the image held, owing its caller the
  * reply the image says. Its call wait runs again, without onBeforeAwait, and no hook runs around
@@ -200,6 +210,7 @@ static void kqvm_vm_actor_setup_resume(kqvm_actor_t* actor) {
     actor->msg_remote_correlation = 0;
     kqvm_remote_set_chain(actor, NULL);
     cpu->current_sender = cpu->resume_sender;
+    kqvm_vm_actor_set_caller(actor, cpu->resume_sender, NULL);
     actor->msg_fn_name_idx = handler->name_idx;
     actor->msg_fn_names = handler->module != NULL ? handler->module->rtti : NULL;
     actor->msg_return_type = actor->msg_expects_reply ? handler->return_type : KQVM_TYPE_NONE;
@@ -225,6 +236,7 @@ void kqvm_vm_actor_setup_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor
     actor->msg_remote_link = msg->remote_link;
     actor->msg_remote_correlation = msg->remote_correlation;
     kqvm_remote_set_chain(actor, msg->chain);
+    if (!msg->is_hook) kqvm_vm_actor_set_caller(actor, msg->sender_id, msg->caller);
     actor->msg_reply_slot_addr = 0;
     actor->msg_return_type = KQVM_TYPE_NONE;
     cpu->last_uncaught_exc_addr = 0;

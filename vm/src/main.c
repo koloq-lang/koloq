@@ -430,7 +430,7 @@ static int kqvm_run(int argc, char** argv) {
         }
         if (strcmp(argv[i], "--node") == 0 && i + 1 < argc) {
             /* the node's identity, which its links' handshakes give (net.link) */
-            if (argv[i + 1][0] == '\0' || strlen(argv[i + 1]) > KQVM_LINK_NODE_MAX) {
+            if (argv[i + 1][0] == '\0' || strlen(argv[i + 1]) > KQVM_LINK_NODE_MAX || strchr(argv[i + 1], 0x1F) != NULL) {
                 fprintf(stderr, "kqvm: invalid --node value\n");
                 return 1;
             }

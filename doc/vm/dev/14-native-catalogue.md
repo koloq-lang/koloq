@@ -43,7 +43,7 @@
 0x0801–0x0802  random
 0x0901–0x0907  os
 0x0A01–0x0A1D  fs  (of which 0x0A13–0x0A16: fs.watch)
-0x1D01–0x1D0D  net.link
+0x1D01–0x1D0E  net.link
 0x1F01–0x1F02  lang.vm
 0x2001–0x200A  metrics, metrics.health
 ```
@@ -165,6 +165,26 @@ the compiler emits them for `self.stop()` and for
   registry or without a timer manager, it faults. Timers without an initial delay go
   through the instructions `actor_schedule_timer` (`ATIMER`) and `actor_schedule_once`
   (`AONCE`) ([15.15](15-actors.md#1515-timers)).
+
+**The caller of a message**, `0x0537` `ACTOR_MESSAGE_CALLER` (`lang.actor.call_origin`), a `case`
+of `src/core/rt_natives.c`: `() -> string`, the kind of the caller (a digit, `1` actor, `2`
+program, `5` runtime here; `3` and `4` come from another node) then its ten strings, each after a
+U+001F, in the order of `CallOrigin`: package, application, signer, level, namespace, node, actor,
+principal, user, user namespace. `lang.actor` cuts it into the structure.
+
+- A message of this process keeps no text: the actor keeps its sender
+  (`kqvm_actor_t.msg_caller_sender`, set by `kqvm_vm_actor_setup_message`), and the native makes the
+  caller from it (`kqvm_remote_caller_of`, `src/core/rt_remote.c`) -- the runtime for a message
+  without a sender (a timer, a watch's news, a lifecycle message), the program for the root's, an
+  actor else, by its identity when it is bound. The package and the namespace are what the program
+  gave (`LINK_IDENTITY`), the node this one's. The actor's identity is read when the native is
+  called: an actor unbound after sending is read without it.
+- A call from another node keeps the text its `MESSAGE` gave (`kqvm_actor_message_t.caller`,
+  copied into `kqvm_actor_t.msg_caller` when it runs), with `principal` replaced by the user the
+  link proved (`kqvm_link_peer_user`). A caller whose strings hold a U+001F or a NUL is refused
+  (`REFUSAL` reason 6).
+- A hook's message (`onBeforeMessage`, `onAfterMessage`; `kqvm_actor_message_t.is_hook`) leaves the
+  caller of the message it runs within. Outside a message (the root's code), the program.
 
 ## 14.3 `root`: the language runtime
 
@@ -1228,7 +1248,7 @@ executable (`kqvm_bind_libraries`).
 
 ## 14.30 `net.link`
 
-Range `0x1D01`–`0x1D0D`, `src/native/link_natives.c`, over `src/core/link.c` (the links) and
+Range `0x1D01`–`0x1D0E`, `src/native/link_natives.c`, over `src/core/link.c` (the links) and
 `src/core/remote.c` (the identities). Class `process` of the mask (`kqvm.md` 7.1); an isolated
 copy refuses the whole family. Only in a node: `kqvm --host` with its identity (`--node`), or a
 participant, a program that gave itself one (`LINK_PARTICIPATE`); elsewhere `LINK_ADOPT`,
@@ -1248,7 +1268,8 @@ participant, a program that gave itself one (`LINK_PARTICIPATE`); elsewhere `LIN
 | `0x1D0A` | `LINK_UNBIND` | `(url) -> bool`: whether an actor was bound to it |
 | `0x1D0B` | `LINK_REMOTE` | `<I>(h, url, epoch, probe) -> I`: a reference typed by the contract `I`, the actor bound here or its proxy; throws `LinkException` |
 | `0x1D0C` | `LINK_MOVED` | `(url, node) -> int32`: `0` noted; `1` not a node; `3` the identity empty or too long; `5` out of memory; `7` the node empty or too long; `8` the node is this one |
-| `0x1D0D` | `LINK_PARTICIPATE` | `(name) -> int32`: `0` the program holds links under `name` from now on; `1` a participant already; `2` `--node` gave it another identity; `3` the name empty, holding a NUL or longer than 255 bytes |
+| `0x1D0D` | `LINK_PARTICIPATE` | `(name) -> int32`: `0` the program holds links under `name` from now on; `1` a participant already; `2` `--node` gave it another identity; `3` the name empty, holding a NUL or a U+001F, or longer than 255 bytes |
+| `0x1D0E` | `LINK_IDENTITY` | `(package, namespace) -> int32`: what this program writes as the package and the namespace of its messages' caller, once; `0` given; `1` given already; `3` a part longer than 255 bytes, or holding a NUL or a U+001F |
 
 - `LINK_PARTICIPATE` claims the state by a compare-and-swap (`kqvm_link_participate`,
   `src/core/link.c`): two actors that call it at once, one wins, the other is told `1`. The

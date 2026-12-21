@@ -663,7 +663,7 @@ static uint64_t test_coming_in(kqvm_actor_registry_t* reg) {
     kqvm_actor_t* actor = kqvm_actor_lookup(reg, counter);
     uint64_t expired = kqvm_remote_expired_dropped();
     CHECK(actor != NULL && kqvm_actor_mailbox_post_remote(kqvm_actor_dispatch_scheduler(reg, actor), actor, k[2].v.u,
-                                                         NULL, 0, KQVM_ACTOR_MSG_WAIT, link, 93, 1, NULL, NULL),
+                                                         NULL, 0, KQVM_ACTOR_MSG_WAIT, link, 93, 1, NULL, NULL, NULL),
           "a call whose delay ended before it runs");
     for (int i = 0; i < 200 && kqvm_remote_expired_dropped() == expired; i++) usleep(10000);
     CHECK(kqvm_remote_expired_dropped() == expired + 1, "not run, counted");

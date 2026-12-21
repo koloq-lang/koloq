@@ -9,6 +9,19 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A message keeps its caller, and an actor reads it: `lang.actor.call_origin()`**. It says who
+  the current message comes from -- the program, an actor (by its URL when it is bound), or the
+  runtime for a timer, the news of a watch, `init` and `onStart` --, from which node, and the
+  package and namespace the program gave once with the new `net.link.identity(package,
+  namespace)`. A call from another node keeps the caller its node wrote, except `principal`: the
+  user its link proved (the user of the system the peer runs as, over local sockets; nobody
+  under TLS). Guide chapters 88.8 and 141.4.
+- **Links: nodes of this build and of the release candidates b35 and b37 no longer understand
+  each other.** The caller a `MESSAGE` frame carries gains its `application`, right after its
+  package; the protocol stays 1.0, since nothing before Koloq 1.0 keeps an older reader. Update
+  every node of a mesh together.
+- **`net.link.participate(name)`**: an ordinary program, run without `--host`, holds links under
+  the identity `name` as a node does (guide chapter 141.4).
 - **A node's identity over TLS is the one its certificate proves**: `net.link.adopt` refuses
   a peer whose certificate does not name the node it announces, as Actor Mesh writes a node's
   identity -- a subject alternative name URI `spiffe://<domain>/node/<node>`, in the domain of

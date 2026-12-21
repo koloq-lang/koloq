@@ -232,6 +232,7 @@ void kqvm_frame_write_message(kqvm_frame_buf_t* b, const kqvm_frame_message_t* m
     const kqvm_frame_caller_t* c = &m->caller;
     put_u8(b, c->kind);
     put_fstr(b, c->package);
+    put_fstr(b, c->application);
     put_fstr(b, c->signer);
     put_fstr(b, c->level);
     put_fstr(b, c->namespace_);
@@ -287,6 +288,7 @@ kqvm_frame_status_t kqvm_frame_read_message(const uint8_t* body, size_t body_len
     kqvm_frame_caller_t* c = &m->caller;
     c->kind = (uint8_t)get_le(&r, 1);
     c->package = get_str(&r);
+    c->application = get_str(&r);
     c->signer = get_str(&r);
     c->level = get_str(&r);
     c->namespace_ = get_str(&r);

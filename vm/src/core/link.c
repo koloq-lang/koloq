@@ -69,6 +69,9 @@ typedef struct kqvm_link_in {
 typedef struct kqvm_link {
     uint64_t handle;
     char peer[KQVM_LINK_NODE_MAX + 1];
+    /* the user of the system the peer runs as, proven on both lanes of a local link; empty under
+     * TLS, where the certificate proves the node and no user */
+    char peer_user[KQVM_LINK_USER_MAX + 1];
     uint8_t id[KQVM_LINK_ID_SIZE];
     uint32_t peer_max_frame;
     kqvm_link_lane_t lanes[2];    /* [0] control, [1] data */
@@ -157,7 +160,7 @@ static int kqvm_link_claim(long* p) {
 
 int kqvm_link_participate(const char* name) {
     size_t n = name != NULL ? strlen(name) : 0;
-    if (n == 0 || n > KQVM_LINK_NODE_MAX) return KQVM_LINK_PARTICIPATE_INVALID;
+    if (n == 0 || n > KQVM_LINK_NODE_MAX || strchr(name, 0x1F) != NULL) return KQVM_LINK_PARTICIPATE_INVALID;
     if (!KQVM_LINK_CLAIM(&g_participant)) return KQVM_LINK_PARTICIPATE_AGAIN;
     /* claimed: no other call writes the identity now, and only `--node` wrote it before */
     if (g_node[0] != '\0' && strcmp(g_node, name) != 0) {
@@ -172,6 +175,39 @@ int kqvm_link_participate(const char* name) {
 
 int kqvm_link_is_participant(void) {
     return KQVM_LINK_STATE(&g_participant) == 2;
+}
+
+/* What this program writes as the package and the namespace of the messages it sends: given once,
+ * claimed and published as a participant is. */
+#if defined(_MSC_VER)
+static volatile long g_identity = 0;
+#else
+static long g_identity = 0;
+#endif
+static char g_package[KQVM_LINK_NAME_MAX + 1];
+static char g_namespace[KQVM_LINK_NAME_MAX + 1];
+
+/* Whether `s` may be a part of a caller: KQVM_LINK_NAME_MAX bytes at most, without a unit separator
+ * (U+001F), which parts a caller's text (lang.actor.call_origin). */
+static int caller_part_ok(const char* s) {
+    return s != NULL && strlen(s) <= KQVM_LINK_NAME_MAX && strchr(s, 0x1F) == NULL;
+}
+
+int kqvm_link_set_identity(const char* package, const char* namespace_) {
+    if (!caller_part_ok(package) || !caller_part_ok(namespace_)) return KQVM_LINK_PARTICIPATE_INVALID;
+    if (!KQVM_LINK_CLAIM(&g_identity)) return KQVM_LINK_PARTICIPATE_AGAIN;
+    snprintf(g_package, sizeof g_package, "%s", package);
+    snprintf(g_namespace, sizeof g_namespace, "%s", namespace_);
+    KQVM_LINK_PUBLISH(&g_identity);
+    return KQVM_LINK_PARTICIPATE_OK;
+}
+
+const char* kqvm_link_package(void) {
+    return KQVM_LINK_STATE(&g_identity) == 2 ? g_package : "";
+}
+
+const char* kqvm_link_namespace(void) {
+    return KQVM_LINK_STATE(&g_identity) == 2 ? g_namespace : "";
 }
 
 static void links_init(void) {
@@ -817,7 +853,7 @@ static int same_peer(kqvm_link_t* l, char* why, size_t cap) {
         }
         return 1;
     }
-    char ua[128], ub[128];
+    char ua[KQVM_LINK_USER_MAX + 1], ub[KQVM_LINK_USER_MAX + 1];
     int64_t pa = -1, pb = -1;
     if (!pal_socket_peer_identity(c->fd, ua, sizeof ua, &pa) || !pal_socket_peer_identity(d->fd, ub, sizeof ub, &pb)) {
         snprintf(why, cap, "the system does not say who the peer is (not a local socket)");
@@ -827,6 +863,7 @@ static int same_peer(kqvm_link_t* l, char* why, size_t cap) {
         snprintf(why, cap, "the two lanes come from two users");
         return 0;
     }
+    snprintf(l->peer_user, sizeof l->peer_user, "%s", ua);
     return 1;
 }
 
@@ -1121,6 +1158,13 @@ int kqvm_link_peer(uint64_t link, char* peer, size_t cap) {
     kqvm_link_t* l = link_at(link);
     if (l == NULL) return 0;
     snprintf(peer, cap, "%s", l->peer);
+    return 1;
+}
+
+int kqvm_link_peer_user(uint64_t link, char* user, size_t cap) {
+    kqvm_link_t* l = link_at(link);
+    if (l == NULL) return 0;
+    snprintf(user, cap, "%s", l->peer_user);
     return 1;
 }
 

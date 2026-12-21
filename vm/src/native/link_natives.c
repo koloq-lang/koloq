@@ -1,6 +1,6 @@
 /* Copyright (c) 2026 Koloq contributors
  * SPDX-License-Identifier: MIT OR Apache-2.0 */
-/* `net.link` (13 ids, 0x1D01-0x1D0D): a link to another node given its two connections
+/* `net.link` (14 ids, 0x1D01-0x1D0E): a link to another node given its two connections
  * (link.h); an actor of this node bound to its identity, and a reference to an actor by its
  * identity (remote.h). `adopt` takes the connections out of `net.socket`'s or `net.tls`'s table
  * -- they are the link's from then on, refused or not -- and makes the handshake on a background
@@ -39,6 +39,7 @@
 #define KQVM_NATIVE_ID_LINK_REMOTE  0x1D0Bu
 #define KQVM_NATIVE_ID_LINK_MOVED   0x1D0Cu
 #define KQVM_NATIVE_ID_LINK_PARTICIPATE 0x1D0Du
+#define KQVM_NATIVE_ID_LINK_IDENTITY 0x1D0Eu
 
 static void kqvm_link_read_text(kqvm_cpu_t* cpu, uint64_t str_addr, char* out, size_t cap) {
     uint32_t len = 0;
@@ -325,7 +326,8 @@ static int kqvm_native_link_remote(kqvm_cpu_t* cpu) {
 
 /* link_participate(name : string) -> int32: KQVM_LINK_PARTICIPATE_* -- 0 the program holds links
  * under `name` from now on; 1 it is a participant already; 2 `kqvm --node` gave it another
- * identity; 3 the name is empty, holds a NUL or is longer than an identity may be. */
+ * identity; 3 the name is empty, holds a NUL or a U+001F (which parts a caller), or is longer than an
+ * identity may be. */
 static int kqvm_native_link_participate(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t name_v = kqvm_native_read_stack(cpu, 0, &d0);
@@ -333,12 +335,41 @@ static int kqvm_native_link_participate(kqvm_cpu_t* cpu) {
     const uint8_t* bytes = kqvm_string_bytes(cpu->mem, name_v.as.u64, &len);
     char name[KQVM_LINK_NODE_MAX + 1];
     int64_t result = KQVM_LINK_PARTICIPATE_INVALID;
-    if (bytes != NULL && len > 0 && len <= KQVM_LINK_NODE_MAX && memchr(bytes, 0, len) == NULL) {
+    if (bytes != NULL && len > 0 && len <= KQVM_LINK_NODE_MAX && memchr(bytes, 0, len) == NULL &&
+        memchr(bytes, 0x1F, len) == NULL) {
         memcpy(name, bytes, len);
         name[len] = '\0';
         result = kqvm_link_participate(name);
     }
     kqvm_native_write_stack(cpu, d0, kqvm_val_i64(KQVM_TYPE_INT32, result));
+    return 1;
+}
+
+/* A string argument copied into `out` (`cap` bytes); 0 when it is longer than `cap` - 1 or holds a NUL. */
+static int kqvm_link_read_part(kqvm_cpu_t* cpu, uint64_t str_addr, char* out, size_t cap) {
+    uint32_t len = 0;
+    const uint8_t* bytes = kqvm_string_bytes(cpu->mem, str_addr, &len);
+    if (bytes == NULL) len = 0;
+    if ((size_t)len >= cap || (len > 0 && memchr(bytes, 0, len) != NULL)) return 0;
+    if (len > 0) memcpy(out, bytes, len);
+    out[len] = '\0';
+    return 1;
+}
+
+/* link_identity(package : string, namespace : string) -> int32: what this program writes as the
+ * package and the namespace of its messages' caller (kqvm_link_set_identity) -- 0 given; 1 given
+ * already; 3 a part longer than 255 bytes, or holding a NUL or a U+001F. */
+static int kqvm_native_link_identity(kqvm_cpu_t* cpu) {
+    size_t d0, d1;
+    kqvm_val_t package_v = kqvm_native_read_stack(cpu, 0, &d0);
+    kqvm_val_t namespace_v = kqvm_native_read_stack(cpu, d0, &d1);
+    char package[KQVM_LINK_NAME_MAX + 1], namespace_[KQVM_LINK_NAME_MAX + 1];
+    int64_t result = KQVM_LINK_PARTICIPATE_INVALID;
+    if (kqvm_link_read_part(cpu, package_v.as.u64, package, sizeof package) &&
+        kqvm_link_read_part(cpu, namespace_v.as.u64, namespace_, sizeof namespace_)) {
+        result = kqvm_link_set_identity(package, namespace_);
+    }
+    kqvm_native_write_stack(cpu, d0 + d1, kqvm_val_i64(KQVM_TYPE_INT32, result));
     return 1;
 }
 
@@ -357,6 +388,7 @@ int kqvm_native_dispatch_link(kqvm_cpu_t* cpu, uint32_t native_id) {
         case KQVM_NATIVE_ID_LINK_REMOTE: return kqvm_native_link_remote(cpu);
         case KQVM_NATIVE_ID_LINK_MOVED: return kqvm_native_link_moved(cpu);
         case KQVM_NATIVE_ID_LINK_PARTICIPATE: return kqvm_native_link_participate(cpu);
+        case KQVM_NATIVE_ID_LINK_IDENTITY: return kqvm_native_link_identity(cpu);
         default: break;
     }
     cpu->fault_opcode = KQVM_OP_CALLN;
