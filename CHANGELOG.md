@@ -9,6 +9,17 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **An actor that fails and is not restarted closes what it held**: a connection, a TLS
+  session, a file or a child process its objects held without closing it is closed as soon
+  as the actor fails with nobody to take the failure (no caller waiting, no supervision, or
+  past its restart budget), as for an actor that stops; it used to stay open until the
+  program ended, one descriptor lost for every failed actor of a long-running server. Two
+  changes follow, the actor being now stopped: a message sent to it afterwards fails with
+  `ActorStoppedException` instead of `ActorException` (it extends `ActorException`: a
+  `catch (e : ActorException)` still takes it), and a group restart of its siblings
+  (`one-for-all`, `rest-for-one`) no longer brings it back. The program still ends with
+  exit status 1 and `fatal actor error`. An object a running actor merely forgets is
+  closed at the next collection of its heap, as before: close it with `close()` or `using`.
 - **An actor that moved to another node is followed**: `net.link.moved(url, node)` tells a node
   that the actor of `url` is on `node` now. A message for it is answered `NOT-HERE` naming that
   node, and the caller's reference goes there by its link and sends the message again: the call

@@ -192,6 +192,23 @@ actor class Job extends Actor {
 }
 ```
 
+When an actor stops, its heap is given back at once: a connection, a TLS session, a file
+or a child process that its objects still hold without having closed it is closed then,
+while the program goes on. The same holds for an actor that fails and is not restarted
+([44](44-supervision-pools.md)). An actor that goes on and simply forgets such an object
+closes it only at the next collection of its heap, which comes late for an actor that
+allocates little. Close what you open at a known point, with `close()` or `using` (a method
+of an actor class, shown alone):
+
+```koloq no-check
+fn log(line : string) {
+    // closed when the block ends, even on an exception
+    using (f = io.file.open(self.path, enum io.file.FileMode.APPEND)) {
+        _ = f.write(line)
+    }
+}
+```
+
 An actor with a periodic timer keeps the program alive: stopping it (or cancelling the
 timer) is what lets the program end. At the end of the program, every actor still alive
 runs `onStop()`.

@@ -30,7 +30,6 @@ stateDiagram-v2
     state "Running" as Running
     state "Blocked" as Blocked
     state "Restarting" as Restarting
-    state "Faulted" as Faulted
     state "Stopping" as Stopping
     state "Stopped" as Stopped
     [*] --> Idle: actor_spawn
@@ -43,8 +42,7 @@ stateDiagram-v2
     Running --> Idle: fault with a waiter, failure delivered
     Running --> Restarting: fault without a waiter, supervised, budget left
     Restarting --> Queued: new instance, hooks posted
-    Running --> Faulted: fault without a waiter, unsupervised or budget exhausted
-    Faulted --> Faulted: each message fails its correlation
+    Running --> Stopped: fault without a waiter, unsupervised or budget exhausted (no onStop, heap given back)
     Running --> Stopping: the handler called self.stop()
     Stopping --> Stopped: onStop run
     Running --> Stopped: self.stop() without onStop
@@ -58,7 +56,7 @@ stateDiagram-v2
 | Idle | `state = RUNNABLE`, no `sched_*` flag |
 | Queued / running | `sched_queued` / `sched_running` |
 | Blocked | status `YIELDED`, `sched_blocked` |
-| Faulted | status `FAULTED`; the worker skips its messages (`kqvm_actor_fail_skipped_message`) |
+| (faulted) | status `FAULTED` only while the failure of its message is handled (`onError`, then supervision): the actor then restarts or stops, never stays faulted |
 | Restarting | `state = RESTARTING`, `sched_running` held by the restart (16.4) |
 | Stopping | `stop_requested >= 2`; only `onStop` still runs |
 | Stopped | `state = STOPPED` |
@@ -102,7 +100,7 @@ flowchart TB
     W -->|no| SUP["kqvm_actor_supervise_crash"]
     SUP --> S{"supervised, policy ≠ never<br/>and budget left?"}
     S -->|yes| RS["restart<br/>(immediate or delayed)"]
-    S -->|no| FAT["fatal error recorded;<br/>the actor stays FAULTED"]
+    S -->|no| FAT["fatal error recorded (outside a host);<br/>the actor stopped, its heap given back"]
 ```
 
 Two rules follow:
@@ -143,6 +141,17 @@ records a fatal error: `kqvm_actor_registry_record_fatal` writes `fatal_error`,
 crash wins**; the following ones change nothing. The reason has the form
 `opcode 0xNN fault (unsupervised)`, `opcode 0xNN fault (restart policy never)` or
 `opcode 0xNN fault (restart budget exhausted)`.
+
+The actor is then stopped as under `--host` (§1 of the `kqvm` specification), the fatal
+error aside: `kqvm_actor_gone(FAILED)` tells its watchers once, `stop_marked` keeps
+`[restart] policy = "always"` and a group restart from bringing it back, `stop_requested = 3`
+stops it without `onStop` (`kqvm_actor_finish_stop`, then `kqvm_actor_terminate`, which
+fails what waits in its mailbox with `ActorStoppedException`), and its heap is given back
+(`kqvm_actor_release_if_stopped`, or the worker that owns it under a concurrent scheduler).
+`kqvm_mem_destroy` runs the heap's native finalizers (`kqvm_gc_final_all`): the sockets,
+files, TLS sessions and child processes its objects still owned are released while the
+program goes on. Left `FAULTED`, a long-running program kept the whole heap of every actor
+that crashed, its descriptors included, until it ended.
 
 `main.c` reads this flag once all threads have stopped (including those of the named
 pools, stopped by `kqvm_actor_registry_destroy`). If the root ended with `HALT`, the exit
@@ -551,7 +560,7 @@ this name, and the last one created keeps it.
 
 | Test | Covers |
 |---|---|
-| `tests/test_vm_actors_supervision.c` | `onError` on the crashed instance, restart of a supervised actor (state back to the `init` arguments, `init` → `onRestart` → `onStart`), budget, unsupervised actor left `FAULTED`; `.actor` descriptor read at spawn (`KOLOQ_RUNTIME_DIR`): supervision, `[actor].name`, `[actor].pool` |
+| `tests/test_vm_actors_supervision.c` | `onError` on the crashed instance, restart of a supervised actor (state back to the `init` arguments, `init` → `onRestart` → `onStart`), budget, unsupervised actor stopped and its heap given back; `.actor` descriptor read at spawn (`KOLOQ_RUNTIME_DIR`): supervision, `[actor].name`, `[actor].pool` |
 | `tests/test_vm_actors_hooks.c` | `onBeforeMessage`/`onAfterMessage` |
 | `tests/vm/lang/programs/*actor*.kq` | end to end: crash of a target, wait cycles, `self.stop()`, timers, message hooks, pools |
 

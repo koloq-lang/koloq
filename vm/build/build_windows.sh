@@ -14,7 +14,9 @@
 #      them, koloq-launcher.exe (the trampoline the tools step copies under each
 #      tool's name), and koloq-dap.exe -- the adapter `koloq-dbg --vm c99` spawns,
 #      the trampoline again, running `kqvm-dbg --dap-server`.
-#   3. Installs unicode_names.dat into KOLOQ_STD_LIB, as build.sh does.
+#   3. Copies the same programs and DLLs into vm/bin, where the test scripts run the tree's
+#      VM (vm/bin/kqvm), as the Makefile leaves it under macOS and Linux.
+#   4. Installs unicode_names.dat into KOLOQ_STD_LIB, as build.sh does.
 #
 # vcpkg: $KOLOQ_VCPKG_ROOT, else the `vcpkg` directory beside Koloq. OpenSSL must
 # have been installed with this repository's overlay -- see doc/BUILDING.md §1.
@@ -54,6 +56,13 @@ for file in "$BUILD_DIR/kqvm.exe" "$BUILD_DIR/kqvm-dbg.exe" "$BUILD_DIR/kqvm-pro
     win_install "$file" "$KOLOQ_STD_BIN/$(basename "$file")"
 done
 echo "    -> Output: $KOLOQ_STD_BIN/kqvm.exe, kqvm-dbg.exe, kqvm-prof.exe, koloq-launcher.exe, kqvm-confine.exe, $(cd "$BUILD_DIR" && ls *.dll | tr '\n' ' ')"
+
+# The tree's own copy: the test scripts run vm/bin/kqvm, as under macOS and Linux.
+mkdir -p "$IMPL_C99/bin"
+for file in "$BUILD_DIR/kqvm.exe" "$BUILD_DIR/kqvm-dbg.exe" "$BUILD_DIR/kqvm-prof.exe" "$BUILD_DIR/koloq-launcher.exe" "$BUILD_DIR/kqvm-confine.exe" "$BUILD_DIR"/*.dll; do
+    win_install "$file" "$IMPL_C99/bin/$(basename "$file")"
+done
+echo "    -> Output: $IMPL_C99/bin (the tree's VM, for the tests)"
 
 # The adapter `koloq-dbg --vm c99` spawns: the trampoline, running kqvm-dbg as a DAP server.
 # A bash launcher from an earlier install goes FIRST: Git Bash's rm silently adds
