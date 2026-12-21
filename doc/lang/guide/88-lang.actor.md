@@ -352,6 +352,7 @@ lang.actor.context_get(key: string, default: string) -> string
 lang.actor.context_has(key: string) -> bool
 lang.actor.cancel<T>(f: future<T>) -> bool               // false: the reply had already come
 lang.actor.cancelled() -> bool                           // the current call was cancelled
+lang.actor.remaining_ms() -> int64                       // ms before its deadline; -1: none
 class lang.actor.ContextException                        // a value context_set refuses
 class CancelledException extends ActorException           // in root
 ```
@@ -370,6 +371,13 @@ call still waits in its callee's mailbox, it never runs. If it runs, it is not i
 sees the cancellation at its next `await` (which raises `CancelledException`) and through
 `cancelled()`, and so do the calls it made. Once the reply came, `cancel` does nothing and
 answers `false`.
+
+`remaining_ms()` gives the milliseconds left before the **deadline** of the current call,
+rounded down: `0` once it has passed, `-1` when the call has none. A call that comes from
+another node brings one, the time limit of the `await` that sent it, and the calls its message
+makes inherit it: no wait of theirs lasts past it ([spec 11.8](../spec/11-actors.md) rule 2).
+A call of one node, a message sent without waiting for its reply and the program itself have
+none. A long message reads it to do less, or to give up, before its caller stops waiting.
 
 ```koloq no-check
 actor class Search extends Actor {

@@ -32,12 +32,22 @@ typedef struct {
 /* What a TLS lane needs, given by net.tls. `read` and `write` return a byte count, 0 at the end
  * of the stream, -1 on a failure, -2 when nothing could be done without waiting (the socket is
  * non-blocking under TLS). `pending` is the count of bytes already decrypted. `peer` writes the
- * SHA-256 of the peer's certificate (0 when it showed none). */
+ * SHA-256 of the peer's certificate (0 when it showed none). `peer_node` says whether the peer's
+ * certificate names `node` as Actor Mesh writes a node's identity in it (7.6 r. 18): a SAN URI
+ * `spiffe://<domain>/node/<node>`, the domain that of this side's own certificate --
+ * KQVM_LINK_NODE_NAMED, or why not. */
+typedef enum {
+    KQVM_LINK_NODE_NAMED = 1,
+    KQVM_LINK_NODE_NOT_NAMED = 0,     /* the peer's certificate names another node, or none */
+    KQVM_LINK_NODE_NO_DOMAIN = -1     /* this side's certificate names no node: no domain to match */
+} kqvm_link_node_check_t;
+
 typedef struct {
     long (*read)(void* tls, void* buf, size_t cap);
     long (*write)(void* tls, const void* buf, size_t len);
     int (*pending)(void* tls);
     int (*peer)(void* tls, uint8_t out[32]);
+    kqvm_link_node_check_t (*peer_node)(void* tls, const char* node);
     void (*free)(void* tls);
 } kqvm_link_tls_ops_t;
 

@@ -55,6 +55,7 @@
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include "kqvm/cpu.h"
 #include "kqvm/io.h"
@@ -2243,13 +2244,92 @@ static int kqvm_tls_link_peer(void* tls, uint8_t out[32]) {
     return ok;
 }
 
+#define KQVM_TLS_SPIFFE "spiffe://"
+#define KQVM_TLS_SPIFFE_NODE "/node/"
+
+/* The length of an ASN.1 string, by the call the OpenSSL in use does not deprecate. */
+static size_t kqvm_tls_asn1_len(const ASN1_STRING* s) {
+#if OPENSSL_VERSION_PREREQ(4, 1)
+    return (size_t)ASN1_STRING_get_length(s);
+#else
+    return (size_t)ASN1_STRING_length(s);   /* deprecated in 4.1 */
+#endif
+}
+
+/* The trust domain of `cert`'s node identity: its first SAN URI `spiffe://<domain>/node/<id>`,
+ * the domain written into `out` (NUL-ended). 0 when it has none, or a longer one. */
+static int kqvm_tls_spiffe_domain(X509* cert, char* out, size_t cap) {
+    GENERAL_NAMES* names = X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL);
+    int found = 0;
+    for (int i = 0; names != NULL && !found && i < sk_GENERAL_NAME_num(names); i++) {
+        const GENERAL_NAME* g = sk_GENERAL_NAME_value(names, i);
+        if (g->type != GEN_URI) {
+            continue;
+        }
+        const char* uri = (const char*)ASN1_STRING_get0_data(g->d.uniformResourceIdentifier);
+        size_t len = kqvm_tls_asn1_len(g->d.uniformResourceIdentifier);
+        size_t pre = sizeof KQVM_TLS_SPIFFE - 1;
+        if (len <= pre || memcmp(uri, KQVM_TLS_SPIFFE, pre) != 0) {
+            continue;
+        }
+        const char* domain = uri + pre;
+        const char* end = memchr(domain, '/', len - pre);
+        size_t dlen = end != NULL ? (size_t)(end - domain) : 0;
+        size_t rest = len - pre - dlen;
+        size_t tag = sizeof KQVM_TLS_SPIFFE_NODE - 1;
+        if (dlen == 0 || dlen >= cap || rest <= tag || memcmp(end, KQVM_TLS_SPIFFE_NODE, tag) != 0) {
+            continue;
+        }
+        memcpy(out, domain, dlen);
+        out[dlen] = '\0';
+        found = 1;
+    }
+    GENERAL_NAMES_free(names);
+    return found;
+}
+
+/* Whether `cert` holds the SAN URI `spiffe://<domain>/node/<node>`, byte for byte. */
+static int kqvm_tls_names_node(X509* cert, const char* domain, const char* node) {
+    char want[KQVM_LINK_NODE_MAX + 300];
+    int n = snprintf(want, sizeof want, KQVM_TLS_SPIFFE "%s" KQVM_TLS_SPIFFE_NODE "%s", domain, node);
+    if (n <= 0 || (size_t)n >= sizeof want) {
+        return 0;
+    }
+    GENERAL_NAMES* names = X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL);
+    int found = 0;
+    for (int i = 0; names != NULL && !found && i < sk_GENERAL_NAME_num(names); i++) {
+        const GENERAL_NAME* g = sk_GENERAL_NAME_value(names, i);
+        if (g->type == GEN_URI && kqvm_tls_asn1_len(g->d.uniformResourceIdentifier) == (size_t)n &&
+            memcmp(ASN1_STRING_get0_data(g->d.uniformResourceIdentifier), want, (size_t)n) == 0) {
+            found = 1;
+        }
+    }
+    GENERAL_NAMES_free(names);
+    return found;
+}
+
+static kqvm_link_node_check_t kqvm_tls_link_peer_node(void* tls, const char* node) {
+    char domain[256];
+    X509* own = SSL_get_certificate((SSL*)tls);   /* not a new reference */
+    if (own == NULL || !kqvm_tls_spiffe_domain(own, domain, sizeof domain)) {
+        ERR_clear_error();
+        return KQVM_LINK_NODE_NO_DOMAIN;
+    }
+    X509* cert = SSL_get1_peer_certificate((SSL*)tls);
+    int named = cert != NULL && kqvm_tls_names_node(cert, domain, node);
+    X509_free(cert);
+    ERR_clear_error();
+    return named ? KQVM_LINK_NODE_NAMED : KQVM_LINK_NODE_NOT_NAMED;
+}
+
 static void kqvm_tls_link_free(void* tls) {
     SSL_free((SSL*)tls);   /* its descriptor is bound BIO_NOCLOSE: the link closes it */
     ERR_clear_error();
 }
 
 static const kqvm_link_tls_ops_t kqvm_tls_link_ops = {
-    kqvm_tls_link_read, kqvm_tls_link_write, kqvm_tls_link_pending, kqvm_tls_link_peer, kqvm_tls_link_free
+    kqvm_tls_link_read, kqvm_tls_link_write, kqvm_tls_link_pending, kqvm_tls_link_peer,
+    kqvm_tls_link_peer_node, kqvm_tls_link_free
 };
 
 static void kqvm_tls_set_link_ops(void) {
