@@ -9,6 +9,13 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A node's identity over TLS is the one its certificate proves**: `net.link.adopt` refuses
+  a peer whose certificate does not name the node it announces, as Actor Mesh writes a node's
+  identity -- a subject alternative name URI `spiffe://<domain>/node/<node>`, in the domain of
+  this node's own certificate. Before, any certificate trusted on both lanes let a peer call
+  itself any node. A node whose own certificate names no node links to no other over TLS: the
+  certificates of a mesh carry that name (guide chapter 141.1). Links between two nodes of one
+  machine, over local sockets, are unchanged.
 - **`lang.actor.remaining_ms()`**: the milliseconds left before the deadline of the call the
   current message belongs to, next to `cancelled()`: `0` once it has passed, `-1` without a
   deadline. A call from another node brings its deadline (the time limit of its `await`), and
