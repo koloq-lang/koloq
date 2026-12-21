@@ -819,6 +819,19 @@ static int handshake(kqvm_link_t* l, char* why, size_t cap) {
         snprintf(why, cap, "the peer is the node '%s', not '%s'", node, l->peer);
         return 0;
     }
+    /* under TLS, the identity it announces is the one its certificate proves (7.6 r. 5 and 18);
+     * the data lane shows the same certificate (same_peer) */
+    if (ctl->conn.tls != NULL) {
+        kqvm_link_node_check_t named = g_tls_ops->peer_node(ctl->conn.tls, node);
+        if (named == KQVM_LINK_NODE_NO_DOMAIN) {
+            snprintf(why, cap, "this node's certificate names no node (no SAN URI spiffe://<domain>/node/<id>)");
+            return 0;
+        }
+        if (named != KQVM_LINK_NODE_NAMED) {
+            snprintf(why, cap, "the peer's certificate does not name the node '%s'", node);
+            return 0;
+        }
+    }
     int order = strcmp(g_node, node);
     if (order == 0) {
         snprintf(why, cap, "the peer has this node's identity");

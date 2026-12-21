@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #########################################################################################
 # The net.link cases between two machines, node-a and node-b linked over TLS (the test
-# certificate of net.tls/fixtures, whose own name each handshake gives).
+# certificates of net.link/fixtures, one per node, whose common name each handshake gives).
 #
 #   run_remote.sh <peer> <address> [rounds]     node-a here, node-b on <peer> through ssh
 #   run_remote.sh --listen [rounds]             node-a here; the other machine runs --connect
@@ -43,8 +43,7 @@ esac
 PORT="${KOLOQ_LINK_PORT:-47390}"
 KQVM="${KOLOQ_C_VM:-$REPO/vm/bin/kqvm}"
 REMOTE_VM="${KOLOQ_REMOTE_VM:-kqvm}"
-CERT="$SUITE/../net.tls/fixtures/ctx.pem"
-KEY="$SUITE/../net.tls/fixtures/ctx.key"
+CERTS="$SUITE/fixtures"
 command -v kqc >/dev/null || { echo "error: no kqc on PATH (an active development environment)" >&2; exit 1; }
 [ -x "$KQVM" ] || { echo "error: the C VM is not built: $KQVM" >&2; exit 1; }
 
@@ -66,7 +65,7 @@ case "$MODE" in
     ssh)
         if [ "$PEER" != local ]; then
             ssh -o BatchMode=yes "$PEER" "mkdir -p $REMOTE_DIR" || { echo "error: cannot reach $PEER over ssh" >&2; exit 1; }
-            scp -q "$WORK/tls_nodes.kqx" "$WORK/remote_actor.kqx" "$CERT" "$KEY" "$PEER:$REMOTE_DIR/" || exit 1
+            scp -q "$WORK/tls_nodes.kqx" "$WORK/remote_actor.kqx" "$CERTS/ca.pem" "$CERTS/node-b.pem" "$CERTS/node-b.key" "$PEER:$REMOTE_DIR/" || exit 1
             peer_version="$(ssh -o BatchMode=yes "$PEER" "$REMOTE_VM --version" 2>&1 | head -1)"
         else
             peer_version="$here_version"
@@ -81,9 +80,9 @@ node_b() {
     local args
     if [ "$1" = tls_nodes ]; then args="peer $2 $ADDRESS"; else args="peer-tls $2 $ADDRESS"; fi
     if [ "$MODE" = ssh ] && [ "$PEER" != local ]; then
-        bounded 120 ssh -o BatchMode=yes "$PEER" "cd $REMOTE_DIR && KOLOQ_LINK_TEST_CERT=ctx.pem KOLOQ_LINK_TEST_KEY=ctx.key $REMOTE_VM --host --node node-b $1.kqx $args"
+        bounded 120 ssh -o BatchMode=yes "$PEER" "cd $REMOTE_DIR && KOLOQ_LINK_TEST_CERTS=. $REMOTE_VM --host --node node-b $1.kqx $args"
     else
-        KOLOQ_LINK_TEST_CERT="$CERT" KOLOQ_LINK_TEST_KEY="$KEY" bounded 120 "$KQVM" --host --node node-b "$WORK/$1.kqx" $args
+        KOLOQ_LINK_TEST_CERTS="$CERTS" bounded 120 "$KQVM" --host --node node-b "$WORK/$1.kqx" $args
     fi
 }
 
@@ -141,7 +140,7 @@ for case in tls_nodes remote_actor; do
         # start, the next ones as long as a run.
         wait_a=120
         [ "$MODE" = listen ] && [ "$run" = 1 ] && wait_a="${KOLOQ_LINK_WAIT:-600}"
-        KOLOQ_LINK_LISTEN="0.0.0.0:$port" KOLOQ_LINK_TEST_CERT="$CERT" KOLOQ_LINK_TEST_KEY="$KEY" \
+        KOLOQ_LINK_LISTEN="0.0.0.0:$port" KOLOQ_LINK_TEST_CERTS="$CERTS" \
             bounded "$wait_a" "$KQVM" --host --node node-a "$WORK/$case.kqx" >"$WORK/a.out" 2>"$WORK/a.err" &
         a=$!
         k=0
