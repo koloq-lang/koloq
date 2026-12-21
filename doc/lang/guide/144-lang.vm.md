@@ -72,7 +72,38 @@ io.println("main: {me.heap_used} bytes used, {me.gc_count} collections")
    whose senders wait for room (`[mailbox] when_full = "wait"`) included, not the message
    an actor is running; `mailbox_max` the longest mailbox.
 
-## 144.3 Limitations
+## 144.3 The program's package and its names on the bus
+
+A program built by `koloq build` knows the package it comes from, and the names its manifest
+declares on the bus (`[[bus.actor]]`): `koloq` writes them into the program, and `lang.vm`
+reads them back. A name is published only if it is declared.
+
+```koloq no-check
+lang.vm.package_name() -> string                  // "" without a package (kqc alone)
+lang.vm.package_version() -> string
+lang.vm.bus_names() -> array<struct BusName>      // sorted by name; empty without any
+
+export struct BusName {
+    name      : string,          // the name, without kam:: ("shop.carts")
+    kind      : string,          // "single", "group", "on-demand", "private", "actor-pool"
+    contracts : array<string>    // the actor interfaces its class implements, sorted
+}
+```
+
+```koloq
+io.println("{lang.vm.package_name()} {lang.vm.package_version()}")
+for var n in lang.vm.bus_names() {
+    var contracts : string = n.contracts.join(", ")
+    io.println("{n.name} ({n.kind}): {contracts}")
+}
+```
+
+With `name = "shop.carts"`, `class = "Holder"`, `kind = "group"` in the manifest of the
+package `app` 0.3.1, and `Holder` implementing the actor interface `Store`, which extends
+`Cart`, it prints `app 0.3.1` then `shop.carts (group): app.Cart, app.Store`. The package
+is what the manifest says: the VM does not prove it.
+
+## 144.4 Limitations
 
 - Each actor is read in turn, under its own lock, while the others run: the figures are
   statistics, not one instant of the whole program.
