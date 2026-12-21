@@ -399,6 +399,54 @@ void kqvm_vm_actor_run(kqvm_actor_t* actor) {
     }
 }
 
+int kqvm_vm_actor_push_hook(kqvm_actor_t* actor, uint64_t target, const kqvm_val_t* args, uint32_t n) {
+    kqvm_vm_t* vm = actor->vm;
+    kqvm_cpu_t* cpu = &actor->cpu;
+    if (vm == NULL || vm->fn == NULL || vm->base == NULL) return 0;
+    const kqvm_fn_t* fn = kqvm_vm_actor_method_fn(actor, target);
+    if (fn == NULL) return 0;
+    kqvm_slot_t* top = vm->base + vm->fn->frame_size;
+    if (top + 1 + fn->frame_size > vm->stack + vm->stack_slots || vm->depth >= vm->call_cap) return 0;
+    /* a callinfo entry whose return lands on the sentinel, the handler's frame below it as the caller's */
+    kqvm_ci_t* ci = &vm->calls[vm->depth++];
+    ci->ret_pc = &vm->sentinel_word;
+    ci->base = vm->base;
+    ci->fn = vm->fn;
+    ci->ret_slot = (uint16_t)(top - vm->base);
+    top[0].tag = KQVM_SLOT_EMPTY; top[0].aux = 0; top[0].v.u = 0;
+    kqvm_slot_t* base = top + 1;
+    memset(base, 0, (size_t)fn->frame_size * sizeof(kqvm_slot_t));
+    base[0].tag = KQVM_TYPE_ADDRESS;
+    base[0].v.u = actor->instance_addr;
+    if (fn->params > 0 && fn->locals != NULL) {
+        base[0].v.u = kqvm_vm_self_view(vm, actor->instance_addr, kqvm_rtti_true_type_id(cpu->rtti, fn->locals[0].type_id));
+    }
+    (void)kqvm_vm_open_args(vm, fn, base, args, n, 1, NULL, NULL);   /* values of this heap: nothing to open */
+    vm->base = base;
+    vm->fn = fn;
+    vm->pc = fn->code;
+    vm->message_done = 0;
+    return 1;
+}
+
+int kqvm_vm_actor_handler_done(const kqvm_actor_t* actor) {
+    return actor->vm != NULL && actor->vm->message_done;
+}
+
+void kqvm_vm_actor_enter_handler(kqvm_actor_t* actor, int done) {
+    kqvm_vm_t* vm = actor->vm;
+    if (vm == NULL || vm->fn == NULL) return;
+    vm->message_done = done;
+    if (done) return;                    /* refused as it was laid out: still nothing of it runs */
+    vm->pc = vm->fn->code;
+    vm->uncaught = 0;
+    vm->parked_count = 0;
+    vm->finally_count = 0;
+    for (uint32_t k = 0; k < KQVM_REG_SLOTS; k++) {          /* EXC and the parked: none of the hook's */
+        vm->regs[k].tag = KQVM_SLOT_EMPTY; vm->regs[k].v.u = 0;
+    }
+}
+
 kqvm_val_t kqvm_vm_actor_reply(kqvm_actor_t* actor) {
     kqvm_vm_t* vm = actor->vm;
     kqvm_cpu_t* cpu = &actor->cpu;

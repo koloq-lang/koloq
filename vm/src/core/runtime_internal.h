@@ -112,12 +112,20 @@ static inline int kqvm_desc_is_variant(const kqvm_type_desc_t* d) {
 }
 
 void kqvm_actor_finish_stop(kqvm_actor_registry_t* reg, kqvm_actor_t* actor);
-void kqvm_actor_invoke_on_error(kqvm_actor_registry_t* reg, kqvm_actor_t* actor);
-void kqvm_actor_invoke_on_failure(kqvm_actor_registry_t* reg, kqvm_actor_t* actor);
+/* What a message does once a hook of its own that waited ends (kqvm_actor_t.hook_wait): its
+ * handler (onBeforeMessage), or the rest of its end (kqvm_actor_t.msg_end). */
+#define KQVM_HOOK_STEP_HANDLER 1u
+#define KQVM_HOOK_STEP_END 2u
+/* Each of the following returns 1 when its hook waits: the message waits with it. */
+int kqvm_actor_invoke_on_error(kqvm_actor_registry_t* reg, kqvm_actor_t* actor);
+int kqvm_actor_invoke_on_failure(kqvm_actor_registry_t* reg, kqvm_actor_t* actor);
+/* Ends the hook of the in-flight message that ran or waited, the message's state given back:
+ * 1 when it completed, 0 when it raised or faulted (its exception in *out_exc). */
+int kqvm_actor_hook_end(kqvm_actor_t* actor, uint64_t* out_exc);
 /* onBeforeAwait's target for `actor`, KQVM_ACTOR_NO_HOOK when its class does not override it. */
 uint64_t kqvm_actor_before_await_target(kqvm_actor_t* actor);
 int kqvm_actor_lifecycle_target(const kqvm_rtti_table_t* rtti, const kqvm_mem_t* actor_mem, uint64_t vtable_addr, kqvm_type_id_t class_id, const char* hook, uint64_t* out_target);
-void kqvm_actor_run_after_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor, int ok);
+int kqvm_actor_run_after_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor, int ok);
 int kqvm_exec_syscall(kqvm_cpu_t* cpu, uint64_t function, uint64_t arg1, uint64_t arg2);
 int kqvm_exec_syscall_admin(kqvm_cpu_t* cpu, uint64_t function, uint64_t arg1, uint64_t arg2);
 void kqvm_scheduler_enqueue_locked(kqvm_scheduler_t* sched, kqvm_actor_t* actor);

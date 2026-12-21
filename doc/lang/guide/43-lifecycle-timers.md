@@ -72,6 +72,11 @@ actor and the method that receives a system signal. They never wrap `onStart`, `
 the message as the handler would have: the handler does not run, `onError` and
 `onAfterMessage(method, false)` do, and the caller of an `await` gets the exception.
 
+These hooks are part of the message they serve, as `onError` and `onFailure` are: one of
+them may `await`, and the actor then waits with that message as it would in its handler.
+The next message starts only once `onAfterMessage` ended, and the caller of an `await` gets
+its reply after it.
+
 `onFailure` runs for every message that fails -- an exception its handler does not catch,
 or a fault of the VM -- after `onError` and before the supervisor decides
 ([44.1](44-supervision-pools.md#when-a-message-handler-fails)). `method` names the message

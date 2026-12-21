@@ -635,7 +635,16 @@ void kqvm_actor_fail_skipped_message(kqvm_actor_registry_t* reg, const kqvm_acto
 /* The message a terminated actor was running (kqvm_actor_terminate) is
  * dropped where it stood: no onError, no supervision, and a caller waiting
  * on it gets an ActorException. */
+static void kqvm_actor_end_release(kqvm_actor_t* actor);
+
 void kqvm_actor_abandon_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor) {
+    if (actor->hook_wait.step != 0) {
+        /* stopped while a hook of the message waited: the message's own state back, its
+         * caller's failure below */
+        uint64_t hook_exc;
+        (void)kqvm_actor_hook_end(actor, &hook_exc);
+    }
+    kqvm_actor_end_release(actor);
     actor->cpu.status = KQVM_STATUS_TERMINATED;
     if (actor->msg_expects_reply) {
         kqvm_actor_registry_fail_reply_stopped(reg, actor->msg_correlation_id);
@@ -700,31 +709,174 @@ static kqvm_val_t kqvm_actor_reply_out(kqvm_actor_registry_t* reg, kqvm_actor_t*
     return kqvm_value_transfer_place(&actor->cpu, dst, reply);
 }
 
+/* The steps of a message's end (kqvm_actor_t.msg_end.step). Each runs a hook that may wait on an
+ * `await`; the message then waits with it, and goes on at the next step once it ends. */
+enum {
+    KQVM_END_NONE = 0,
+    KQVM_END_ON_ERROR,       /* a failed message: onError, */
+    KQVM_END_ON_FAILURE,     /* then onFailure, */
+    KQVM_END_AFTER_FAILED,   /* then onAfterMessage(method, false), */
+    KQVM_END_FAILED,         /* then its caller's exception, or its supervision */
+    KQVM_END_AFTER_DONE,     /* a message with no reply: onAfterMessage(method, true), and done */
+    KQVM_END_AFTER_REMOTE,   /* a reply to another node, written: onAfterMessage(method, true), */
+    KQVM_END_REMOTE,         /* then sent */
+    KQVM_END_AFTER_REPLY,    /* a reply, out of the frame: onAfterMessage(method, true), */
+    KQVM_END_REPLY           /* then given to its caller */
+};
+
+/* What the end of the message prepared and nobody took: let go. */
+static void kqvm_actor_end_release(kqvm_actor_t* actor) {
+    if (actor->msg_end.step == KQVM_END_REPLY) {
+        kqvm_value_transfer_drop(actor->msg_end.reply);   /* a reply never given */
+    }
+    if (actor->msg_end.held != NULL) {
+        kqvm_scheduler_release_waiting(actor->msg_end.held_sched, actor->msg_end.held);
+    }
+    kqvm_value_transfer_free(actor->msg_end.failure); /* captured but not delivered: nobody waits */
+    free(actor->msg_end.remote_frame);                 /* written and not sent: no reply was due after all */
+    memset(&actor->msg_end, 0, sizeof actor->msg_end);
+}
+
+/* The end of the in-flight message, from the step actor->msg_end.step says, until it is done or
+ * one of its hooks waits (kqvm_actor_drive_message goes on from there once the hook ends). */
+static void kqvm_actor_end_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor) {
+    kqvm_cpu_t* cpu = &actor->cpu;
+    for (;;) {
+        switch (actor->msg_end.step) {
+        case KQVM_END_ON_ERROR:
+            actor->msg_end.step = KQVM_END_ON_FAILURE;
+            if (kqvm_actor_invoke_on_error(reg, actor)) return;
+            break;
+        case KQVM_END_ON_FAILURE:
+            actor->msg_end.step = KQVM_END_AFTER_FAILED;
+            if (kqvm_actor_invoke_on_failure(reg, actor)) return;
+            break;
+        case KQVM_END_AFTER_FAILED:
+            actor->msg_end.step = KQVM_END_FAILED;
+            if (kqvm_actor_run_after_message(reg, actor, 0)) return;   /* before any restart */
+            break;
+        case KQVM_END_FAILED:
+            actor->msg_end.step = KQVM_END_NONE;
+            if (!actor->msg_expects_reply) {
+                kqvm_actor_supervise_crash(reg, actor);
+            } else {
+                if (actor->msg_end.remote) {
+                    /* after onError and onFailure */
+                    kqvm_remote_reply_send(actor->msg_end.remote_link, actor->msg_end.remote_frame,
+                                          actor->msg_end.remote_len);
+                    actor->msg_end.remote_frame = NULL;
+                } else {
+                    kqvm_actor_registry_fail_reply_with(reg, actor->msg_correlation_id,
+                                                       kqvm_val_u64(KQVM_TYPE_UINT64,
+                                                                    (uint64_t)(uintptr_t)actor->msg_end.failure));
+                    actor->msg_end.failure = NULL;
+                }
+                /* The failure went to the caller, which is where it belongs: this
+                 * actor stays usable, like after any message (it keeps
+                 * serving its mailbox). Supervision only ever sees a crash nobody waited on
+                 * (the branch above). */
+                cpu->status = KQVM_STATUS_RUNNING;
+                cpu->fault_opcode = 0;
+            }
+            kqvm_actor_end_release(actor);
+            return;
+        case KQVM_END_AFTER_DONE:
+            actor->msg_end.step = KQVM_END_NONE;
+            if (kqvm_actor_run_after_message(reg, actor, 1)) return;
+            break;
+        case KQVM_END_AFTER_REMOTE:
+            actor->msg_end.step = KQVM_END_REMOTE;
+            if (kqvm_actor_run_after_message(reg, actor, 1)) return;
+            break;
+        case KQVM_END_REMOTE:
+            actor->msg_end.step = KQVM_END_NONE;
+            kqvm_remote_reply_send(actor->msg_end.remote_link, actor->msg_end.remote_frame, actor->msg_end.remote_len);
+            actor->msg_end.remote_frame = NULL;
+            kqvm_actor_end_release(actor);
+            return;
+        case KQVM_END_AFTER_REPLY:
+            /* onAfterMessage(method, true) once the reply is out of the frame (the hook
+             * reuses it) and before the caller sees the reply. */
+            actor->msg_end.step = KQVM_END_REPLY;
+            if (kqvm_actor_run_after_message(reg, actor, 1)) return;
+            break;
+        case KQVM_END_REPLY:
+            actor->msg_end.step = KQVM_END_NONE;
+            if (actor->cpu.crossing_refused[0] != '\0') {
+                /* the reply holds a future, which crosses no actor: the caller's await raises it */
+                uint64_t exc = kqvm_cpu_new_exception(&actor->cpu, "koloq_actor_exception", actor->cpu.crossing_refused,
+                                                     strlen(actor->cpu.crossing_refused));
+                actor->cpu.crossing_refused[0] = '\0';
+                kqvm_value_transfer_t* t = exc != 0 ? kqvm_value_transfer_capture(&actor->cpu, exc) : NULL;
+                if (t != NULL) {
+                    kqvm_actor_registry_fail_reply_with(reg, actor->msg_correlation_id,
+                                                       kqvm_val_u64(KQVM_TYPE_UINT64, (uint64_t)(uintptr_t)t));
+                } else {
+                    kqvm_actor_registry_fail_reply(reg, actor->msg_correlation_id);
+                }
+            } else {
+                kqvm_actor_registry_resolve_reply(reg, actor->msg_correlation_id, actor->msg_end.reply);
+            }
+            kqvm_actor_end_release(actor);   /* the held caller, if any, resumes: the reply is given */
+            return;
+        default:
+            kqvm_actor_end_release(actor);
+            return;
+        }
+    }
+}
+
 static void kqvm_actor_drive_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor) {
     kqvm_cpu_t* cpu = &actor->cpu;
-    kqvm_actor_vm_hooks.run(actor);       /* until the message returns, yields or faults */
+    for (;;) {
+        kqvm_actor_vm_hooks.run(actor);       /* until the message returns, yields or faults */
+        uint8_t hook_step = actor->hook_wait.step;
+        if (hook_step == 0) {
+            break;
+        }
+        /* a hook of this message waited, and resumed */
+        if (cpu->status == KQVM_STATUS_YIELDED) {
+            return;                           /* it waits again */
+        }
+        uint64_t hook_exc = 0;
+        int hook_ok = kqvm_actor_hook_end(actor, &hook_exc);
+        if (hook_step == KQVM_HOOK_STEP_END) {
+            kqvm_actor_end_message(reg, actor);
+            return;
+        }
+        if (!hook_ok) {
+            /* onBeforeMessage raised: the message fails as its handler would have */
+            cpu->status = KQVM_STATUS_FAULTED;
+            cpu->last_uncaught_exc_addr = hook_exc;
+            break;
+        }
+        kqvm_vm_actor_enter_handler(actor, actor->hook_wait.handler_done);
+    }
     if (cpu->status == KQVM_STATUS_TERMINATED) {
         kqvm_actor_clear_stop_interrupted(reg, actor);   /* lang.actor.stop: the stop marker follows */
         kqvm_actor_abandon_message(reg, actor);
         return;
     }
+    if (cpu->status == KQVM_STATUS_YIELDED) {
+        /* this message isn't done yet -- its own reply stays unresolved until a LATER
+         * kqvm_actor_drive call (via kqvm_actor_resume_message) ends it */
+        return;
+    }
+    memset(&actor->msg_end, 0, sizeof actor->msg_end);
 
     /* A caller waiting on this message gets the exception that ended it, to
      * raise in its own code
      * (kqvm_actor_raise_callee_failure). Captured before onError runs, into a transfer
      * of its own: this thread must not write the caller's heap. */
-    kqvm_value_transfer_t* failure = NULL;
     /* a caller on another node gets it as a REPLY, written from this heap (remote.h) */
     int remote = actor->msg_remote_link != 0 && actor->msg_expects_reply;
-    uint8_t* remote_frame = NULL;
-    size_t remote_len = 0;
-    uint64_t remote_link = 0;
+    actor->msg_end.remote = (uint8_t)remote;
     if (cpu->status == KQVM_STATUS_FAULTED && actor->msg_expects_reply && cpu->last_uncaught_exc_addr != 0) {
         if (remote) {
-            remote_link = kqvm_remote_reply_write(actor, 1, kqvm_val_none(), cpu->last_uncaught_exc_addr, &remote_frame,
-                                                 &remote_len);
+            actor->msg_end.remote_link = kqvm_remote_reply_write(actor, 1, kqvm_val_none(), cpu->last_uncaught_exc_addr,
+                                                                &actor->msg_end.remote_frame, &actor->msg_end.remote_len);
         } else {
-            failure = kqvm_value_transfer_capture(cpu, cpu->last_uncaught_exc_addr);
+            actor->msg_end.failure = kqvm_value_transfer_capture(cpu, cpu->last_uncaught_exc_addr);
         }
     }
     if (cpu->status == KQVM_STATUS_FAULTED && cpu->last_uncaught_exc_addr == 0) {
@@ -743,28 +895,23 @@ static void kqvm_actor_drive_message(kqvm_actor_registry_t* reg, kqvm_actor_t* a
             uint64_t exc = kqvm_cpu_new_exception(cpu, "koloq_actor_exception", text,
                                                  (size_t)n < sizeof text ? (size_t)n : sizeof text - 1);
             if (exc != 0 && remote) {
-                remote_link = kqvm_remote_reply_write(actor, 1, kqvm_val_none(), exc, &remote_frame, &remote_len);
+                actor->msg_end.remote_link = kqvm_remote_reply_write(actor, 1, kqvm_val_none(), exc,
+                                                                    &actor->msg_end.remote_frame,
+                                                                    &actor->msg_end.remote_len);
             } else if (exc != 0) {
-                failure = kqvm_value_transfer_capture(cpu, exc);
+                actor->msg_end.failure = kqvm_value_transfer_capture(cpu, exc);
             }
         }
     }
 
     if (cpu->status == KQVM_STATUS_FAULTED) {
-        kqvm_actor_invoke_on_error(reg, actor);
-        kqvm_actor_invoke_on_failure(reg, actor);
-        kqvm_actor_run_after_message(reg, actor, 0);   /* onAfterMessage(method, false), before any restart */
-    }
-
-    if (!actor->msg_expects_reply) {
-        if (cpu->status == KQVM_STATUS_FAULTED) {
-            kqvm_actor_supervise_crash(reg, actor);
-        } else if (cpu->status == KQVM_STATUS_RUNNING) {
-            kqvm_actor_run_after_message(reg, actor, 1);
-        }
+        actor->msg_end.step = KQVM_END_ON_ERROR;
+    } else if (cpu->status != KQVM_STATUS_RUNNING) {
+        kqvm_actor_end_release(actor);
         return;
-    }
-    if (cpu->status == KQVM_STATUS_RUNNING) {
+    } else if (!actor->msg_expects_reply) {
+        actor->msg_end.step = KQVM_END_AFTER_DONE;
+    } else {
         /* A VALUE COMPOSITE reply is taken from the slot's own bytes exactly
          * as an ARGUMENT of that shape is on the way in (see
          * kqvm_cpu_stack_peek_in_place): the slot holds the whole composite,
@@ -785,63 +932,21 @@ static void kqvm_actor_drive_message(kqvm_actor_registry_t* reg, kqvm_actor_t* a
         }
         if (remote) {
             /* out of the frame first (the hook reuses it), sent once onAfterMessage ran */
-            remote_link = kqvm_remote_reply_write(actor, 0, reply, 0, &remote_frame, &remote_len);
-            kqvm_actor_run_after_message(reg, actor, 1);
-            kqvm_remote_reply_send(remote_link, remote_frame, remote_len);
-            kqvm_value_transfer_free(failure);
-            return;
-        }
-        /* Built on THIS actor's heap; the requester cannot read it. Wrapped
-         * here, on this thread, and opened by the requester on its own
-         * (kqvm_actor_open_reply): writing the requester's heap from this
-         * thread raced with the requester itself after a `~>`, and a copied
-         * reply waiting to be read was held by no GC root. */
-        kqvm_actor_t* held = NULL;
-        kqvm_scheduler_t* held_sched = NULL;
-        reply = kqvm_actor_reply_out(reg, actor, reply, &held, &held_sched);
-        /* onAfterMessage(method, true) once the reply is out of the frame (the hook
-         * reuses it) and before the caller sees the reply. */
-        kqvm_actor_run_after_message(reg, actor, 1);
-        if (actor->cpu.crossing_refused[0] != '\0') {
-            /* the reply holds a future, which crosses no actor: the caller's await raises it */
-            uint64_t exc = kqvm_cpu_new_exception(&actor->cpu, "koloq_actor_exception", actor->cpu.crossing_refused,
-                                                 strlen(actor->cpu.crossing_refused));
-            actor->cpu.crossing_refused[0] = '\0';
-            kqvm_value_transfer_t* t = exc != 0 ? kqvm_value_transfer_capture(&actor->cpu, exc) : NULL;
-            if (t != NULL) {
-                kqvm_actor_registry_fail_reply_with(reg, actor->msg_correlation_id,
-                                                   kqvm_val_u64(KQVM_TYPE_UINT64, (uint64_t)(uintptr_t)t));
-            } else {
-                kqvm_actor_registry_fail_reply(reg, actor->msg_correlation_id);
-            }
+            actor->msg_end.remote_link = kqvm_remote_reply_write(actor, 0, reply, 0, &actor->msg_end.remote_frame,
+                                                                &actor->msg_end.remote_len);
+            actor->msg_end.step = KQVM_END_AFTER_REMOTE;
         } else {
-            kqvm_actor_registry_resolve_reply(reg, actor->msg_correlation_id, reply);
+            /* Built on THIS actor's heap; the requester cannot read it. Wrapped
+             * here, on this thread, and opened by the requester on its own
+             * (kqvm_actor_open_reply): writing the requester's heap from this
+             * thread raced with the requester itself after a `~>`, and a copied
+             * reply waiting to be read was held by no GC root. */
+            actor->msg_end.reply = kqvm_actor_reply_out(reg, actor, reply, &actor->msg_end.held,
+                                                        &actor->msg_end.held_sched);
+            actor->msg_end.step = KQVM_END_AFTER_REPLY;
         }
-        if (held != NULL) {
-            kqvm_scheduler_release_waiting(held_sched, held);   /* the reply given: it resumes */
-        }
-    } else if (cpu->status == KQVM_STATUS_FAULTED) {
-        if (remote) {
-            kqvm_remote_reply_send(remote_link, remote_frame, remote_len);   /* after onError and onFailure */
-            remote_frame = NULL;
-        } else {
-            kqvm_actor_registry_fail_reply_with(reg, actor->msg_correlation_id,
-                                               kqvm_val_u64(KQVM_TYPE_UINT64, (uint64_t)(uintptr_t)failure));
-            failure = NULL;
-        }
-        /* The failure went to the caller, which is where it belongs: this
-         * actor stays usable, like after any message (it keeps
-         * serving its mailbox). Supervision only ever sees a crash nobody waited on
-         * (the early return above). */
-        cpu->status = KQVM_STATUS_RUNNING;
-        cpu->fault_opcode = 0;
     }
-    kqvm_value_transfer_free(failure); /* captured but not delivered: nobody waits */
-    free(remote_frame);                 /* written and not sent: no reply was due after all */
-    /* status == KQVM_STATUS_YIELDED: this message isn't done yet -- its
-     * own reply stays unresolved until a LATER kqvm_actor_drive call
-     * (via kqvm_actor_resume_message) reaches one of the two cases above.
-     */
+    kqvm_actor_end_message(reg, actor);
 }
 
 /* Frame setup for a FRESH mailbox message -- a

@@ -377,6 +377,14 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    does not override them costs nothing per message. An `onBeforeMessage` that raises
    fails the message as its handler would have (the handler does not run, `onError`
    and `onAfterMessage(method, false)` do); an `onAfterMessage` that raises is ignored.
+   **A hook is part of its message** (11.3 rule 2): `onBeforeMessage`, `onAfterMessage`,
+   `onError` and `onFailure` run inside the message they serve, and an `await` in one of
+   them waits as the handler's would -- the actor stays busy with that message, the next
+   one waits in its mailbox, and the caller of an `await` gets its reply once
+   `onAfterMessage` ended. *(tested by
+   `regression/actors__a_hook_that_awaits_is_part_of_its_message`,
+   `regression/actors__a_hook_that_awaits_fails_or_raises`,
+   `regression/actors__a_hook_that_awaits_and_a_stop`)*
 
    **`onFailure`** runs for a message that fails -- an exception its handler does not
    catch, or a fault of the VM -- after `onError` and before the supervision decides
