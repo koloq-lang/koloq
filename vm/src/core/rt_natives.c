@@ -88,6 +88,7 @@
 #define KQVM_NATIVE_ID_ARRIVAL_ALLOW 0x0531u     /* (sender: Actor, target: Actor) -> bool */
 #define KQVM_NATIVE_ID_PROFILE_RESUME 0x0532u    /* () : nvmprof counts again */
 #define KQVM_NATIVE_ID_PROFILE_PAUSE 0x0533u     /* () : nvmprof stops counting */
+#define KQVM_NATIVE_ID_ACTOR_CONTEXT_REMAINING_MS 0x0534u   /* () -> int64 */
 
 /* `math`/`io`/`random`/`convert` own id #defines and handler
  * bodies live in dedicated files under src/native/ (math_natives.c,
@@ -954,6 +955,18 @@ static int kqvm_native_actor_context_cancelled(kqvm_cpu_t* cpu) {
     return 1;
 }
 
+/* actor_context_remaining_ms() -> int64: the milliseconds left before the deadline of the current
+ * message (call_deadline_ns), rounded down; 0 once it has passed, -1 when it has none. */
+static int kqvm_native_actor_context_remaining_ms(kqvm_cpu_t* cpu) {
+    int64_t left = -1;
+    if (cpu->call_deadline_ns != 0) {
+        uint64_t now = kqvm_clock_monotonic_ns();
+        left = cpu->call_deadline_ns > now ? (int64_t)((cpu->call_deadline_ns - now) / 1000000u) : 0;
+    }
+    kqvm_native_write_stack(cpu, 0, kqvm_val_i64(KQVM_TYPE_INT64, left));
+    return 1;
+}
+
 /* actor_future_cancel(f) -> bool: cancels the call of `f` before its reply -- its `await` raises
  * CancelledException, and the callee's message is cancelled: not run if it still waits in the
  * mailbox, seen at its next `await` if it runs, and by the calls it made. false when the reply
@@ -1093,6 +1106,8 @@ int kqvm_native_call(kqvm_cpu_t* cpu, uint32_t native_id) {
             return kqvm_native_actor_context_set(cpu);
         case KQVM_NATIVE_ID_ACTOR_CONTEXT_CANCELLED:
             return kqvm_native_actor_context_cancelled(cpu);
+        case KQVM_NATIVE_ID_ACTOR_CONTEXT_REMAINING_MS:
+            return kqvm_native_actor_context_remaining_ms(cpu);
         case KQVM_NATIVE_ID_ACTOR_FUTURE_CANCEL:
             return kqvm_native_actor_future_cancel(cpu);
         case KQVM_NATIVE_ID_ARRIVAL_HOLD:
