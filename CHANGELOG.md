@@ -9,6 +9,14 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **An array goes into no string nor number**: an array variable given where a `string` or a
+  number goes is refused at compilation (`KQC-E240`, `KQC-E260`). Before, an `array<string>`
+  passed as a `string` -- `" ".join(words)` with `fs` imported called its path `join` -- and
+  the program faulted at run time (`KQVM-E304`). To join an array, `words.join(" ")`.
+- **A module `val` struct is read by every actor**: the arrays, maps and strings its fields
+  reach are frozen once the module has started, as a `val` that is an array is. Before, an
+  actor reading `CONFIG.tags` of `val CONFIG : Config = { ... }` faulted.
+
 - **A node's identity over TLS is the one its certificate proves**: `net.link.adopt` refuses
   a peer whose certificate does not name the node it announces, as Actor Mesh writes a node's
   identity -- a subject alternative name URI `spiffe://<domain>/node/<node>`, in the domain of
