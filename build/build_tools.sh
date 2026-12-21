@@ -207,7 +207,7 @@ if [ "$BUILD_WITH" = koloq ]; then
     if ! PATH="$OUT_BIN_DIR:$PATH" KOLOQ_COMPILE_MODE=subprocess \
             "$KQ_KOLOQ_LAUNCHER" build -C "$TOOLCHAIN" --target-dir "$TARGET_DIR" 2>"$BUILD_TMP/koloq.err"; then
         cat "$BUILD_TMP/koloq.err" >&2
-        if grep -q "^error: .*/policy/[^/:]*\.schema\.toml:[0-9]*: " "$BUILD_TMP/koloq.err"; then
+        if grep -Eq "^(koloq: )?error: .*/policy/[^/:]*\.schema\.toml:[0-9]*: " "$BUILD_TMP/koloq.err"; then
             echo "==> The installed koloq does not read the standard library's configuration schemas: the tools are built directly"
             rm -rf "$BUILD_TMP"
             KOLOQ_BUILD_DIRECT=1 exec bash "$0"

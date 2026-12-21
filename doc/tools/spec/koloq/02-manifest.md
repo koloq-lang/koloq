@@ -18,7 +18,7 @@ Tests named `T/…` are the programs of `tests/pkg/programs/` (`T/cli` is
    `[dependencies]`, `[test-dependencies]`, `[tool-dependencies]`, `[toolchain]`,
    `[resolution]`, `[features]`, `[profile]`, `[build]` (then its steps, `before` and
    `after`), `[compile]`, `[link]`, `[patch]`, `[native]`, `[assets]`, `[resources]`,
-   `[runtime]`, `[env]`, `[indexes]`, `[policy]`, `[workspace]`. An unknown top-level table is
+   `[runtime]`, `[env]`, `[indexes]`, `[policy]`, `[workspace]`, `[application]`. An unknown top-level table is
    ignored, except `[assets]`, which is refused (`[resources]` holds a package's non-code
    files).
 3. An unknown key is refused in `[build]` (its steps included), `[compile]`, `[link]`,
@@ -250,11 +250,16 @@ root's `[patch]` (in a workspace, the workspace root's) applies.
    pattern that matches no directory, a member without `koloq.toml`, and two members (or
    a member and the root) with one name are errors.
 2. A **virtual workspace** may declare only `[workspace]`, `[toolchain]`, `[profile]`,
-   `[resolution]`, `[patch]`, `[build].target-dir`, `[indexes]` (2.16), `[policy]` (2.17), and `[tool-dependencies]` — tools
+   `[resolution]`, `[patch]`, `[build].target-dir`, `[indexes]` (2.16), `[policy]` (2.17), `[application]` (rule 4) and `[tool-dependencies]` — tools
    for `koloq exec` run at the root (6.24), which the members do not inherit; not
    `[[build.before]]` nor `[[build.after]]`: a virtual root builds nothing (2.14).
-3. One resolution, one lock and one target directory serve the whole workspace; the
-   root's profiles and toolchain requirement apply to every member (6.11).
+. `[application]`, at the root of a workspace only: the application its members make
+   (Actor Mesh annex A.1 § 3.11). `name`, required: one segment of a published name, a
+   lowercase ASCII letter then lowercase letters, digits, `_` and `-`
+   (`[application].name is one segment of a published name: …, got "Forge.x"`); another
+   key is refused (`unknown key `title` in [application]; allowed: name`). The table in a
+   package that is not the root of a workspace is an error: `[application] is not allowed
+   in a package that is not the root of a workspace`.
 
 *(tested by `T/workspace_completion`, `NT/workspace_test.kq`)*
 
@@ -605,8 +610,19 @@ they mean, and the VS Code extension reads the same file to complete and documen
    - `[applies]`: the schema applies when the manifest has one of its `tables`, or the
      package's sources import one of its `modules` (a module or one under it). A manifest
      that writes only some of its `alone` tables gets those tables checked, and no other.
-     `published-as = { table = "bus.actors.<name>", class = "class", kind = "kind" }` names
-     the manifest's table that publishes a class under a kind, for `for` (rule 8).
+     `published-as = { table = "bus.actor", class = "class", kind = "kind" }` names
+     the manifest's table that publishes a class under a kind, for `for` (rule 8); an array
+     table is read element by element.
+     `codes = { unknown-table = "KAM-E001", unknown-key = "KAM-E002", common = "KAM-E121" }`
+     gives the codes of the errors no table names: an unknown table, an unknown key, a
+     common rule (`unique`). Without `codes`, those errors have none. A schema that gives
+     `common` also holds the manifest's tables it describes to the forms of its common rules:
+     a table its header declares has two levels at most (`[bus.actor.expose]` is refused), and
+     an element of an array table has no sub-table under a header of its own -- what details
+     it is written as dotted keys (`expose.jsonrpc = […]`) or an inline value:
+     `[bus.actor.expose]: an element of [[bus.actor]] has no sub-table: write expose.<key> = …
+     in the element, or an inline value`. A header is told by its line, whatever spaces come
+     before it or comment after it.
      `files = ["<kind>"]`: the presence of that `[[file]]` applies the schema to that file
      alone (a `security.toml` in a package without `[mesh]`); a kind no `[[file]]`
      declares is an error.
@@ -618,7 +634,13 @@ they mean, and the VS Code extension reads the same file to complete and documen
      typed by `names = { name = "<type>" }`, or `names = { name = { type = "<type>", pattern =
      "<regex>" } }` when the name must also match a pattern, whole), `array` (`[[…]]`),
      `about`, `rule`, `one-of` (groups of keys of which one at most is written), `for` and
-     `reference` (rule 8). `extends = true` on a table is no longer read: `mesh.schema.toml:537:
+     `reference` (rule 8); `with` (conditions, below: the table is allowed only where they
+     hold) and `message` (what its error says then, instead of the condition: `[mesh] is not
+     allowed in a package that has a program`); `unique = "<key>"` on an array table (two
+     elements never share that key's value: `the name `cart` is already declared at line
+     9`); `code` (rule 5). A table of `koloq`'s manifest (rule 2 of 2.1: `[env]`, `[native]`)
+     may be described only to say where it is allowed: `with`, `message` and `code`, never a
+     `[[table.key]]`, its keys staying `koloq`'s. `extends = true` on a table is no longer read: `mesh.schema.toml:537:
      extends = true is no longer read: write extends = "runtime" at the top of the file`.
    - `[[table.key]]`: `name`, (a `<…>` segment typed in the table's `names` stands for every key
      the author writes there: `name = "<attribute>"` checks each attribute's name by its type and
@@ -626,15 +648,28 @@ they mean, and the VS Code extension reads the same file to complete and documen
      enum's), `pattern` (a string's, whole), `min`, `max` (bounds included), `above` (a bound
      excluded) -- a number, `key:<name>` for another key of the table, or `package-version` for
      a `semver` --; on an array, `min` and `max` bound its length and `pattern` applies to
-     each item; `required`, `default` (shown, never applied by `koloq`, but a key not
+     each item, and `order = "increasing"` wants each item above the one before; `required`
+     (`true`, or conditions: the key is required where they hold), `default` (shown, never applied by `koloq`, but a key not
      written takes it when a `with` condition reads it), `family` (`operation`,
      `guarantee`, `contract`, and in the manifest `identity`), `stronger` (for a guarantee:
      its values from the weakest to the strongest, or `longer`, `shorter`, `add-only`,
-     `remove-only`), `with` (a condition, or a list of
-     them: `{ key = "mode", is = "safe" }`, `is_not`, or `key` alone; the key read may be a
-     key of the base, and its `default`), `without`, `typed-by`, `about` (required), `message`,
-     `rule`. `renamed = "<new name>"` marks an old name of a key, always refused: such a key
+     `remove-only`), `with` (conditions: the key has
+     no effect, and is refused, where they do not hold), `values-with` (a value allowed only
+     where conditions hold: `[{ value = "private", with = { manifest = "mesh" }, code =
+     "KAM-E101", message = "…" }]`), `without`, `typed-by`, `about` (required), `message`,
+     `rule`, `code` (rule 5; without it, the table's). `renamed = "<new name>"` marks an old name of a key, always refused: such a key
      writes only `name`, `renamed`, `about` and `example` (the value its message cites).
+   - **A condition** (`with`, a conditional `required`, `values-with`, `keyed`) is a table or
+     a list of tables, all of which must hold: `key = "<key>"`, a key of the table (`../<key>`
+     for a key of the table that holds it, `../../<key>` one more up: an element's `expose`
+     reads its `kind`), or `manifest = "<table>[.<key>]"`, a table or a key of the manifest
+     (`package.targets` not written is `koloq`'s default, a program); then `is` (a value or a
+     list of values, one of which it is), `is_not` (likewise, none of which), `has` and
+     `has_not` (an array that holds the value, or not), or nothing (it is written); `written
+     = false` alone holds where it is not written. A key not written that has a `default`
+     reads as its default. The message says what failed: `factory has no effect without kind
+     = "on-demand" or "actor-pool"`, `handover is not allowed with [mesh]`, `[mesh] has no
+     effect without …`.
    An unknown key, an unknown type, a path that does not read, a table described twice, are
    errors naming the schema and its line: `mesh.schema.toml:41: unknown type
    "duraton"`. So are an extension that does not resolve: `extends names "runtim", which is no
@@ -652,14 +687,16 @@ they mean, and the VS Code extension reads the same file to complete and documen
    allowed, an optional `K`, `M` or `G` in either case, always powers of 1024, an optional
    `B`, more than 0), `rate` (`"20/s"`), `semver`, `name` (a
    published name, `"media.player"`), `key` (`"retry_limit"`), `module`, `class`
-   (`"<module>.<Class>"`), `interface`, `member` (`"<module>.<Interface>.<member>"`),
-   `function`, `target` (`"cnx:<name>"`, `"ext:<name>"`), `published` (`"cnx:<name>"` or `"cnx:<prefix>.*"`,
+   (`"<module>.<Class>"`, or relative to the package's module: `"Basket"`, `"store.Basket"`,
+   rule 8), `interface` (`"<module>.<Interface>"`), `member` (`"<module>.<Interface>.<member>"`),
+   `function` (`"<module>.<function>"`, relative like a class), `target` (`"cnx:<name>"`, `"ext:<name>"`), `published` (`"cnx:<name>"` or `"cnx:<prefix>.*"`,
    never `ext:`), `array`, `value` (typed by
    `typed-by`).
 4. **What a build does.** After the resolution, before compiling, each package of the
    project is checked: in a governed file, with a schema that applies, a table neither
    `koloq` (2.1 rule 2) nor a schema knows is an error, and each described table's keys are
-   checked -- unknown, type, values, bounds, `required`, `with`, `without`, `one-of`. A table
+   checked -- unknown, type, values, bounds, `order`, `required`, `with`, `values-with`,
+   `without`, `one-of`, `unique`, the table's `with`, the routes (rule 8). A table
    only a schema that does not apply describes is a warning, the table not being read.
    - A package with a runtime directory gets its descriptors checked against the base schema
      and the extensions that apply. Without an extension that applies, a table or a key of a
@@ -673,7 +710,12 @@ they mean, and the VS Code extension reads the same file to complete and documen
    - A package without a runtime directory applies no base schema.
    - A program's `runtime.toml` stays the module `runtime`'s alone, strict, with the VM's
      messages: the base describes it for the editor and for the gate.
-5. **The messages** (`koloq: error: <file>:<line>: <detail>`, status 1; `warning:`):
+5. **The messages** (`koloq: error: <file>:<line>: <detail>`, status 1; `warning:`;
+   `error[<code>]:` when the schema gives the error a code: the key's, else its table's,
+   else `[applies] codes`). Inside an element of an array table that has `unique`, the
+   detail follows the element's name, `[[bus.actor]] name = "cart": <detail>`, and names
+   the place from there (`factory`, `message and signal in expose.http`). Under a code, an
+   unknown key reads `unknown key `kinds`; allowed: name, class, kind, …`. The messages:
    `unknown key 'delivry' in [messages] (mesh: delivery, dedup_window, …)`;
    `unknown key 'limt' in [mailbox] (runtime: limit, when_full; mesh: monitor, …)` (a
    warning without Actor Mesh, then `(runtime: limit, when_full)`);
@@ -685,10 +727,14 @@ they mean, and the VS Code extension reads the same file to complete and documen
    `the key 'Customer' of [attributes] is not a key ("retry_limit")`; `the name 'ext:stripe' in
    [access.name."ext:stripe"] is not a published name ("cnx:<name>" or "cnx:<prefix>.*")`;
    `unknown table [acess] (not a table of mesh's)` in a `[[file]]`;
-   `[bus.actors.cart] needs class (<its about>)`; `interval in [durability] has no effect
-   without checkpoint = "interval"`; `keep_images and keep_for in [durability] are not
-   written together`; `warning: koloq.toml:12: [bus.actors.cart] has no effect: the package
-   declares none of [mesh]`. A key's `message` is added after `: `.
+   `error[KAM-E102]: koloq.toml:5: [[bus.actor]] name = "cart": needs class (<its about>)`;
+   `interval in [durability] has no effect without checkpoint = "interval"`; `keep_images
+   and keep_for in [durability] are not written together`; `name must match
+   '[a-z][a-z0-9_]*', not "Limit"`; `the elements of buckets must be strictly increasing: 5
+   follows 10`; `error[KAM-E121]: koloq.toml:14: the name `cart` is already declared at
+   line 9`; `error[KAM-E104]: koloq.toml:14: route GET /one/{key}: {key} is refused: the URL
+   of this name carries no actor's key`; `warning: koloq.toml:12: [bus] has no effect: the
+   package declares none of [mesh]`. A key's `message` is added after `: `.
 6. **What the built package keeps**: `[schemas]` of `kqp.toml` (9.3 rule 4 ter), one key per
    schema applied, its `sha256:`, and the base of an extension applied: `runtime` alone for a
    package with a runtime directory, `runtime` and `mesh` under Actor Mesh. `verify-build` refuses a schema of this toolchain that
@@ -701,15 +747,28 @@ they mean, and the VS Code extension reads the same file to complete and documen
    asks it.
    - `for` (a descriptor's table): the descriptor's class must fit one of `"derives:<class>"`,
      `"not-derives:<class>"`, `"published-as:<kind>"` (by the manifest's `published-as`
-     table) or `"any"`: `[workers] in runtime/Cart.actor is for a class published as
-     "workers"; cart.Cart is published as "single"`.
-   - `reference = [{ check = "<name>", key = …, kind = …, of = …, signature = … }]`:
+     table) or `"any"`: `[placement] in runtime/Cart.actor is for a class deriving from
+     mesh.Resident or published as "on-demand" or published as "actor-pool"; cart.Cart
+     is published as "single"`.
+   - The names of the manifest are relative to the package's module (`"web.Gateway"` is
+     `<package>.web.Gateway`), a name the code knows as written staying as it is.
+   - `reference = [{ check = "<name>", key = …, kind = …, of = …, signature = …, with = …,
+     keyed = …, code = … }]`, made only where its `with` holds:
      `class-in-package` (the class `key` names is the package's, an actor's with `kind =
      "actor"`); `one-name-per-class` (no two tables of the path name one class);
      `member-of-implemented` (the table's `<member>` names a member of an interface the
      descriptor's class implements: `[messages."cart_api.CartApi.ad"]: cart.Cart implements no
      member cart_api.CartApi.ad`); `member-of-dependency` (of an interface a dependency
      exports); `function-of-package` (the function `key` names is the package's, of the
-     `signature` given, `<class>` standing for the table's `class`: `create in
-     [bus.actors.cart]: cart.open is fn (string) -> int32, not fn (string) -> cart.Cart`);
-     `subset-of` (the array `key` holds only elements of the array `of`).
+     `signature` given, `<class>` standing for the table's `class`: `[[bus.actor]] name =
+     "pool": factory: make is fn (string) -> app.Pool, not fn () -> app.Pool`);
+     `subset-of` (the array `key` holds only elements of the array `of`);
+     `implemented-interface` (each element of the array `key` is an actor interface the
+     package or a dependency exports, that the class the key `of` names implements, `../class`
+     reading the table that holds this one; with `kind = "member"`, each element is
+     `"<module>.<Interface>.<member>"` and the member one of the interface's: `jsonrpc in
+     expose: cart.Basket does not implement cart_api.CartApi`); `route` (checked
+     before compiling: the route `key` names, `"<METHOD> <path>"`, names no parameter twice;
+     `{key}` is in its path where the conditions `keyed` hold and refused elsewhere; its
+     `message` or `signal` is a member of an interface an array of the table that holds it
+     names: `route GET /y: message other.Api.get is not of an interface the name exposes`).

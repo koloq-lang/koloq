@@ -16,6 +16,11 @@ What the next published build brings, gathered here until it is cut.
   itself any node. A node whose own certificate names no node links to no other over TLS: the
   certificates of a mesh carry that name (guide chapter 141.1). Links between two nodes of one
   machine, over local sockets, are unchanged.
+- **`lang.actor.remaining_ms()`**: the milliseconds left before the deadline of the call the
+  current message belongs to, next to `cancelled()`: `0` once it has passed, `-1` without a
+  deadline. A call from another node brings its deadline (the time limit of its `await`), and
+  the calls its message makes inherit it; a call of one node has none.
+
 - **Windows: following a child's output no longer wakes every 5 ms**: `Command.output()`
   and `Child.stdout_ready`/`stderr_ready` wait for the child's pipes with overlapped I/O,
   as `poll` does under POSIX, instead of looking at them every 5 ms. A launcher that

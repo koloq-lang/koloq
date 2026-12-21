@@ -605,6 +605,10 @@ and value of at most 256 bytes, and the cancellation of the call it belongs to.
   it made, theirs, and so on. A message that runs is not interrupted: the cancellation is seen
   at an `await`. Without `CancelledException` in the program's libraries, `ActorException` is
   raised in its place, with the message `the call was cancelled`.
+- **The deadline.** A message runs under the deadline it came with (`call_deadline_ns`): that of
+  a call from another node (its delay), inherited by the calls it makes and theirs, none for a
+  message sent without a reply. `context_remaining_ms()` gives the milliseconds left, rounded
+  down: `0` once it has passed, `-1` without a deadline.
 - **An image** writes a waiting message's context, and the actor made from it runs the message
   with it (image.md section 7).
 - **The cost**: one allocation for a call a future waits for (its token), a reference counted
@@ -612,8 +616,8 @@ and value of at most 256 bytes, and the cancellation of the call it belongs to.
   worker: 0.70 s of CPU against 0.71 s without (the median of nine alternated runs).
 
 The natives are `actor_context_get` (`0x050D`), `actor_context_set` (`0x050E`),
-`actor_context_cancelled` (`0x050F`) and `actor_future_cancel` (`0x052D`); the standard
-library declares them. *(tested by `vm/actor_call_context` and `serialize/image_context`)*
+`actor_context_cancelled` (`0x050F`), `actor_context_remaining_ms` (`0x0534`) and
+`actor_future_cancel` (`0x052D`); the standard library declares them. *(tested by `vm/actor_call_context` and `serialize/image_context`)*
 
 
 ## 12. The node's arrival policy
