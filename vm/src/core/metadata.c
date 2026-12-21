@@ -219,6 +219,10 @@ static int meta_bus(meta_reader_t* r) {
     if (!ok) {
         return meta_fail(r, "out of memory");
     }
+    /* Read whole: the names a program may publish, never grown at its end. */
+    if (!r->error && r->pos != r->size) {
+        return meta_fail(r, "bytes past the names of bus_data");
+    }
     return !r->error;
 }
 

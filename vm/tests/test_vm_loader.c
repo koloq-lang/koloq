@@ -990,8 +990,9 @@ static void test_kqd_reclaim_held_by_a_transfer(const char* abi) {
 
 /* A metadata section of one block (doc/format/kqo.md section 5): a `package_data` record, then
  * `bus` bus_data records naming "cart" (on-demand, shop.Cart) and "log" (single, no contract);
- * `cut` bytes taken off the end of the last bus_data's content, its length kept. */
-static buf_t write_identity_section(int bus, size_t cut) {
+ * `cut` bytes taken off the end of the last bus_data's content, its length kept, and `extra`
+ * bytes added within its length after the names. */
+static buf_t write_identity_section(int bus, size_t cut, size_t extra) {
     buf_t payload = {0};
     put_u16(&payload, 18);
     size_t at = payload.size;
@@ -1012,6 +1013,11 @@ static buf_t write_identity_section(int bus, size_t cut) {
         put_str(&payload, "log");
         put_str(&payload, "single");
         put_u16(&payload, 0);
+        if (i == bus - 1) {
+            for (size_t e = 0; e < extra; e++) {
+                put_u8(&payload, 7);
+            }
+        }
         patch_u32(&payload, at, (uint32_t)(payload.size - at - 4));
         if (i == bus - 1) {
             payload.size -= cut;
@@ -1037,7 +1043,7 @@ static buf_t write_identity_section(int bus, size_t cut) {
 static void test_metadata_identity(void) {
     kqvm_meta_t meta;
     char why[256];
-    buf_t s = write_identity_section(1, 0);
+    buf_t s = write_identity_section(1, 0, 0);
     CHECK(kqvm_meta_read(s.data, s.size, &meta, why, sizeof why), "bus_data: %s", why);
     CHECK(meta.package_name != NULL && strcmp(meta.package_name, "app") == 0, "package name");
     CHECK(meta.package_version != NULL && strcmp(meta.package_version, "0.3.1") == 0, "package version");
@@ -1046,18 +1052,23 @@ static void test_metadata_identity(void) {
     kqvm_meta_destroy(&meta);
     free(s.data);
 
-    s = write_identity_section(0, 0);
+    s = write_identity_section(0, 0, 0);
     CHECK(kqvm_meta_read(s.data, s.size, &meta, why, sizeof why), "no bus_data: %s", why);
     CHECK(!meta.has_bus && meta.bus_names == NULL, "no bus_data: names kept");
     kqvm_meta_destroy(&meta);
     free(s.data);
 
-    s = write_identity_section(2, 0);
+    s = write_identity_section(2, 0, 0);
     CHECK(!kqvm_meta_read(s.data, s.size, &meta, why, sizeof why) && strstr(why, "two bus_data") != NULL, "two bus_data: '%s'", why);
     free(s.data);
 
-    s = write_identity_section(1, 3);
+    s = write_identity_section(1, 3, 0);
     CHECK(!kqvm_meta_read(s.data, s.size, &meta, why, sizeof why), "truncated bus_data accepted");
+    free(s.data);
+
+    s = write_identity_section(1, 0, 3);
+    CHECK(!kqvm_meta_read(s.data, s.size, &meta, why, sizeof why) && strstr(why, "bytes past the names") != NULL,
+          "bytes past bus_data's names: '%s'", why);
     free(s.data);
 }
 

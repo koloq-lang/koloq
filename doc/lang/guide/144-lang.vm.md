@@ -81,7 +81,7 @@ reads them back. A name is published only if it is declared.
 ```koloq no-check
 lang.vm.package_name() -> string                  // "" without a package (kqc alone)
 lang.vm.package_version() -> string
-lang.vm.bus_names() -> array<struct BusName>      // sorted by name; empty without any
+lang.vm.bus_names() -> array<BusName>             // sorted by name; empty without any
 
 export struct BusName {
     name      : string,          // the name, without kam:: ("shop.carts")
