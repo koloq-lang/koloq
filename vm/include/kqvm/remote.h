@@ -63,6 +63,14 @@ int kqvm_remote_moved(const char* url, const char* node);
  * reference does not leave its node (3.1 r. 10; 3.4 r. 13). */
 int kqvm_remote_identity_of(kqvm_actor_registry_t* reg, uint64_t id, char* url, size_t cap, uint64_t* epoch);
 
+/* The caller of a message of this process (lang.actor.call_origin; 7.6 r. 14), as the text a call from
+ * another node keeps (kqvm_actor_message_t.caller): the program outside a message (`in_message` 0)
+ * or for the root's messages, the runtime for a message without a sender (a timer, a watch's
+ * news, a lifecycle message), an actor else -- by its identity when it is bound. Its package and
+ * namespace are what the program gave (kqvm_link_set_identity), its node this one's. Malloc'd; NULL
+ * when out of memory. */
+char* kqvm_remote_caller_of(kqvm_actor_registry_t* reg, int in_message, uint64_t sender);
+
 /* The actor bound on this node to the identity `url`; KQVM_ACTOR_NIL when none is. */
 uint64_t kqvm_remote_bound(const char* url);
 

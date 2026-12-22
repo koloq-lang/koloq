@@ -253,6 +253,8 @@ static void kqvm_supervision_toml_parse(const uint8_t* data, size_t size, kqvm_s
                 } else {
                     cfg->when_full = KQVM_MAILBOX_REJECT;
                 }
+            } else if (kqvm_toml_slice_eq(key, key_len, "expired") && is_string) {
+                cfg->expired_drop = kqvm_toml_slice_eq(str_val, str_val_len, "drop") ? 1 : 0;
             }
         } else if (section == KQVM_TOML_SECTION_STREAM) {
             /* Checked when the file was indexed (kqvm_runtime_dir_read). */
@@ -524,6 +526,7 @@ static const kqvm_desc_key_t g_desc_keys[] = {
     {"mailbox", "limit", KQVM_DESC_INT, 1, {NULL}, "an integer from 1 to 2147483647"},
     {"mailbox", "when_full", KQVM_DESC_CHOICE, 0, {"reject", "wait", "drop-oldest"},
      "\"reject\", \"wait\" or \"drop-oldest\""},
+    {"mailbox", "expired", KQVM_DESC_CHOICE, 0, {"run", "drop"}, "\"run\" or \"drop\""},
     {"stream", "credits", KQVM_DESC_INT, 1, {NULL}, "an integer from 1 to 2147483647"},
     {"stream", "when_full", KQVM_DESC_CHOICE, 0, {"wait", "drop-oldest"}, "\"wait\" or \"drop-oldest\""},
 };
@@ -1344,6 +1347,7 @@ kqvm_supervision_config_t* kqvm_actor_registry_resolve_supervision_config(kqvm_a
             cfg->heap_size = 0;
             cfg->stack_size = 0;
             cfg->when_full = KQVM_MAILBOX_REJECT;
+            cfg->expired_drop = 0;
             cfg->stream_credits = 0;
             cfg->stream_drop_oldest = 0;
             kqvm_supervision_toml_parse(data, size, cfg, &actor_name, &actor_name_len);

@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #include "blake3.h"
+#include "kqvm/call_context.h"
 #include "kqvm/actor.h"
 #include "kqvm/actor_glue.h"
 #include "kqvm/cpu.h"
@@ -322,12 +323,23 @@ static void fingerprint(const char* sig, uint8_t out[16]) {
 }
 
 static void test_going_out(uint64_t proxy, pairs_t* p) {
-    printf("going out: a MESSAGE, its REPLY\n");
+    printf("going out: a MESSAGE, its REPLY; its call id, its trace under a span of its own\n");
     run_t r;
+    static const char parent[] = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    cpu.msg_trace = kqvm_trace_make(parent, sizeof parent - 1, "vendor=1", 8);   /* the program's trace */
+    CHECK(cpu.msg_trace != NULL, "a trace for the program");
     pthread_t t = start_main(&r, 1);   /* await p.sum(7) */
     kqvm_frame_message_t m;
     uint8_t* frame = NULL;
     CHECK(read_message(p, &m, &frame), "a MESSAGE on the data lane");
+    uint8_t id_bytes[KQVM_CALL_ID_BYTES];
+    CHECK(kqvm_call_id_parse(m.call_id.bytes, m.call_id.len, id_bytes), "its call id, 32 lowercase hex digits: %.*s",
+          (int)m.call_id.len, m.call_id.bytes);
+    CHECK(m.traceparent.len == 55 && memcmp(m.traceparent.bytes, parent, 36) == 0 &&
+              memcmp(m.traceparent.bytes + 36, parent + 36, 16) != 0 && memcmp(m.traceparent.bytes + 52, parent + 52, 3) == 0 &&
+              kqvm_traceparent_valid(m.traceparent.bytes, m.traceparent.len) && str_is(m.tracestate, "vendor=1"),
+          "its trace: the same trace id and flags, a parent id of its own, the state: %.*s %.*s", (int)m.traceparent.len,
+          m.traceparent.bytes, (int)m.tracestate.len, m.tracestate.bytes);
     CHECK(m.frame == 1 && str_is(m.target, "cnx://node-b/counter") && m.target_epoch == 3, "its target and epoch");
     CHECK(str_is(m.type, "Counter") && str_is(m.method, "sum"), "its method by type and name: %.*s %.*s",
           (int)m.type.len, m.type.bytes, (int)m.method.len, m.method.bytes);
@@ -343,6 +355,8 @@ static void test_going_out(uint64_t proxy, pairs_t* p) {
     uint8_t* value = int_value(49, &vlen);
     send_reply(p, m.correlation, 0, "", "", value, vlen);
     pal_free(value);
+    free(cpu.msg_trace);
+    cpu.msg_trace = NULL;
     free(frame);
     pthread_join(t, NULL);
     CHECK(r.status == KQVM_STATUS_HALTED && r.halt == 49, "the reply's value: status %d halt %d %s", (int)r.status,
@@ -389,9 +403,10 @@ static void test_going_out(uint64_t proxy, pairs_t* p) {
     t = start_main(&r, 0);   /* await p.get(), never answered */
     CHECK(read_message(p, &m, &frame), "a MESSAGE");
     char id[64];
-    snprintf(id, sizeof id, "node-a#%llu", (unsigned long long)m.correlation);
-    CHECK(m.delay_ms == 200 && str_is(m.call_id, id), "its delay, 200 ms, and its call id %s: %llu %.*s", id,
-          (unsigned long long)m.delay_ms, (int)m.call_id.len, m.call_id.bytes);
+    snprintf(id, sizeof id, "%.*s", (int)m.call_id.len, m.call_id.bytes);
+    CHECK(m.delay_ms == 200 && kqvm_call_id_parse(m.call_id.bytes, m.call_id.len, id_bytes) &&
+              m.traceparent.len == 0 && m.tracestate.len == 0,
+          "its delay, 200 ms, a call id of its own, no trace: %llu %s", (unsigned long long)m.delay_ms, id);
     send_ack(p, m.frame);
     free(frame);
     size_t clen = 0;
@@ -442,6 +457,7 @@ static void test_going_out(uint64_t proxy, pairs_t* p) {
     t = start_main(&r, 0);   /* await p.get() */
     CHECK(read_message(p, &m, &frame), "a MESSAGE to node-b");
     uint64_t correlation = m.correlation;
+    snprintf(id, sizeof id, "%.*s", (int)m.call_id.len, m.call_id.bytes);
     send_ack(p, m.frame);
     kqvm_frame_buf_init(&b);
     kqvm_frame_write_not_here(&b, m.frame, "node-c", 6);
@@ -449,8 +465,9 @@ static void test_going_out(uint64_t proxy, pairs_t* p) {
     kqvm_frame_buf_free(&b);
     free(frame);
     CHECK(read_message(&q, &m, &frame), "the same MESSAGE again, to node-c");
-    CHECK(m.correlation == correlation && str_is(m.method, "get") && str_is(m.target, "cnx://node-b/counter"),
-          "its correlation, its method and its target kept");
+    CHECK(m.correlation == correlation && str_is(m.method, "get") && str_is(m.target, "cnx://node-b/counter") &&
+              str_is(m.call_id, id),
+          "its correlation, its method, its target and its call id kept");
     send_ack(&q, m.frame);
     value = int_value(77, &vlen);
     g_number = 0;
@@ -529,8 +546,14 @@ static void test_isolated(kqvm_actor_registry_t* reg, uint64_t proxy) {
 }
 
 /* A MESSAGE from the peer: to `target`, `method` with `arg` (none when < 0). */
-static const char* g_call_id = NULL;   /* the next MESSAGEs' call id (NULL: none) and delay */
+/* the next MESSAGEs' call id (NULL: one of every call) and delay */
+static const char* g_call_id = NULL;
+#define CALL_ID_ANY "0123456789abcdef0123456789abcdef"
+#define CALL_ID_90 "90909090909090909090909090909090"
+#define CALL_ID_91 "91919191919191919191919191919191"
 static uint64_t g_delay_ms = 0;
+static const char* g_caller_package = NULL;   /* the next MESSAGEs' caller package, `g_caller_package_len` bytes */
+static uint32_t g_caller_package_len = 0;
 
 static void send_message(pairs_t* p, const char* target, const char* node, const char* method, const uint8_t sig[16],
                          int64_t arg, uint64_t sequence, uint64_t correlation) {
@@ -552,9 +575,11 @@ static void send_message(pairs_t* p, const char* target, const char* node, const
     m.call_kind = 2;
     m.correlation = correlation;
     m.caller.kind = 1;
+    m.caller.package.bytes = g_caller_package != NULL ? g_caller_package : "";
+    m.caller.package.len = g_caller_package != NULL ? g_caller_package_len : 0;
     m.caller.node.bytes = node;
     m.caller.node.len = (uint32_t)strlen(node);
-    m.call_id.bytes = g_call_id != NULL ? g_call_id : "";
+    m.call_id.bytes = g_call_id != NULL ? g_call_id : CALL_ID_ANY;
     m.call_id.len = (uint32_t)strlen(m.call_id.bytes);
     m.delay_ms = g_delay_ms;
     uint8_t* args = NULL;
@@ -595,7 +620,8 @@ static uint64_t test_coming_in(kqvm_actor_registry_t* reg) {
     CHECK(f != NULL && f[4] == KQVM_FRAME_REPLY && kqvm_frame_read_reply(f + 5, len - 5, &reply) == KQVM_FRAME_OK,
           "a REPLY on the data lane");
     if (f != NULL && f[4] == KQVM_FRAME_REPLY) {
-        CHECK(reply.correlation == 77 && reply.outcome == 0, "under the caller's correlation, a value");
+        CHECK(reply.correlation == 77 && reply.outcome == 0 && str_is(reply.call_id, CALL_ID_ANY),
+              "under the caller's correlation and its call id, a value");
         CHECK(int_read(reply.value, reply.value_len, 1) == 15, "5 + 10");
         send_ack(&p, reply.frame);
     }
@@ -614,6 +640,31 @@ static uint64_t test_coming_in(kqvm_actor_registry_t* reg) {
     CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text) ==
           KQVM_FRAME_OK && reason == KQVM_REFUSED_RIGHT, "a caller not of the link's node: refused, reason %u", reason);
     free(f);
+    /* a caller whose strings hold a unit separator or a NUL, which part its text: refused */
+    static const char* const bad_packages[2] = {"sh\x1fop", "sh\0op"};
+    for (int i = 0; i < 2; i++) {
+        g_caller_package = bad_packages[i];
+        g_caller_package_len = 5;
+        send_message(&p, "cnx://node-a/counter", "node-b", "sum", g_sig_sum, 1, 2, 79);
+        f = read_control(&p, &len);
+        CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text) ==
+              KQVM_FRAME_OK && reason == KQVM_REFUSED_UNREADABLE, "a caller holding %s: refused, reason %u",
+              i == 0 ? "U+001F" : "a NUL", reason);
+        free(f);
+    }
+    g_caller_package = NULL;
+    g_caller_package_len = 0;
+    /* a call id that is not 32 lowercase hexadecimal digits: refused (A.9 r. 18) */
+    static const char* const bad_ids[3] = {"", "0123456789ABCDEF0123456789abcdef", "node-b#79"};
+    for (int i = 0; i < 3; i++) {
+        g_call_id = bad_ids[i];
+        send_message(&p, "cnx://node-a/counter", "node-b", "sum", g_sig_sum, 1, 2, 79);
+        f = read_control(&p, &len);
+        CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text) ==
+              KQVM_FRAME_OK && reason == KQVM_REFUSED_UNREADABLE, "a call id '%s': refused, reason %u", bad_ids[i], reason);
+        free(f);
+    }
+    g_call_id = NULL;
     send_message(&p, "cnx://node-a/counter", "node-b", "nothing", g_sig_sum, 1, 3, 80);
     f = read_control(&p, &len);
     CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text) ==
@@ -643,7 +694,7 @@ static uint64_t test_coming_in(kqvm_actor_registry_t* reg) {
     free(f);
 
     printf("coming in: a call id and a delay; a CANCEL before its MESSAGE; a delay ended\n");
-    g_call_id = "node-b#90";
+    g_call_id = CALL_ID_90;
     g_delay_ms = 5000;
     send_message(&p, "cnx://node-a/counter", "node-b", "sum", g_sig_sum, 2, 6, 90);
     f = read_frame(p.data[1], &len);
@@ -652,18 +703,19 @@ static uint64_t test_coming_in(kqvm_actor_registry_t* reg) {
     free(f);
     kqvm_frame_buf_t cb;
     kqvm_frame_buf_init(&cb);
-    kqvm_frame_write_cancel(&cb, "node-b#91", 9);
+    kqvm_frame_write_cancel(&cb, CALL_ID_91, 32);
     write_all(p.control[1], cb.data, cb.len);
     kqvm_frame_buf_free(&cb);
     usleep(100000);   /* the CANCEL taken before the MESSAGE comes, by the other lane */
-    g_call_id = "node-b#91";
+    g_call_id = CALL_ID_91;
     send_message(&p, "cnx://node-a/counter", "node-b", "get", g_sig_get, -1, 7, 91);
     g_call_id = NULL;
     g_delay_ms = 0;
     kqvm_actor_t* actor = kqvm_actor_lookup(reg, counter);
     uint64_t expired = kqvm_remote_expired_dropped();
     CHECK(actor != NULL && kqvm_actor_mailbox_post_remote(kqvm_actor_dispatch_scheduler(reg, actor), actor, k[2].v.u,
-                                                         NULL, 0, KQVM_ACTOR_MSG_WAIT, link, 93, 1, NULL, NULL),
+                                                         NULL, 0, KQVM_ACTOR_MSG_WAIT, link, 93, 1, NULL, NULL, NULL,
+                                                         (const uint8_t*)CALL_ID_ANY, NULL),
           "a call whose delay ended before it runs");
     for (int i = 0; i < 200 && kqvm_remote_expired_dropped() == expired; i++) usleep(10000);
     CHECK(kqvm_remote_expired_dropped() == expired + 1, "not run, counted");

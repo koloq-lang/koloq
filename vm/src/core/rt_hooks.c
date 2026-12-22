@@ -141,6 +141,7 @@ static int kqvm_actor_run_hook_sync(kqvm_actor_registry_t* reg, kqvm_actor_t* ac
     msg.correlation_id = 0;
     msg.timer_name_idx = 0;
     msg.is_lifecycle = 1;
+    msg.is_hook = 1;   /* its caller stays the one of the message it runs within */
     msg.is_signal = 0;
     msg.signal_type = 0;
     msg.signal_rank = 0;
@@ -338,12 +339,6 @@ void kqvm_actor_run_one_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor,
          * `await` raises CancelledException */
         return;
     }
-    if (msg->deadline_ns != 0 && kqvm_clock_monotonic_ns() > msg->deadline_ns) {
-        /* a call from another node whose delay ended before it ran: not run, counted; its caller has
-         * given up already (3.5 r. 12) */
-        kqvm_remote_note_expired();
-        return;
-    }
     if (msg->bound_epoch != 0 && msg->bound_epoch != kqvm_actor_epoch_of(actor)) {
         /* a timer or a signal of an instance a restart abandoned: not the fresh one's (no reply
          * waits for it) */
@@ -361,6 +356,29 @@ void kqvm_actor_run_one_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor,
             kqvm_actor_fail_skipped_message(reg, msg, 1);
             return;
         }
+    }
+    if (msg->expire_ns != 0 && kqvm_clock_monotonic_ns() > msg->expire_ns) {
+        /* a call whose deadline passed before it began: not run, counted -- from another node
+         * (frames.md), under its chain's deadline, or under its caller's own when its class says
+         * `[mailbox] expired = "drop"`. A future that still waits for it here fails with
+         * ActorTimeoutException; no onError, no supervision, as a message a full mailbox drops. */
+        pal_mutex_lock(actor->mailbox_mutex);
+        actor->mailbox_expired++;
+        pal_mutex_unlock(actor->mailbox_mutex);
+        if (msg->remote_link != 0) {
+            kqvm_remote_note_expired();
+        } else if (msg->kind != KQVM_ACTOR_MSG_CALL && msg->correlation_id != 0 && !actor->heap_released) {
+            static const char text[] = "call expired before it began";
+            uint64_t exc = kqvm_cpu_new_exception(&actor->cpu, "koloq_actor_timeout_exception", text, sizeof text - 1);
+            kqvm_value_transfer_t* t = exc != 0 ? kqvm_value_transfer_capture(&actor->cpu, exc) : NULL;
+            if (t != NULL) {
+                kqvm_actor_registry_fail_reply_with(reg, msg->correlation_id,
+                                                   kqvm_val_u64(KQVM_TYPE_UINT64, (uint64_t)(uintptr_t)t));
+            } else {
+                kqvm_actor_registry_fail_reply(reg, msg->correlation_id);
+            }
+        }
+        return;
     }
     if (!kqvm_actor_gone_message_runs(reg, actor, msg)) {
         return;   /* a `gone` whose mark unwatch took: dropped */
