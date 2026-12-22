@@ -105,7 +105,7 @@ What you can do from it:
 
 | On | Actions |
 |---|---|
-| the view's title | *Add Dependency*, *Lock Dependencies* (when the lock is out of date), *Refresh*; in its menu *Clean Project…* and *Fetch Dependencies* (`koloq fetch`) |
+| the view's title | *Add Dependency*, *Lock Dependencies* (when the lock is out of date), *Refresh*; in its menu *Koloq: Clean Project (.koloq/ & target/)* and *Fetch Dependencies* (`koloq fetch`) |
 | a package | *Build*; for a package with a program, *Run*, *Debug* and *Profile Program*; *Clean…* (the list of what goes, then a confirmation) |
 | a dependency | *Update* (`koloq update`), *Remove* (after a confirmation), *Why Is It Here?* (`koloq why`), *Open Its koloq.toml* (a path dependency), *Show Built Package* (a `.kqp` one) |
 | a tool | *Run Tool…* (asks its arguments, runs `koloq exec <tool> -- <args>`), *Why Is It Here?* |
@@ -176,7 +176,8 @@ and where its workspace ends, is in [Appendix H](appendix-h-koloq-lsp.md).
 - **Code actions**: the quick fixes that have one safe correction, and the completion of a
   function's doc-comment.
 
-Take this function, written in a package's source:
+Take this function, followed by two calls, as entries typed in `koloq-repl`
+([Appendix M](appendix-m-koloq-repl.md)); in a package's source, the function is the same:
 
 ```koloq
 /#
@@ -234,9 +235,9 @@ VS Code, **Koloq: Open Documentation in Browser** in the browser. See
 | **Koloq: Run Project** | `koloq run` |
 | **Koloq: Run Project with Arguments…** | asks the program's arguments (quotes group, a backslash escapes), remembers them for the package, runs `koloq run -- <arguments>` |
 | **Koloq: Run Package of Current File** | runs the package of the active `.kq` file: the ▶ button of the editor's title |
-| **Koloq: Clean Project** | asks what to clean (everything, a profile, the documentation, `.koloq/`, a member), lists what would go with its size, and removes it only once you confirm — saying so when that includes run-time data |
-| **Koloq: Switch Build Profile** | `debug`, `release`, or a profile of `koloq.toml` |
-| **Koloq: Update Lockfile** | `koloq lock` |
+| **Koloq: Clean Project (.koloq/ & target/)** | asks what to clean (everything, a profile, the documentation, `.koloq/`, a member), lists what would go with its size, and removes it only once you confirm — saying so when that includes run-time data |
+| **Koloq: Switch Build Profile** | `debug` or `release` |
+| **Koloq: Update Lockfile (koloq.lock)** | `koloq lock` |
 | **Koloq: Show Dependency Tree** | `koloq tree` |
 | **Koloq: Environment Doctor** | `koloq env doctor`: what is wrong in the project's environment |
 | **Koloq: Write OpenRPC Document** | `koloq openrpc`, then opens the document; offers to add `schemas = true` when the package lacks it |
@@ -300,7 +301,7 @@ caller's method named by `replyto`.
 Start it with:
 
 - **F5** without a `launch.json`: the package of the active `.kq` file (or of the folder);
-- **Koloq: Debug Project**, **Koloq: Debug Current File** — both run to the first
+- **Koloq: Debug Project (koloq)**, **Koloq: Debug Current File** — both run to the first
   breakpoint — or **Koloq: Debug Current File, Stopping at the Start of main**, to step from
   the beginning;
 - *Debug* on a package of the *Koloq Project* view;
@@ -456,7 +457,8 @@ instructions by family. Building is `koloq`'s: the extension has no command that
 file alone.
 
 A **compiled file** — `.kqo`, `.kqx`, `.kqs`, `.kqd` — opens on a page with its name, kind and
-size, and a **Disassemble** button (also in the explorer's menu): `kqdis --source` writes its
+size, and a **Disassemble** button (also in the Command Palette, and in the explorer's menu of a
+`.kqo` or a `.kqd` file): `kqdis --source` writes its
 KQA, each instruction followed by its typed operation and preceded by its source line, which
 opens in the editor described above. From there, *Go to Definition* on a source mark leads to
 that line of the `.kq` file. The other way, **Show Instructions for This Line**, in a `.kq`
@@ -496,7 +498,7 @@ A duration is written as systemd writes one (`"30s"`, `"1min 30s"`), a size as
 |---|---|---|
 | `koloq.cliPath` | — | the directory of the toolchain's commands; else `KOLOQ_STD_BIN`, else `koloq` on the `PATH` |
 | `koloq.stdLibPath` | — | the standard library; else `KOLOQ_STD_LIB`, else `lib/` beside `bin/` |
-| `koloq.build.defaultProfile` | `debug` | the build profile: `debug`, `release` or a profile of `koloq.toml` |
+| `koloq.build.defaultProfile` | `debug` | the build profile: `debug` or `release` |
 | `koloq.build.offline` | `false` | build offline: the store only, never the network |
 | `koloq.build.locked` | `false` | refuse a build that would change `koloq.lock` (`--locked`) |
 | `koloq.build.features` | `[]` | the features to enable |
@@ -527,6 +529,7 @@ A duration is written as systemd writes one (`"30s"`, `"1min 30s"`), a size as
 | `kqa.format.normalizeInstructionCase` | `true` | write the mnemonics in lower case |
 | `kqa.format.keepConsecutiveBlankLines` | `1` | the most consecutive blank lines kept |
 | `kqa.labels.*`, `kqa.slots.*` | | colour, weight, background and border of labels and of `r<k>` slots in `.kqa` files |
+| `kqa.labels.afterText` | — | a text shown after each label of a function |
 
 A change of a path setting restarts the language server once you stop typing. The path
 settings are checked at start-up and when they change: a warning names the setting that is
