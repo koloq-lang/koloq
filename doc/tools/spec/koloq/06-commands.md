@@ -546,8 +546,8 @@ a warning). With `-p`, or inside a member, only that member and what it needs ar
 
 **Tools** (2.14, 3.8). A tool is built from its own graph, as a dependency is (rule 5),
 **always with the `release` profile**, whatever the build's: once per version, checksum,
-toolchain version and standard library, in its build entry of the store,
-`build/<name>/<version>-<h>/release-<toolchain>-std<s>/` (5.2), which then holds its
+toolchain version, standard library and dependencies, in its build entry of the store,
+`build/<name>/<version>-<h>/release-<toolchain>-std<s>[-d<d>]/` (5.2), which then holds its
 program `<name>.kqx`, the `.kqd` of its dynamic dependencies, and its resources under
 `resources/<package>/` (2.10). A tool given by `path` is built there too, its checksum
 recomputed, as a path dependency. `Compiling` names it `<name> <version> (tool)`. When

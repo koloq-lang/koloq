@@ -615,7 +615,7 @@ Everything fetched or compiled for dependencies lives in one store per machine,
 ```text
 ~/.koloq/
 ├── store/<name>/<version>-<hash>/                   dependency sources, read-only
-├── build/<name>/<version>-<hash>/<profile>-<tc>/     their compiled libraries
+├── build/<name>/<version>-<hash>/<profile>-<tc>/     their compiled libraries, one per set of dependencies
 ├── git/<host>/<path>.git                             git clones (fetch cache)
 ├── index/<host>/<path>/                              package index clones
 ├── kqp/<name>/<version>-<h>.kqp, <version>-<h>/      built packages, and their content unpacked

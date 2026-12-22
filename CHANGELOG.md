@@ -9,6 +9,12 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **koloq: a dependency built in the store is keyed on its own dependencies**. Its build entry
+  is `<profile>-<toolchain>-std<s>-d<d>/`, `<d>` the SHA-256 of what it depends on (name,
+  version, checksum): when a path dependency's sources change, the packages that depend on it
+  are compiled again instead of being reused and refused by the linker
+  (`KQL-E004: ... was compiled against another API`). What earlier builds put in the build
+  cache is compiled again once.
 - **A message's call id and its trace: `lang.actor.message_id()`, `trace_id()` and
   `trace_begin(traceparent, tracestate)`**. Every call has an id of 128 bits, 32 lowercase
   hexadecimal digits, a call without a reply too, kept when it is sent again; a handling keys an
