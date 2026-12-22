@@ -1265,6 +1265,9 @@ static int kqvm_vm_actor_offer(kqvm_cpu_t* cpu, kqvm_actor_t* target, uint64_t t
         uint64_t own = kqvm_clock_monotonic_ns() + (uint64_t)cpu->post_delay_ms * 1000000u;
         if (deadline == 0 || own < deadline) deadline = own;
     }
+    /* past which it does not run: its chain's deadline; its own too when its class asks
+     * (`[mailbox] expired = "drop"`) */
+    uint64_t expire = target->supervision != NULL && target->supervision->expired_drop ? deadline : inherited_deadline;
     /* its trace: the sender's, under a span of its own (KAM 2.11 r. 12, 16) */
     char* trace = kqvm_trace_child(cpu->msg_trace);
     kqvm_actor_message_t* dropped = NULL;
@@ -1274,7 +1277,7 @@ static int kqvm_vm_actor_offer(kqvm_cpu_t* cpu, kqvm_actor_t* target, uint64_t t
         pal_mutex_lock(dispatch->mutex);
         outcome = kqvm_actor_mailbox_offer(target, method, n > 0 ? vals : NULL, n, cpu->actor_id, kind, correlation,
                                           token, &dropped, NULL, ctx, cancel, deadline,
-                                          inherited_deadline, trace);
+                                          expire, trace);
         /* `pending` counts each message until it is handled: a queued one from now (it enters
          * the mailbox later, uncounted again), a replacement under "drop-oldest" in the place of
          * the message it dropped */
@@ -1293,7 +1296,7 @@ static int kqvm_vm_actor_offer(kqvm_cpu_t* cpu, kqvm_actor_t* target, uint64_t t
     } else {
         outcome = kqvm_actor_mailbox_offer(target, method, n > 0 ? vals : NULL, n, cpu->actor_id, kind, correlation,
                                           token, &dropped, NULL, ctx, cancel, deadline,
-                                          inherited_deadline, trace);
+                                          expire, trace);
     }
     if (dropped != NULL) {
         kqvm_actor_fail_dropped(cpu, target, dropped);

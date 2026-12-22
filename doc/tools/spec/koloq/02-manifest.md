@@ -720,8 +720,8 @@ they mean, and the VS Code extension reads the same file to complete and documen
    the place from there (`factory`, `message and signal in expose.http`). Under a code, an
    unknown key reads `unknown key `kinds`; allowed: name, class, kind, …`. The messages:
    `unknown key 'delivry' in [messages] (mesh: delivery, dedup_window, …)`;
-   `unknown key 'limt' in [mailbox] (runtime: limit, when_full; mesh: monitor, …)` (a
-   warning without Actor Mesh, then `(runtime: limit, when_full)`);
+   `unknown key 'limt' in [mailbox] (runtime: limit, when_full, expired; mesh: monitor, …)` (a
+   warning without Actor Mesh, then `(runtime: limit, when_full, expired)`);
    `unknown table [mailbx] (runtime: did you mean [mailbox]?)`, `(not runtime's)`;
    `unknown table [durabilty] (mesh: did you mean [durability]?)`, or `(neither koloq's
    nor mesh's)`; `interval in [durability] is a duration ("15min"), not 15`;

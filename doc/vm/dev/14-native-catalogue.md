@@ -211,6 +211,15 @@ principal, user, user namespace. `lang.actor` cuts it into the structure.
   out of memory. A `tracestate` over 512 bytes or with a byte outside the printable ASCII is
   dropped.
 
+**The calls an actor dropped past their deadline**, `0x0539` `ACTOR_EXPIRED` (`lang.actor`'s
+`ActorInfo.expired()`), a `case` of `src/core/rt_natives.c`: `(a: Actor) -> int64`,
+`kqvm_actor_t.mailbox_expired` read under the mailbox's lock; -1 for no actor. A message is
+dropped as it would begin (`kqvm_actor_run_one_message`, `src/core/rt_hooks.c`) when
+`kqvm_actor_message_t.expire_ns` has passed: a call from another node's deadline, its chain's,
+or its caller's `within` when its class says `[mailbox] expired = "drop"`
+(`kqvm_supervision_config_t.expired_drop`). A local call a future waits for fails it with an
+ActorTimeoutException made in the callee's heap and moved to the caller, as `"drop-oldest"` does.
+
 ## 14.3 `root`: the language runtime
 
 Natives the compiler emits for language constructs: indexing a map, the `==` equality

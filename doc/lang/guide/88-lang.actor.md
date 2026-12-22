@@ -98,6 +98,7 @@ export class ActorInfo {
     fn pool() -> string              // owning pool name ("actors": the default pool)
     fn mailbox_size() -> int32       // messages waiting, those waiting for room included
     fn dropped() -> int64            // messages dropped because the mailbox was full
+    fn expired() -> int64            // calls dropped because their deadline passed before they began
     fn mailbox_limit() -> int32      // the mailbox's bound, 0 when it has none
     fn waiting_for_room() -> int32   // senders blocked by a full mailbox under "block"
     fn last_served() -> int64        // when it last began a message, ms since the epoch (0: never)
@@ -123,7 +124,8 @@ program turns actors over. A message sent to a stopped actor still fails with an
 ([chapter 44](44-supervision-pools.md#a-bounded-mailbox)): the messages waiting when the
 snapshot was taken, and those dropped since the actor was spawned — calls without a reply
 refused, the oldest replaced under `"drop-oldest"`, timer firings. Both are 0 for an actor
-whose mailbox has no bound.
+whose mailbox has no bound. `expired()` counts the calls dropped because their deadline passed
+before they began ([chapter 44](44-supervision-pools.md#a-call-past-its-deadline)).
 
 `mailbox_limit()` is the bound itself, and `waiting_for_room()` the senders a full mailbox
 holds back under `"block"`: a count that grows while the actor falls behind. `last_served()`

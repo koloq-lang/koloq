@@ -15,7 +15,12 @@ What the next published build brings, gathered here until it is cut.
   effect outside the program on it and its caller. The program takes a W3C trace with
   `trace_begin`, and every call it sends carries it on, under a span of its own, in the program and
   over links. An `await ... within` now gives its callee that deadline (`remaining_ms()`), when it
-  ends before the caller's own. Guide chapter 88.9.
+  ends before the caller's own; the message still runs when it begins past it, with no time
+  left. Guide chapter 88.9.
+- **`[mailbox] expired = "drop"` in an actor class's descriptor**: a call whose caller's
+  deadline passed before it began does not run, and is counted (`ActorInfo.expired()`); the
+  default, `"run"`, runs it with no time left. A future still waiting for a call dropped past
+  its deadline fails with `ActorTimeoutException`. Guide chapter 44.1.
 - **Links: a `MESSAGE` frame's call id is 32 hexadecimal digits, never empty**, and its `REPLY`
   writes it again; a `MESSAGE` with an empty call id, as the nodes of earlier builds write for a
   call without a reply, is refused (reason 6). Update every node of a mesh together.

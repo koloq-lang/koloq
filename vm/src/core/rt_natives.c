@@ -93,6 +93,7 @@
 #define KQVM_NATIVE_ID_ACTOR_TRACE_ID 0x0536u         /* () -> string */
 #define KQVM_NATIVE_ID_ACTOR_MESSAGE_CALLER 0x0537u   /* () -> string */
 #define KQVM_NATIVE_ID_ACTOR_TRACE_BEGIN 0x0538u      /* (traceparent: string, tracestate: string) -> bool */
+#define KQVM_NATIVE_ID_ACTOR_EXPIRED 0x0539u          /* (a: Actor) -> int64 */
 
 /* `math`/`io`/`random`/`convert` own id #defines and handler
  * bodies live in dedicated files under src/native/ (math_natives.c,
@@ -1035,6 +1036,22 @@ static int kqvm_native_actor_trace_begin(kqvm_cpu_t* cpu) {
     return 1;
 }
 
+/* actor_expired(a) -> int64: the calls `a` dropped because their deadline passed before they began
+ * (kqvm_actor_t.mailbox_expired); -1 for no actor. */
+static int kqvm_native_actor_expired(kqvm_cpu_t* cpu) {
+    size_t d0;
+    kqvm_val_t a = kqvm_native_read_stack(cpu, 0, &d0);
+    kqvm_actor_t* actor = cpu->actor_registry != NULL ? kqvm_actor_lookup(cpu->actor_registry, a.as.u64) : NULL;
+    int64_t n = -1;
+    if (actor != NULL) {
+        pal_mutex_lock(actor->mailbox_mutex);
+        n = (int64_t)actor->mailbox_expired;
+        pal_mutex_unlock(actor->mailbox_mutex);
+    }
+    kqvm_native_write_stack(cpu, d0, kqvm_val_i64(KQVM_TYPE_INT64, n));
+    return 1;
+}
+
 /* actor_future_cancel(f) -> bool: cancels the call of `f` before its reply -- its `await` raises
  * CancelledException, and the callee's message is cancelled: not run if it still waits in the
  * mailbox, seen at its next `await` if it runs, and by the calls it made. false when the reply
@@ -1184,6 +1201,8 @@ int kqvm_native_call(kqvm_cpu_t* cpu, uint32_t native_id) {
             return kqvm_native_actor_trace_id(cpu);
         case KQVM_NATIVE_ID_ACTOR_TRACE_BEGIN:
             return kqvm_native_actor_trace_begin(cpu);
+        case KQVM_NATIVE_ID_ACTOR_EXPIRED:
+            return kqvm_native_actor_expired(cpu);
         case KQVM_NATIVE_ID_ACTOR_FUTURE_CANCEL:
             return kqvm_native_actor_future_cancel(cpu);
         case KQVM_NATIVE_ID_ARRIVAL_HOLD:

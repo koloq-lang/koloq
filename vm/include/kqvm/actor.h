@@ -265,6 +265,9 @@ typedef struct kqvm_actor {
      * admitted in order as the mailbox empties. */
     size_t mailbox_counted;
     uint64_t mailbox_dropped;
+    /* The messages dropped because their deadline passed before they began (lang.actor's
+     * `expired()`), under mailbox_mutex. */
+    uint64_t mailbox_expired;
     kqvm_actor_message_t* overflow_head;
     kqvm_actor_message_t* overflow_tail;
     size_t overflow_count;
@@ -672,6 +675,10 @@ typedef struct kqvm_supervision_config {
     /* `[mailbox] limit` (0: no bound) and `when_full`. */
     uint32_t mailbox_limit;
     kqvm_mailbox_full_t when_full;
+    /* `[mailbox] expired = "drop"`: a message of this process whose deadline passed before it began
+     * does not run (kqvm_actor_message_t.expire_ns takes its deadline); "run", 0, the default: it runs
+     * with no time left, past the `within` of a caller that gave up. */
+    uint8_t expired_drop;
 
     /* `[stream] credits` (0: KQVM_STREAM_CREDITS_DEFAULT) and `when_full` ("wait", the producer
      * waits for room; "drop-oldest"): the streams its methods give (`yield`). */
