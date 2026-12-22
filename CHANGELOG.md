@@ -9,6 +9,10 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **An exception from another node keeps its fields**: a class of the program thrown by an actor
+  of another node is raised with every field its node gave it (a `retry_after_ms`, a `reason`),
+  where they came back at 0 or empty. Its `cause` stays on its node and comes back as none.
+  `serialize` and an image now write an exception the same way, where they refused it.
 - **A message's call id and its trace: `lang.actor.message_id()`, `trace_id()` and
   `trace_begin(traceparent, tracestate)`**. Every call has an id of 128 bits, 32 lowercase
   hexadecimal digits, a call without a reply too, kept when it is sent again; a handling keys an

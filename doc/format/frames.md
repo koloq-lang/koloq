@@ -121,8 +121,11 @@ it -- its kind, package, application, namespace and actor, which it cannot check
 the user of the system the peer runs as (its number on POSIX, its SID on Windows), empty under TLS,
 where the certificate proves the node and no user.
 
-**A failure without a writing.** An exception whose object has no writing comes back by its class
-and its text. This program then raises that class when it has it and the class descends from
+**An exception.** A `REPLY` of outcome 1 holds the exception as a value when it has a writing:
+its class and every field but its `cause`, which is not written (serialize.md section 2) and
+comes back as none; the caller raises that object, its fields as the actor's node gave them.
+**A failure without a writing.** An exception whose object has no writing (a field it holds
+cannot be written) comes back by its class and its text. This program then raises that class when it has it and the class descends from
 `Exception`, and `RemoteFailureException` otherwise.
 
 A frame longer than 64 KiB on the data lane goes as `CHUNK`s, interleaved with the other

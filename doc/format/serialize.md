@@ -45,7 +45,8 @@ for each type:
 ```
 
 A class lists **every** field of an object of that class, its parents' included, in the order
-of its layout; a field marked `transient` is not listed (it is neither written nor read). A
+of its layout; a field marked `transient` is not listed (it is neither written nor read), nor is
+an exception's `cause` (`Exception.cause`, an address in its process: read back as none). A
 shape that names another type of the table (section 3) gives its index; the table holds every
 type the value reaches: each class an object of the graph has as its dynamic class, each
 struct, tuple, enum and variant a field or an element is of.
