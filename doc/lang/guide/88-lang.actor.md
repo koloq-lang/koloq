@@ -522,7 +522,7 @@ io.println("{taken} {lang.actor.trace_id()}")   // prints true 4bf92f3577b34da6a
 An `await ... within` also gives its callee a **deadline**: `remaining_ms()` there counts down from
 the limit, or from what is left of the caller's own deadline when that ends sooner -- a nested call's
 deadline only shortens. A plain `await` passes on the caller's deadline alone, and a call without a
-reply none; `within 0` gives a deadline already reached. A message whose caller stopped waiting
+reply none; `within 0` gives a deadline of 1 ms. A message whose caller stopped waiting
 before it began still runs (41.5), with no time left: `remaining_ms()` is `0`, and its own `await`s
 end at once.
 

@@ -348,6 +348,15 @@ void kqvm_actor_run_one_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor,
         kqvm_actor_fail_skipped_message(reg, msg, 1);
         return;
     }
+    if (actor->stop_requested >= 2) {
+        /* Stopping: `onStop` is the one message it still runs. */
+        if (actor->stop_requested == 2 && msg->is_lifecycle && msg->method_id == actor->stop_target) {
+            actor->stop_requested = 3;
+        } else {
+            kqvm_actor_fail_skipped_message(reg, msg, 1);
+            return;
+        }
+    }
     if (msg->expire_ns != 0 && kqvm_clock_monotonic_ns() > msg->expire_ns) {
         /* a call whose deadline passed before it began: not run, counted -- from another node
          * (frames.md), under its chain's deadline, or under its caller's own when its class says
@@ -370,15 +379,6 @@ void kqvm_actor_run_one_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor,
             }
         }
         return;
-    }
-    if (actor->stop_requested >= 2) {
-        /* Stopping: `onStop` is the one message it still runs. */
-        if (actor->stop_requested == 2 && msg->is_lifecycle && msg->method_id == actor->stop_target) {
-            actor->stop_requested = 3;
-        } else {
-            kqvm_actor_fail_skipped_message(reg, msg, 1);
-            return;
-        }
     }
     if (!kqvm_actor_gone_message_runs(reg, actor, msg)) {
         return;   /* a `gone` whose mark unwatch took: dropped */
