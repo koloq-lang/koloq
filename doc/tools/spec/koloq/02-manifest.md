@@ -633,8 +633,12 @@ they mean, and the VS Code extension reads the same file to complete and documen
      `files = ["<kind>"]`: the presence of that `[[file]]` applies the schema to that file
      alone (a `security.toml` in a package without `[mesh]`); a kind no `[[file]]`
      declares is an error.
-   - `[[file]]` (`kind`, `path`, `about`): a file of the package the schema governs whole.
-     `manifest` (`koloq.toml`), `descriptor` (each `<runtime dir>/<Class>.actor`) and
+   - `[[file]]` (`kind`, `path`, `about`, `needs`): a file of the package the schema governs
+     whole. `needs = { any = [...], code = …, message = … }` allows the file only in a package
+     that has one of `"published-name"` (a name the manifest publishes, by `published-as`) and
+     `"exported-interface"` (an actor interface the package's code exports), checked after
+     compiling: `error[KAM-E120]: security.toml: the package publishes no name and exports no
+     interface`. `manifest` (`koloq.toml`), `descriptor` (each `<runtime dir>/<Class>.actor`) and
      `runtime-config` (the `<runtime dir>/runtime.toml` of a program) are always known.
    - `[[table]]`: `file` (`manifest`, `descriptor`, `runtime-config` or a `[[file]]`'s kind),
      `path` (its segments separated by `.`, a `<name>` segment a name the author chooses,
@@ -775,7 +779,16 @@ they mean, and the VS Code extension reads the same file to complete and documen
      package or a dependency exports, that the class the key `of` names implements, `../class`
      reading the table that holds this one; with `kind = "member"`, each element is
      `"<module>.<Interface>.<member>"` and the member one of the interface's: `jsonrpc in
-     expose: cart.Basket does not implement cart_api.CartApi`); `route` (checked
+     expose: cart.Basket does not implement cart_api.CartApi`); `published-by-package`
+     (checked before compiling: the value of `key`, `"kam:<name>"`, is a name the manifest
+     publishes, of any kind, and `"kam:<prefix>.*"` covers at least one; a package that
+     publishes none is told where the value belongs: `[[access.name]] target = "kam:carts":
+     the package publishes no name kam:carts`); `interface-of-package` (the value of `key` is
+     an actor interface the package's own code exports; with `kind = "member"`,
+     `"<module>.<Interface>.<member>"` is a member of one; an interface a dependency exports, or
+     a package that exports none, is told where the value belongs: `[[access.interface]]
+     target = "cart_api.CartApi": the interface is exported by a dependency: its roles go in
+     the security.toml of the package that exports it`); `route` (checked
      before compiling: the route `key` names, `"<METHOD> <path>"`, names no parameter twice;
      `{key}` is in its path where the conditions `keyed` hold and refused elsewhere; its
      `message` or `signal` is a member of an interface an array of the table that holds it
