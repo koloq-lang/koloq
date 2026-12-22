@@ -5130,10 +5130,12 @@ example.kq:5:23: error[KQC-E371]: the left operand of `??` is never nil: it is i
 ### KQC-E372 — A generic typedef named without its types
 
 A generic typedef or alias is a type once its types are written: `Result<int32>`
-(spec 3.12 rule 4).
+(spec 3.12 rule 4). A struct written as a generic typedef is named
+`struct Page<string>` or `Page<string>`, never `struct Page` alone.
 
 **Messages**
 - `'NAME' is a generic typedef: name its types, 'NAME<T>'`
+- `'NAME' is a generic typedef: name its types, 'struct NAME<T>'`
 
 **Example**
 ```koloq no-check
@@ -5151,7 +5153,23 @@ fn main() {
 example.kq:5:10: error[KQC-E372]: 'Result' is a generic typedef: name its types, 'Result<T>'
 ```
 
-**Fix.** Write its types: `fn f(r : Result<int32>)`.
+```koloq no-check
+program example
+
+typedef Page<T> struct { items : array<T>, total : int32 }
+
+fn count(p : struct Page) -> int32 {
+    return p.total
+}
+
+fn main() {
+}
+```
+```text
+example.kq:5:14: error[KQC-E372]: 'Page' is a generic typedef: name its types, 'struct Page<T>'
+```
+
+**Fix.** Write its types: `fn f(r : Result<int32>)`, `fn count(p : struct Page<string>)`.
 
 ### KQC-E373 — A generic typedef that names itself with other types
 
