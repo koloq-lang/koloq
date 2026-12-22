@@ -197,7 +197,7 @@ static void kqvm_vm_actor_set_caller(kqvm_actor_t* actor, uint64_t sender, kqvm_
 /* The call id and the trace of the message the actor runs now (lang.actor.message_id, trace_id):
  * the message gives them to its CPU once, as its caller; its frame laid out again (after
  * onBeforeMessage) keeps what was given, and an id drawn meanwhile. A signal and a lifecycle message
- * have no call id (KAM 2.11 r. 18), and no message of the runtime has a trace. */
+ * have no call id (kqvm.md 11), and no message of the runtime has a trace. */
 static void kqvm_vm_actor_set_context(kqvm_cpu_t* cpu, kqvm_actor_message_t* msg) {
     if (msg->context_given) return;
     msg->context_given = 1;
@@ -1258,7 +1258,7 @@ static int kqvm_vm_actor_offer(kqvm_cpu_t* cpu, kqvm_actor_t* target, uint64_t t
     }
     /* the deadline its handling runs under: an `await` or an `async` passes on the one its sender runs
      * under, and an `await ... within` its own limit when that ends sooner -- a nested call's deadline
-     * only shortens (2.11 r. 12); a message without a reply gets none (r. 17) */
+     * only shortens; a message without a reply gets none (kqvm.md 11) */
     uint64_t inherited_deadline = kind != KQVM_ACTOR_MSG_CALL ? cpu->call_deadline_ns : 0;
     uint64_t deadline = inherited_deadline;
     if (kind == KQVM_ACTOR_MSG_WAIT && cpu->post_within && cpu->post_delay_ms != 0) {
@@ -1268,7 +1268,7 @@ static int kqvm_vm_actor_offer(kqvm_cpu_t* cpu, kqvm_actor_t* target, uint64_t t
     /* past which it does not run: its chain's deadline; its own too when its class asks
      * (`[mailbox] expired = "drop"`) */
     uint64_t expire = target->supervision != NULL && target->supervision->expired_drop ? deadline : inherited_deadline;
-    /* its trace: the sender's, under a span of its own (KAM 2.11 r. 12, 16) */
+    /* its trace: the sender's, under a span of its own (frames.md, "The trace") */
     char* trace = kqvm_trace_child(cpu->msg_trace);
     kqvm_actor_message_t* dropped = NULL;
     kqvm_scheduler_t* dispatch = kqvm_actor_dispatch_scheduler(cpu->actor_registry, target);

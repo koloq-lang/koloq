@@ -1017,7 +1017,7 @@ int kqvm_remote_post(kqvm_cpu_t* cpu, uint64_t proxy, uint64_t link, const char*
     m.delay_ms = kind == KQVM_ACTOR_MSG_WAIT    ? cpu->post_delay_ms
                  : kind == KQVM_ACTOR_MSG_ASYNC ? kqvm_cpu_call_limit_ms(cpu, 0)
                                                : 0;
-    /* its call id, drawn now, with or without a reply (KAM 2.11 r. 4, 5): the same when a NOT-HERE
+    /* its call id, drawn now, with or without a reply (frames.md, "The delay, the call id and CANCEL"): the same when a NOT-HERE
      * sends it again, the one its CANCEL names; and its trace, the sender's under a span of its own */
     char call_id[KQVM_CALL_ID_HEX + 1];
     uint8_t id[KQVM_CALL_ID_BYTES];
@@ -1421,7 +1421,7 @@ static void on_message(uint64_t link, const uint8_t* body, size_t len) {
             }
         }
     }
-    /* its trace, kept for its handling; one that cannot be read is none, never a refusal (2.11 r. 21) */
+    /* its trace, kept for its handling; one that cannot be read is none, never a refusal (frames.md, "The trace") */
     char* trace = kqvm_trace_make(m->traceparent.bytes, m->traceparent.len, m->tracestate.bytes, m->tracestate.len);
     if (!kqvm_actor_mailbox_post_remote(kqvm_actor_dispatch_scheduler(g_reg, actor), actor, method, vals, m->arg_count,
                                        kind, link, kind == KQVM_ACTOR_MSG_CALL ? 0 : m->correlation, deadline,

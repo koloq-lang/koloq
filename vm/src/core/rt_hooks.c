@@ -339,9 +339,18 @@ void kqvm_actor_run_one_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor,
          * `await` raises CancelledException */
         return;
     }
+    if (msg->bound_epoch != 0 && msg->bound_epoch != kqvm_actor_epoch_of(actor)) {
+        /* a timer or a signal of an instance a restart abandoned: not the fresh one's (no reply
+         * waits for it) */
+        return;
+    }
+    if (actor->state == KQVM_ACTOR_STOPPED) {
+        kqvm_actor_fail_skipped_message(reg, msg, 1);
+        return;
+    }
     if (msg->expire_ns != 0 && kqvm_clock_monotonic_ns() > msg->expire_ns) {
-        /* a call whose deadline passed before it began: not run, counted -- from another node (3.5
-         * r. 12), under its chain's deadline, or under its caller's own when its class says
+        /* a call whose deadline passed before it began: not run, counted -- from another node
+         * (frames.md), under its chain's deadline, or under its caller's own when its class says
          * `[mailbox] expired = "drop"`. A future that still waits for it here fails with
          * ActorTimeoutException; no onError, no supervision, as a message a full mailbox drops. */
         pal_mutex_lock(actor->mailbox_mutex);
@@ -360,15 +369,6 @@ void kqvm_actor_run_one_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor,
                 kqvm_actor_registry_fail_reply(reg, msg->correlation_id);
             }
         }
-        return;
-    }
-    if (msg->bound_epoch != 0 && msg->bound_epoch != kqvm_actor_epoch_of(actor)) {
-        /* a timer or a signal of an instance a restart abandoned: not the fresh one's (no reply
-         * waits for it) */
-        return;
-    }
-    if (actor->state == KQVM_ACTOR_STOPPED) {
-        kqvm_actor_fail_skipped_message(reg, msg, 1);
         return;
     }
     if (actor->stop_requested >= 2) {

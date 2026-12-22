@@ -22,8 +22,11 @@ What the next published build brings, gathered here until it is cut.
   default, `"run"`, runs it with no time left. A future still waiting for a call dropped past
   its deadline fails with `ActorTimeoutException`. Guide chapter 44.1.
 - **Links: a `MESSAGE` frame's call id is 32 hexadecimal digits, never empty**, and its `REPLY`
-  writes it again; a `MESSAGE` with an empty call id, as the nodes of earlier builds write for a
-  call without a reply, is refused (reason 6). Update every node of a mesh together.
+  writes it again. A `MESSAGE` with any other call id is refused (reason 6): a node of this build
+  refuses **every call** from a node of an earlier build, which wrote `<node>#<n>` for an `await`
+  and an `async` and an empty id for a call without a reply. The link itself still opens (the
+  protocol stays 1.0), and only the calls toward the new node are refused. Update every node of a
+  mesh together.
 - **A message keeps its caller, and an actor reads it: `lang.actor.call_origin()`**. It says who
   the current message comes from -- the program, an actor (by its URL when it is bound), or the
   runtime for a timer, the news of a watch, `init` and `onStart` --, from which node, and the

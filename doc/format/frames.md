@@ -57,7 +57,9 @@ under; an `async` writes what is left of that deadline; 0 is no delay. Every cal
 id: 128 bits drawn from the system's secure generator when its `MESSAGE` is written, as 32
 lowercase hexadecimal digits -- a call without a reply too; a `MESSAGE` sent again after a
 `NOT-HERE` keeps it, its `REPLY` writes it again. A `MESSAGE` whose call id is anything else is
-refused with reason 6. The node that receives the call counts its deadline from its arrival, on its own clock. When the
+refused with reason 6. Nodes of earlier builds wrote `<node>#<n>` (an empty id without a reply):
+a node of this build refuses all their calls, though the link opens (the protocol stays 1.0), so
+every node of a mesh is updated together. The node that receives the call counts its deadline from its arrival, on its own clock. When the
 caller gives up (its delay ends, its future is cancelled), it sends a `CANCEL` of that call id:
 the message is not run if it still waits, and its handling sees the cancellation at its next
 `await` if it runs. A `CANCEL` that comes before its `MESSAGE` is kept 60 s, 1024 at most, and

@@ -251,12 +251,38 @@ char* kqvm_trace_make(const char* traceparent, size_t traceparent_len, const cha
     return trace;
 }
 
+/* A span's parent id needs to be unique, not secret: each thread draws it from its own generator
+ * (splitmix64), seeded once from the system's secure one -- a call id still comes from that one,
+ * at each call. */
+#if defined(_MSC_VER)
+#define KQVM_SPAN_THREAD_LOCAL __declspec(thread)
+#else
+#define KQVM_SPAN_THREAD_LOCAL __thread
+#endif
+static KQVM_SPAN_THREAD_LOCAL uint64_t kqvm_span_state;
+static KQVM_SPAN_THREAD_LOCAL uint8_t kqvm_span_seeded;
+
+static int kqvm_span_draw(uint8_t span[8]) {
+    if (!kqvm_span_seeded) {
+        if (!pal_random_bytes(&kqvm_span_state, sizeof kqvm_span_state)) return 0;
+        kqvm_span_seeded = 1;
+    }
+    uint64_t z;
+    do {
+        kqvm_span_state += 0x9E3779B97F4A7C15u;
+        z = kqvm_span_state;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBu;
+        z ^= z >> 31;
+    } while (z == 0);
+    for (int i = 0; i < 8; i++) span[i] = (uint8_t)(z >> (8 * i));
+    return 1;
+}
+
 char* kqvm_trace_child(const char* trace) {
     if (trace == NULL) return NULL;
     uint8_t span[8];
-    do {
-        if (!pal_random_bytes(span, sizeof span)) return NULL;
-    } while ((span[0] | span[1] | span[2] | span[3] | span[4] | span[5] | span[6] | span[7]) == 0);
+    if (!kqvm_span_draw(span)) return NULL;
     size_t len = strlen(trace);
     char* child = (char*)malloc(len + 1u);
     if (child == NULL) return NULL;

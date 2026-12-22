@@ -68,7 +68,7 @@ const char* kqvm_call_context_get(const kqvm_call_context_t* ctx, const char* ke
 kqvm_call_context_t* kqvm_call_context_with(const kqvm_call_context_t* ctx, const char* key, size_t key_len,
                                           const char* value, size_t value_len);
 
-/* ---- The call id and the trace of a message (KAM 2.11) ----------------------------------------
+/* ---- The call id and the trace of a message (frames.md, guide 88.9) ---------------------------
  *
  * A call id is 128 bits, written as 32 lowercase hexadecimal digits: drawn from the system's secure
  * generator when the call is first sent, the same when it is sent again. A trace is W3C Trace

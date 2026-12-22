@@ -619,7 +619,7 @@ The natives are `actor_context_get` (`0x050D`), `actor_context_set` (`0x050E`),
 `actor_context_cancelled` (`0x050F`), `actor_context_remaining_ms` (`0x0534`) and
 `actor_future_cancel` (`0x052D`); the standard library declares them. *(tested by `vm/actor_call_context` and `serialize/image_context`)*
 
-**The call id and the trace** (KAM 2.11). Every message a handling or the program sends is a
+**The call id and the trace** (frames.md, guide 88.9). Every message a handling or the program sends is a
 call with an id of 128 bits, written as 32 lowercase hexadecimal digits: a call to another node
 draws it when it is written, from the system's secure generator, and keeps it when a `NOT-HERE`
 sends it again; a call within the process draws it when its handling first reads it. A call's id

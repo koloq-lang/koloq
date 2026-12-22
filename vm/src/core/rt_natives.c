@@ -991,7 +991,7 @@ static int kqvm_native_actor_message_caller(kqvm_cpu_t* cpu) {
 }
 
 /* actor_message_id() -> string: the call id of the message this CPU runs, 32 lowercase hexadecimal
- * digits (KAM 2.11 r. 9) -- in a hook the one of the message it runs around; a message of this
+ * digits (guide 88.9) -- in a hook the one of the message it runs around; a message of this
  * process draws it when first read. "" outside a message, for a signal and a lifecycle message, and
  * when the system gives no random bytes. */
 static int kqvm_native_actor_message_id(kqvm_cpu_t* cpu) {
@@ -1014,8 +1014,8 @@ static int kqvm_native_actor_trace_id(kqvm_cpu_t* cpu) {
 
 /* actor_trace_begin(traceparent, tracestate) -> bool: the program, outside any message, takes the
  * trace `traceparent` (W3C, version 00) and `tracestate` as its own -- the calls it sends from now on
- * carry it, each under a span of its own, as an entry gives its client's trace (KAM 2.11 r. 20).
- * false in an actor (a handling never sets its trace, r. 10), for a malformed `traceparent`, or out
+ * carry it, each under a span of its own, as an entry gives its client's trace (guide 88.9).
+ * false in an actor (a handling never sets its trace), for a malformed `traceparent`, or out
  * of memory; the trace held before stays then. */
 static int kqvm_native_actor_trace_begin(kqvm_cpu_t* cpu) {
     size_t d0, d1;

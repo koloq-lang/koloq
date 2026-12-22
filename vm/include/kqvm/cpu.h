@@ -372,7 +372,7 @@ typedef struct kqvm_cpu {
      * delay. */
     uint32_t post_own_ms;
     /* Set while an `await ... within` is sent: `post_delay_ms` is then a limit the program wrote, which
-     * the message of a callee in this process gets as its deadline (2.11 r. 12); the default limit of
+     * the message of a callee in this process gets as its deadline (kqvm.md 11); the default limit of
      * a plain `await` stays the caller's own. */
     uint8_t post_within;
     /* Set on the CPU a message from another node is read in: what it freezes again counts in the
@@ -387,7 +387,7 @@ typedef struct kqvm_cpu {
     /* The deadline of the message this CPU runs (kqvm_actor_message_t.deadline_ns; 0 for none): no
      * wait of its handling lasts past it (kqvm_cpu_call_limit_ms). */
     uint64_t call_deadline_ns;
-    /* The call id of the message this CPU runs (lang.actor.message_id; KAM 2.11 r. 9):
+    /* The call id of the message this CPU runs (lang.actor.message_id, guide 88.9):
      * `msg_call_id_state` 0 for none (outside a message, a signal, a lifecycle message), 1 not drawn
      * yet (drawn when first read), 2 in `msg_call_id`. */
     uint8_t msg_call_id[16];

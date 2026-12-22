@@ -522,8 +522,13 @@ io.println("{taken} {lang.actor.trace_id()}")   // prints true 4bf92f3577b34da6a
 An `await ... within` also gives its callee a **deadline**: `remaining_ms()` there counts down from
 the limit, or from what is left of the caller's own deadline when that ends sooner -- a nested call's
 deadline only shortens. A plain `await` passes on the caller's deadline alone, and a call without a
-reply none. A message whose caller stopped waiting before it began still runs (41.5), with no time
-left: `remaining_ms()` is `0`, and its own `await`s end at once.
+reply none; `within 0` gives a deadline already reached. A message whose caller stopped waiting
+before it began still runs (41.5), with no time left: `remaining_ms()` is `0`, and its own `await`s
+end at once.
+
+An image in progress of an actor (the image format's section 7) does not hold the call id or the
+trace of the message the actor was parked in: an actor made again from it finishes that message
+under a new call id, drawn when first read, and outside any trace.
 
 ---
 

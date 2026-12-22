@@ -138,7 +138,7 @@ typedef struct kqvm_actor_message {
     uint8_t is_hook;
     /* `caller` given to the actor that runs it (kqvm_actor_t.msg_caller) */
     uint8_t caller_given;
-    /* its call id (KAM 2.11 r. 4-6): the one a call from another node came with (`has_call_id`); a
+    /* its call id (frames.md, "The delay, the call id and CANCEL"): the one a call from another node came with (`has_call_id`); a
      * message of this process has none until its handling reads it, which draws it then -- nobody
      * else sees it, and it is never sent again */
     uint8_t call_id[16];
