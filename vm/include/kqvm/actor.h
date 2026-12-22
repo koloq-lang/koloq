@@ -1971,6 +1971,9 @@ static inline void kqvm_actor_busy_add(kqvm_actor_t* actor, uint64_t ns, int end
 /* How long a caller refused for `actor`'s full mailbox is advised to wait, in milliseconds: the mean
  * time of its handlings times the `queued` messages, from 100 ms to 30 s; 1 s before any handling
  * ended. */
+#define KQVM_ADVISED_DELAY_MIN_MS 100u
+#define KQVM_ADVISED_DELAY_MAX_MS 30000u
+#define KQVM_ADVISED_DELAY_UNMEASURED_MS 1000u
 uint32_t kqvm_actor_advised_delay_ms(const kqvm_actor_t* actor, size_t queued);
 
 /* The epoch a restart in place gives `actor`'s fresh instance, before its first message: the

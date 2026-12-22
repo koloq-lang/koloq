@@ -783,10 +783,10 @@ uint32_t kqvm_actor_advised_delay_ms(const kqvm_actor_t* actor, size_t queued) {
     uint64_t busy = __atomic_load_n(&actor->busy_ns, __ATOMIC_RELAXED);
     uint64_t ended = __atomic_load_n(&actor->busy_messages, __ATOMIC_RELAXED);
 #endif
-    if (ended == 0) return 1000u;
+    if (ended == 0) return KQVM_ADVISED_DELAY_UNMEASURED_MS;
     double ms = (double)busy / (double)ended / 1e6 * (double)queued;
-    if (ms < 100.0) return 100u;
-    if (ms > 30000.0) return 30000u;
+    if (ms < (double)KQVM_ADVISED_DELAY_MIN_MS) return KQVM_ADVISED_DELAY_MIN_MS;
+    if (ms > (double)KQVM_ADVISED_DELAY_MAX_MS) return KQVM_ADVISED_DELAY_MAX_MS;
     return (uint32_t)ms;
 }
 
@@ -934,8 +934,13 @@ kqvm_mailbox_offer_t kqvm_actor_mailbox_offer(kqvm_actor_t* actor, uint64_t meth
             actor->mailbox_counted--;
             actor->mailbox_dropped++;
             *out_dropped = m;
+            kqvm_actor_mailbox_append_locked(actor, msg);
+        } else {
+            /* nothing gives its place (the waiting messages all came from a link): the new one is
+             * dropped instead, never past the bound */
+            actor->mailbox_dropped++;
+            outcome = KQVM_MAILBOX_OFFER_REFUSED;
         }
-        kqvm_actor_mailbox_append_locked(actor, msg);
     } else if (policy == KQVM_MAILBOX_WAIT && sender_id != actor->id && signal == NULL) {
         msg->admit_token = admit_token;
         if (actor->overflow_tail != NULL) actor->overflow_tail->next = msg; else actor->overflow_head = msg;

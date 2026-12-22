@@ -1643,7 +1643,10 @@ static void on_message(uint64_t link, const uint8_t* body, size_t len) {
                 send_refusal_after(link, m->frame, KQVM_REFUSED_MAILBOX_FULL, "the mailbox is full", retry_ms);
             }
         } else {
-            send_refusal(link, m->frame, KQVM_REFUSED_MAILBOX_FULL, "out of memory");
+            /* no room in this node's memory: refused as a full mailbox, with the delay advised
+             * while nothing is measured */
+            send_refusal_after(link, m->frame, KQVM_REFUSED_MAILBOX_FULL, "out of memory",
+                               KQVM_ADVISED_DELAY_UNMEASURED_MS);
         }
     }
     free(m);
@@ -1689,8 +1692,8 @@ static void on_reply(uint64_t link, const uint8_t* body, size_t len) {
     char cls[KQVM_REMOTE_NAME_MAX], text[KQVM_REMOTE_NAME_MAX];
     snprintf(cls, sizeof cls, "%.*s", (int)r.class_name.len, r.class_name.bytes);
     snprintf(text, sizeof text, "%.*s", (int)r.text.len, r.text.bytes);
-    /* an exception whose object has no writing (a field of a pointer: a VM's own, as ActorException's
-     * `cause`) comes back by its class and its text when this program has that class */
+    /* an exception whose object has no writing (a field that cannot be written: a pointer of the
+     * program's own) comes back by its class and its text when this program has that class */
     kqvm_type_id_t known = cls[0] != '\0' ? kqvm_rtti_find_type_by_name(g_rtti, cls) : 0;
     kqvm_type_id_t root = known != 0 ? kqvm_rtti_find_type_by_name(g_rtti, "koloq_exception") : 0;
     if (root != 0 && kqvm_rtti_is_from(g_rtti, known, root)) {

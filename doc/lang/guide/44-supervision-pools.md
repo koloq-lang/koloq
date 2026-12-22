@@ -201,7 +201,8 @@ and those dropped so far ([chapter 88](88-lang.actor.md)).
 
 A call from another node ([chapter 141](141-net.link.md)) that finds the mailbox full is
 refused as it arrives, whatever `when_full` says: the node does not hold the link to wait for
-room, and `"drop-oldest"` never drops a message of another node. Its caller's
+room, and `"drop-oldest"` never drops a message of another node (when only such messages wait,
+a new local one is dropped and counted instead). Its caller's
 `MailboxFullException` then says how long to wait before calling again, in `retry_after_ms`:
 the mean time the actor took to handle a message times the messages waiting, from 100 ms to
 30 s (1 s while it handled none). A `MailboxFullException` raised on the caller's own node has

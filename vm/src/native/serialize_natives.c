@@ -315,14 +315,16 @@ static void kqvm_sz_class_fields_at(const kqvm_rtti_table_t* rtti, kqvm_type_id_
         kqvm_sz_class_fields_at(rtti, desc->parent_type_ids[i], parent, first, out, depth + 1);
         later = 1;
     }
-    /* an exception's `cause` is an address of this process: never written, read back as none, so
-     * that the exception's other fields cross (a reply over a link, serialize, an image) */
+    /* an exception's `cause` is an address of this process, and its `stack_trace` the frames of this
+     * process's code: neither is written, both read back as none, so that the exception's other
+     * fields cross (a reply over a link, serialize, an image); raised again, it gets the trace of
+     * the place it is raised at */
     const char* cname = kqvm_rtti_string(rtti, desc->name_idx);
     int root_exception = cname != NULL && strcmp(cname, "koloq_exception") == 0;
     for (uint32_t i = 0; i < desc->field_count; i++) {
         current = (current + 3u) & ~3u;
         const char* fname = root_exception ? kqvm_rtti_string(rtti, desc->fields[i].name_idx) : NULL;
-        int cause = fname != NULL && strcmp(fname, "cause") == 0;
+        int cause = fname != NULL && (strcmp(fname, "cause") == 0 || strcmp(fname, "stack_trace") == 0);
         if (!(desc->fields[i].modifiers & KQVM_MODIFIER_TRANSIENT) && !cause) {
             kqvm_sz_fields_add(out, desc->fields[i].name_idx, desc->fields[i].type_id, current, id, i);
         }

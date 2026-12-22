@@ -118,7 +118,10 @@ room, and never drops a message of the link to make room. A call that waits for 
 time the actor took to handle a message times the messages waiting, from 100 ms to 30 s, and 1 s
 while it handled none; its caller raises `MailboxFullException` with that delay. A call without a
 reply is dropped and counted in the actor's `dropped()`, and nothing comes back. A `MESSAGE` the
-mailbox holds counts under the bound as a local message does. `retry_after_ms` is a minor version's
+mailbox holds counts under the bound as a local message does; under `"drop-oldest"`, a local
+message that finds only messages of the link waiting is dropped and counted in their place. A
+`MESSAGE` refused for want of memory on the actor's node gets reason 3 too, text `out of memory`,
+with the delay advised without a measure, 1 s. `retry_after_ms` is a minor version's
 addition: a reader of an earlier one does not read it, and a `REFUSAL` that ends after its text
 gives 0.
 
@@ -133,8 +136,9 @@ the user of the system the peer runs as (its number on POSIX, its SID on Windows
 where the certificate proves the node and no user.
 
 **An exception.** A `REPLY` of outcome 1 holds the exception as a value when it has a writing:
-its class and every field but its `cause`, which is not written (serialize.md section 2) and
-comes back as none; the caller raises that object, its fields as the actor's node gave them.
+its class and every field but its `cause` and its `stack_trace`, which are not written
+(serialize.md section 2) and come back as none; the caller raises that object, its fields as the
+actor's node gave them, and its stack trace the caller's own, from where it is raised.
 
 **A failure without a writing.** An exception whose object has no writing (a field it holds
 cannot be written) comes back by its class and its text. This program then raises that class when it has it and the class descends from
