@@ -369,7 +369,7 @@ bin/test_frames: tests/test_frames.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
 
 # A link to another node over two pairs of local sockets, the other node played by hand.
-bin/test_link: tests/test_link.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
+bin/test_link: tests/test_link.c tests/test_socketpair.h $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
 
@@ -377,7 +377,7 @@ bin/test_vm_proxies: tests/test_vm_proxies.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADE
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
 
-bin/test_vm_remote: tests/test_vm_remote.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
+bin/test_vm_remote: tests/test_vm_remote.c tests/test_socketpair.h $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
 

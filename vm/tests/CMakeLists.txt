@@ -72,7 +72,8 @@ function(kqvm_vm_test name source core)
   add_test(NAME ${name} COMMAND ${name})
 endfunction()
 foreach(t vm_core vm_loader vm_objects vm_gc vm_exceptions vm_actors vm_actors_sched
-          vm_actors_timers vm_actors_pool vm_actors_supervision vm_actors_hooks vm_streams vm_views vm_modules)
+          vm_actors_timers vm_actors_pool vm_actors_supervision vm_actors_hooks vm_streams vm_views vm_modules
+          frames vm_proxies link vm_remote)
   kqvm_vm_test(test_${t} test_${t}.c kqvm_core)
 endforeach()
 kqvm_vm_test(test_vm_gc_stress test_vm_gc.c kqvm_core_gcstress)
@@ -126,6 +127,42 @@ if(WIN32)
   target_link_libraries(test_confine_win32 PRIVATE ws2_32 advapi32)
   add_dependencies(test_confine_win32 kqvm-confine confine_probe_win32 kqvm)
   add_test(NAME confine_win32 COMMAND test_confine_win32)
+endif()
+
+# The Makefile's `make test` and this file play the same C tests: each bin/test_* the `test`
+# target of vm/Makefile builds is a target here, but for the ones that stay POSIX, named below
+# with why. A test added to one list and not to the other stops the configure.
+#   test_launcher_posix  the tool launcher's POSIX exec path; launcher_win32 covers Windows
+#   test_confine_posix   kqvm-confine's macOS and Linux confinement; confine_win32 covers Windows
+set(KQVM_POSIX_ONLY_TESTS test_launcher_posix test_confine_posix)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../Makefile" kqvm_makefile)
+string(REGEX MATCH "\ntest:[^\n]*" kqvm_make_test_line "${kqvm_makefile}")
+string(REGEX MATCHALL "bin/test_[A-Za-z0-9_]+" kqvm_make_tests "${kqvm_make_test_line}")
+string(REGEX MATCH "\nKQVM_ASAN_TESTS = [^\n]*" kqvm_make_asan_line "${kqvm_makefile}")
+string(REGEX MATCHALL "bin/test_[A-Za-z0-9_]+" kqvm_make_asan_tests "${kqvm_make_asan_line}")
+if(NOT kqvm_make_tests)
+  message(FATAL_ERROR "vm/tests: no `test:` target read from vm/Makefile")
+endif()
+get_property(kqvm_cmake_tests DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+set(kqvm_test_list_errors)
+foreach(kqvm_bin IN LISTS kqvm_make_tests kqvm_make_asan_tests)
+  string(REPLACE "bin/" "" kqvm_name "${kqvm_bin}")
+  # The ASan variants are built with MSVC's ASan only (above).
+  if(kqvm_bin IN_LIST kqvm_make_asan_tests AND NOT MSVC)
+    continue()
+  endif()
+  if(NOT kqvm_name IN_LIST kqvm_cmake_tests AND NOT kqvm_name IN_LIST KQVM_POSIX_ONLY_TESTS)
+    list(APPEND kqvm_test_list_errors "${kqvm_name} is in `make test`, not here")
+  endif()
+endforeach()
+foreach(kqvm_name IN LISTS KQVM_POSIX_ONLY_TESTS)
+  if(NOT "bin/${kqvm_name}" IN_LIST kqvm_make_tests)
+    list(APPEND kqvm_test_list_errors "${kqvm_name} is said POSIX-only, and `make test` has it not")
+  endif()
+endforeach()
+if(kqvm_test_list_errors)
+  list(JOIN kqvm_test_list_errors "\n  " kqvm_test_list_text)
+  message(FATAL_ERROR "vm/tests: the C tests of CMake and of vm/Makefile differ:\n  ${kqvm_test_list_text}")
 endif()
 
 # `-DCMAKE_BUILD_TYPE=Release` defines NDEBUG, so every test binary this file
