@@ -13,16 +13,18 @@ Conventions: [those of the tool specifications](README.md). Tests: the LSP sessi
 
 1. A method the protocol does not define, and that `koloq-lsp` answers, is named under the
    prefix **`koloq/`**. *(tested by the sessions below)*
-2. There are three, all requests from the client. They show the server's state **for its
+2. There are four, all requests from the client. Three show the server's state **for its
    tests**: an editor does not need them, and what they answer may change with the server.
+   The fourth, `koloq/actorClasses`, is for editors: its form is stable.
 
 | Method | Answers |
 |---|---|
 | [`koloq/text`](#11-koloqtext) | the text of an open document, as the server has it |
 | [`koloq/analysis`](#12-koloqanalysis) | what the last analysis of a document holds |
 | [`koloq/nodeAt`](#13-koloqnodeat) | the name at a position, and its declaration |
+| [`koloq/actorClasses`](#14-koloqactorclasses) | the classes and functions of a package |
 
-Each takes the document as the protocol's requests do, `textDocument.uri`.
+The first three take the document as the protocol's requests do, `textDocument.uri`.
 
 ### 1.1 `koloq/text`
 
@@ -82,6 +84,61 @@ alone. *(tested by `positions.jsonl`; a document of a unit of several files is u
 ```json
 {"name": "total", "line": 6, "character": 11, "declaration": "total", "declarationLine": 5}
 ```
+
+### 1.4 `koloq/actorClasses`
+
+What the checks of a package's manifests read of its code
+([koloq spec 2.19](koloq/02-manifest.md#219-configuration-schemas-tables-koloq-checks-without-knowing-them) rule 8), from its sources as they are now: an editor
+completes the `class`, `factory` and `expose` values of an Actor Mesh manifest from it.
+
+Parameters: a file or a directory of the package (its `koloq.toml`, one of its sources, its
+directory), not necessarily open.
+
+```json
+{"uri": "file:///home/me/shop/koloq.toml"}
+```
+
+Result: `null` outside a package (no `koloq.toml` at or above it) or for a virtual
+workspace; else an object:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `package` | string | the package's name |
+| `modules` | array of strings | the modules its sources declare, sorted |
+| `classes` | array of objects | its classes and interfaces, sorted by name (below) |
+| `functions` | array of objects | its functions, sorted by name: `name`, `signature` |
+
+A class:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | its name, qualified by its module (`shop.store.Store`) |
+| `actor` | boolean | an actor class or an actor interface |
+| `interface` | boolean | an interface |
+| `parents` | array of strings | what it extends and implements, qualified, in the order written |
+| `interfaces` | array of strings | the actor interfaces it is or derives from, through the libraries it links too, sorted |
+| `members` | array of strings | its public methods: an interface's messages |
+
+A function's `signature` is written as the metadata writes it, the types qualified:
+`fn (string) -> shop.Cart`, `fn () -> shop.Cart` (no `-> ...` when it returns nothing).
+
+```json
+{"package": "shop", "modules": ["shop", "shop.store"],
+ "classes": [{"name": "shop.Cart", "actor": true, "interface": false,
+              "parents": ["root.Actor", "shop.CartApi"], "interfaces": ["shop.CartApi"],
+              "members": ["add", "total"]}],
+ "functions": [{"name": "shop.open", "signature": "fn (string) -> shop.Cart"}]}
+```
+
+1. Only what the modules export is given, as a build's library holds it.
+2. The texts are the open documents' when they are open, else the files' (`[build].source-dir`):
+   nothing needs to be built. Each unit is analysed as the compiler analyses it, and its
+   metadata read as a library's: the names and signatures are those a build gives.
+3. A unit whose imports are not found gives nothing: a module of the package that imports
+   another one of it, while the package has never been built. An error in a body does not
+   stop it.
+
+*(tested by `actor_classes.jsonl`)*
 
 ## 2. Identifiers the server sends
 
