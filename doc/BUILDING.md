@@ -376,13 +376,11 @@ commit.
 
 **The nightly build**: `.github/workflows/nightly.yml` runs every night at 03:17 UTC (or by
 hand: `gh workflow run nightly`) on main's last commit, unless the pre-release `nightly` was
-already built from it. It calls `release.yml` with every target, `n3-musl-arm64.yml`,
-`kqvm-c99.yml` (all platforms) and `wasm.yml` (no deploy); when all of them pass, the
+already built from it. It calls `release.yml` with every target, `n3.yml` with every target
+(the full N3, section 4), `kqvm-c99.yml` (all platforms) and `wasm.yml` (no deploy); when all of them pass, the
 archives, the packages and their `SHA256SUMS` replace the GitHub pre-release `nightly` (tag
 `nightly`, never marked latest), whose notes start with `main: <sha>`. It is not a build
-`b<N>`: `SHA256SUMS` is not signed, the files carry no attestation, and the full N3 ran only
-under musl on arm64 -- the other targets are built and checked by the release's jobs, their N3
-is run locally. A red run publishes nothing and keeps its logs in the run; the
+`b<N>`: `SHA256SUMS` is not signed and the files carry no attestation. A red run publishes nothing and keeps its logs in the run; the
 previous `nightly` stays. It runs on main only. The tag `nightly` moves with each publication: a
 clone keeps the old one until it fetches it by force (`git fetch --tags --force`). **Promoting a
 nightly** to a build is done by a maintainer: on main at
@@ -584,15 +582,23 @@ that drive `koloq-repl` do not reach their time limits. `KQ_SERIAL_CHECKS=1` or 
 gate after the suite or beside it; `KOLOQ_TEST_LANES=1`, `3`, `4` or `6` forces the lanes (`1`:
 one stage at a time).
 
-Under musl, Alpine on arm64 runs the N3 in its own workflow, `n3-musl-arm64.yml`, on every
-push to `main` and by hand: the toolchain built from the published seed in an `alpine`
-container, then one part of the N3 on each of four runners side by side
-(`tests/n3_parts.sh`: `a` the suite's `selfhost` and `pkgcli`, `b` its other stages, `c` the
-gate's C tests and sweeps, `d` its other steps and the checks of form; `tests/n3_parts.sh
---check` makes sure every stage and every step is in one part). `tests/run_checks.sh` runs a
-part through stage names, `--gate-only` and `KQ_GATE_STEPS` (`none`, or steps from
-`tests/run_verification.sh --steps`). The release workflow publishes a build only from a
-commit a run of it passed on: its first job, `n3-verdict`, says which run to start otherwise.
+**The N3 in CI.** `.github/workflows/n3.yml` runs the N3 on GitHub's hosted runners, for the
+targets it is given: `linux-x64` and `linux-arm64` (Ubuntu 26.04 in a container),
+`linux-musl-x64` and `linux-musl-arm64` (Alpine in a container), `macos-arm64` and `macos-x64`
+(the runner itself, Homebrew's libraries), `windows-x64` and `windows-arm64` (the runner itself,
+MSVC and vcpkg). Each runner starts with nothing of Koloq: `tests/n3_ci.sh` installs the
+system's packages, builds the toolchain from the published seed into a development environment,
+then runs one part of the N3, the parts of a target side by side (`tests/n3_parts.sh`: `a` the
+suite's `selfhost` and `pkgcli`, `b` its other stages, `c` the gate's C tests and sweeps, `d`
+its other steps and the checks of form; `tests/n3_parts.sh --check` makes sure every stage and
+every step is in one part). Under Windows the parts are `a`, `b` and `g`, the whole Windows gate.
+`tests/run_checks.sh` runs a part through stage names, `--gate-only` and `KQ_GATE_STEPS`
+(`none`, or steps from `tests/run_verification.sh --steps`); `tests/run_checks_windows.sh`
+through stage names, `--gate-only` and `KQ_GATE_STEPS=none`. The nightly build runs it on every
+target; `n3-musl-arm64.yml` on `linux-musl-arm64` at every push to `main`, and the release
+workflow publishes a build only from a commit a run of that one passed on: its first job,
+`n3-verdict`, says which run to start otherwise. By hand: `gh workflow run n3 -f
+targets="macos-arm64 windows-x64"`.
 Alpine's gcc has no
 AddressSanitizer on aarch64: there the gate prints `asan: SKIP (no libasan on this platform)`
 for the ASan VM's tests, its sweep and the leaks step, and runs the rest; ThreadSanitizer is
