@@ -88,13 +88,15 @@ io.println("main: {me.heap_used} bytes used, {me.gc_count} collections")
 5. **The links** to other nodes ([`net.link`](141-net.link.md)) are the process's: the
    `link_` fields count from its start, the same whatever actor reads them, and are 0 in
    `own()` and in a program that never opened a link. `link_sent` counts the messages and
-   replies handed to a link, `link_received` those received whole; the eight
+   replies handed to a link, `link_received` those received whole (a message refused as
+   too large is not among them: it counts in `link_refused_too_large` alone); the eight
    `link_refused_` fields the messages this node refused, by the reason its refusal gave
-   (the refusals it received fail the calls that wait for them); `link_expired_dropped` the
-   calls whose delay ended before they ran, `link_late_dropped` the messages older than one
-   already taken from the same sender; `link_opened` the links opened, both handshakes
-   done, and `link_lost` those lost or closed, each once. Their difference is the links
-   open now.
+   (the refusals it received fail the calls that wait for them). This VM does not send the
+   refusal for an expired call yet: `link_refused_expired` stays 0, and a call whose delay
+   ended before it ran counts in `link_expired_dropped`. `link_late_dropped` counts the
+   messages older than one already taken from the same sender; `link_opened` the links
+   opened, both handshakes done, and `link_lost` those lost or closed, each once. Their
+   difference is the links open now.
 
 ## 144.3 The program's package and its names on the bus
 

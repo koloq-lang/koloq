@@ -1242,7 +1242,7 @@ Range `0x1F01`–`0x1F04`, `src/native/vm_natives.c`. Reads only; class `process
   in seconds. `kqvm_vm_metrics_collect` (`src/core/rt_admin.c`) adds up the root's heap and
   each actor's, every actor read under its `mailbox_mutex` after a copy of the registry's
   list (the order of `heaps_held`'s reader).
-- Then the links, 14 fields added at the end (D70: a reader of the first nine ignores them),
+- Then the links, 14 fields added at the end (a reader of the first nine ignores them),
   each counted since the start of the process: `link_sent | link_received |
   link_refused_right | link_refused_expired | link_refused_mailbox_full |
   link_refused_unknown_method | link_refused_too_large | link_refused_unreadable |
