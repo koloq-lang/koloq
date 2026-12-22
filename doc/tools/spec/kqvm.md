@@ -704,12 +704,15 @@ such an id. The VM keeps its proxies in a table of their own:
 - **A link lost** fails at once every call waiting for its reply through it,
   `ActorUnreachableException`: whether it was handled is not known, and it is not sent again
   (at most once). The proxy stays valid: its next call goes by the link open then to the same
-  node -- the latest one adopted for that peer --, which it keeps; with none, it is refused as
+  node -- the latest of that peer's links that is open --, which it keeps; with none, it is refused as
   above.
-- **A wait through a proxy is never without a limit**: what neither `within` nor
-  `call_wait_timeout` bounds ends at `--remote-timeout` (30 s), `ActorTimeoutException`
-  (`call timed out after 30000 ms (the remote default)`), and the delay its message carries is
-  that limit.
+- **A wait through a proxy is never without a limit**: what neither `within`, nor
+  `call_wait_timeout`, nor the deadline its handling inherited from its chain of callers bounds
+  ends at `--remote-timeout` (30 s), `ActorTimeoutException` (`call timed out after 30000 ms
+  (the remote default)`), and the delay its message carries is that limit -- the deadline the
+  actor called handles it under, whose waits it ends with `inherited()` true. A handling under a
+  deadline inherited takes no default, longer than the default or shorter. `all_responses` and
+  `first_response` without a time limit take none either.
 - **A proxy forgotten** makes a call through it raise `StaleReferenceException`.
 
 The link between two nodes is `net.link` (guide 141); the frames it carries,

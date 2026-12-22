@@ -14,11 +14,13 @@ What the next published build brings, gathered here until it is cut.
   to that node, without anything to do in the program. A call waiting for its reply when the
   link is lost still throws `ActorUnreachableException` at once and is not sent again (at most
   once). Before, the reference stayed on the dead link for good (guide chapter 141.2).
-- **An `await` of another node's actor always has a limit**: one that neither `within` nor a
-  `call_wait_timeout` bounds ends after 30 seconds, `ActorTimeoutException` (`call timed out
-  after 30000 ms (the remote default)`), where it waited for ever for a reply that never came.
-  `kqvm --remote-timeout <duration>`, or `remote_timeout` in the `[runtime]` table of
-  `runtime.toml`, changes it; 0 is refused (language 11.8.6).
+- **An `await` of another node's actor always has a limit**: one that neither `within`, nor a
+  `call_wait_timeout`, nor the deadline of its chain of callers bounds ends after 30 seconds,
+  `ActorTimeoutException` (`call timed out after 30000 ms (the remote default)`), where it waited
+  for ever for a reply that never came. The actor called handles the message under that deadline,
+  as its inherited deadline. `kqvm --remote-timeout <duration>`, or `remote_timeout` in the
+  `[runtime]` table of `runtime.toml`, changes it; 0 is refused (language 11.8.6).
+  `all_responses` and `first_response` without a time limit still wait without one.
 - **A node's identity over TLS is the one its certificate proves**: `net.link.adopt` refuses
   a peer whose certificate does not name the node it announces, as Actor Mesh writes a node's
   identity -- a subject alternative name URI `spiffe://<domain>/node/<node>`, in the domain of

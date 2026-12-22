@@ -110,7 +110,7 @@ int kqvm_link_status(uint64_t link);
 /* Whether the link is open; its peer's identity copied into `peer` (`cap` bytes). */
 int kqvm_link_is_open(uint64_t link);
 int kqvm_link_peer(uint64_t link, char* peer, size_t cap);
-/* The open link to the node `peer` (the latest when there are several); 0 for none. */
+/* The open link to the node `peer` (the latest open one when there are several); 0 for none. */
 uint64_t kqvm_link_to(const char* peer);
 /* Why it was lost ("" while it is open). */
 int kqvm_link_reason(uint64_t link, char* reason, size_t cap);

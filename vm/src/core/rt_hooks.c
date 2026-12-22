@@ -945,10 +945,12 @@ int kqvm_actor_wait_for_correlation(kqvm_cpu_t* cpu, uint64_t correlation_id, ui
     if (cpu->actor_registry == NULL) {
         return 0;
     }
-    /* A wait for an actor of another node is never without a limit: what no `within` nor
-     * call_wait_timeout bounds, the remote default does (Actor Mesh 2.4 r. 1). */
+    /* A wait for an actor of another node is never without a limit: what no `within`, no
+     * call_wait_timeout and no deadline of its chain of callers bounds, the remote default does
+     * (Actor Mesh 2.4 r. 1; spec 11.8 r. 6). A chain's deadline is the limit itself, longer
+     * than the default or not. */
     int remote_default = 0;
-    if (timeout_ms == 0) {
+    if (timeout_ms == 0 && cpu->call_deadline_ns == 0) {
         uint64_t target = kqvm_actor_registry_reply_target(cpu->actor_registry, correlation_id);
         uint32_t remote_ms = (target & KQVM_ACTOR_REMOTE_BIT) != 0 ? kqvm_runtime_config_remote_timeout_ms() : 0;
         if (remote_ms != 0) {

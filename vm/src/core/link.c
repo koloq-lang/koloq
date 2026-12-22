@@ -1106,14 +1106,26 @@ int kqvm_link_peer(uint64_t link, char* peer, size_t cap) {
 
 uint64_t kqvm_link_to(const char* peer) {
     if (g_links_mutex == NULL || peer == NULL || peer[0] == '\0') return 0;
-    uint64_t found = 0;
-    pal_mutex_lock(g_links_mutex);
-    for (size_t i = g_link_count; i-- > 0 && found == 0;) {   /* the latest first */
-        kqvm_link_t* l = g_links[i];
-        if (l != NULL && strcmp(l->peer, peer) == 0) found = (uint64_t)(i + 1u);
+    /* the latest link of that peer that is open: a later one refused or closed does not hide an
+     * earlier one still open. Whether one is open is read with the table unlocked (link_at takes
+     * it), from the latest down. */
+    size_t next = SIZE_MAX;   /* the index below which to look */
+    for (;;) {
+        uint64_t candidate = 0;
+        pal_mutex_lock(g_links_mutex);
+        if (next == SIZE_MAX || next > g_link_count) next = g_link_count;
+        for (size_t i = next; i-- > 0;) {
+            kqvm_link_t* l = g_links[i];
+            if (l != NULL && strcmp(l->peer, peer) == 0) {
+                candidate = (uint64_t)(i + 1u);
+                next = i;
+                break;
+            }
+        }
+        pal_mutex_unlock(g_links_mutex);
+        if (candidate == 0) return 0;
+        if (kqvm_link_is_open(candidate)) return candidate;
     }
-    pal_mutex_unlock(g_links_mutex);
-    return found != 0 && kqvm_link_is_open(found) ? found : 0;
 }
 
 int kqvm_link_reason(uint64_t link, char* reason, size_t cap) {
