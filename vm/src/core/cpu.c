@@ -3538,8 +3538,10 @@ B_ACALLWW: {                                   /* as actor_call_wait, at most R[
     kqvm_wait_cycle_t cycle;
     cpu->post_own_ms = within_ms;
     cpu->post_delay_ms = kqvm_cpu_call_limit_ms(cpu, within_ms);
+    cpu->post_within = 1;
     int posted = kqvm_vm_actor_post(vm, RA.v.u, m, &RA + 1, n, KQVM_ACTOR_MSG_WAIT, &correlation, &callee_timeout_ms, &cycle,
                                    NULL);
+    cpu->post_within = 0;
     cpu->post_delay_ms = 0;
     if (posted != KQVM_POST_DONE) kqvm_cpu_settle_lent(cpu);       /* not sent: its loans taken back */
     if (posted == KQVM_POST_UNCROSSABLE) {

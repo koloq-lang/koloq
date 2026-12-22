@@ -68,4 +68,43 @@ const char* kqvm_call_context_get(const kqvm_call_context_t* ctx, const char* ke
 kqvm_call_context_t* kqvm_call_context_with(const kqvm_call_context_t* ctx, const char* key, size_t key_len,
                                           const char* value, size_t value_len);
 
+/* ---- The call id and the trace of a message (KAM 2.11) ----------------------------------------
+ *
+ * A call id is 128 bits, written as 32 lowercase hexadecimal digits: drawn from the system's secure
+ * generator when the call is first sent, the same when it is sent again. A trace is W3C Trace
+ * Context: a `traceparent` of version 00 (`00-<32 hex trace id>-<16 hex parent id>-<2 hex flags>`)
+ * and its `tracestate`; a message keeps both as one text, `traceparent` '\n' `tracestate`. */
+
+#define KQVM_CALL_ID_BYTES 16
+#define KQVM_CALL_ID_HEX 32
+#define KQVM_TRACEPARENT_LEN 55
+#define KQVM_TRACESTATE_MAX 512
+
+/* A call id drawn into `id`; 0 when the system gives no random bytes. */
+int kqvm_call_id_draw(uint8_t id[KQVM_CALL_ID_BYTES]);
+
+/* `id` as 32 lowercase hexadecimal digits and a NUL, in `out`. */
+void kqvm_call_id_hex(const uint8_t id[KQVM_CALL_ID_BYTES], char out[KQVM_CALL_ID_HEX + 1]);
+
+/* 1 when `s` (`len` bytes) is 32 lowercase hexadecimal digits, then read into `id`; 0 otherwise. */
+int kqvm_call_id_parse(const char* s, size_t len, uint8_t id[KQVM_CALL_ID_BYTES]);
+
+/* 1 when `s` (`len` bytes) is a `traceparent` of version 00 whose trace id and parent id are not all
+ * zeros. */
+int kqvm_traceparent_valid(const char* s, size_t len);
+
+/* The trace text of `traceparent` and `tracestate` (malloc'd); NULL when `traceparent` is not valid
+ * -- a trace that cannot be read is none --, or out of memory. A `tracestate` longer than
+ * KQVM_TRACESTATE_MAX bytes or holding a byte outside the printable ASCII is dropped. */
+char* kqvm_trace_make(const char* traceparent, size_t traceparent_len, const char* tracestate, size_t tracestate_len);
+
+/* The trace a call sent under `trace` carries (malloc'd): the same trace id, flags and `tracestate`,
+ * under a parent id drawn anew -- the span of that call. NULL for a NULL `trace`, when no random bytes
+ * come, or out of memory. */
+char* kqvm_trace_child(const char* trace);
+
+/* The `traceparent` of `trace` (its first KQVM_TRACEPARENT_LEN bytes) and its `tracestate` (what
+ * follows the '\n', `*tracestate_len` bytes); "" for a NULL `trace`. */
+const char* kqvm_trace_state(const char* trace, size_t* tracestate_len);
+
 #endif /* KQVM_CALL_CONTEXT_H */

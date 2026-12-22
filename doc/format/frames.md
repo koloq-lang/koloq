@@ -28,7 +28,7 @@ does not know is skipped by its length.
 | kind | name | lane | content |
 |---|---|---|---|
 | 1 | `MESSAGE` | data | see below |
-| 2 | `REPLY` | data | frame `u64`, correlation `u64`, call id `str`, outcome `u8` (0 a value, 1 an exception: its class `str` and text `str`), then the value's length `u32` and its bytes (a value of length 0: the method has no result) |
+| 2 | `REPLY` | data | frame `u64`, correlation `u64`, call id `str` (the `MESSAGE`'s), outcome `u8` (0 a value, 1 an exception: its class `str` and text `str`), then the value's length `u32` and its bytes (a value of length 0: the method has no result) |
 | 3 | `ACK` | control | the highest data frame delivered in order, `u64`; cumulative |
 | 4 | `NOT-HERE` | control | frame `u64`, the node that has the actor `str` (empty when unknown) |
 | 5 | `CANCEL` | control | the call id `str` |
@@ -42,7 +42,8 @@ the declaring type's canonical name `str`, the method's name `str`, its signatur
 bytes); the call's kind `u8` (1 without a reply, 2 `await`, 3 `async`); correlation `u64` (0
 exactly when there is no reply); the delay left in milliseconds `u64`, a duration; the wait
 chain, `u16` then as many URLs; the caller (its kind `u8`, 1 to 5, then ten `str`: package,
-application, signer, level, namespace, node, actor, principal, user, user namespace); the call id `str`; the call context (cancelled `u8`, its values `u8`, 8 at most, each
+application, signer, level, namespace, node, actor, principal, user, user namespace); the call id `str`, 32 lowercase
+hexadecimal digits, never empty; the call context (cancelled `u8`, its values `u8`, 8 at most, each
 a key and a value of 256 bytes at most); `traceparent`, `tracestate`; the call's age in
 milliseconds `u64`; the arguments' count `u32` (32 at most), their bytes' length `u32` and their
 bytes -- the records they reach (a count, then each record), then each argument's shape and value,
@@ -52,14 +53,23 @@ A field a later minor version adds comes after them, and an older reader skips i
 
 **The delay, the call id and `CANCEL`.** An `await` writes as its delay its own limit (`within`,
 else `call_wait_timeout`), and never more than what is left of the deadline its handling runs
-under; an `async` writes what is left of that deadline; 0 is no delay. An `await` or an `async`
-writes the call id `<node>#<correlation>`, unique among the calls of the node that sends it. The
-node that receives the call counts its deadline from its arrival, on its own clock. When the
+under; an `async` writes what is left of that deadline; 0 is no delay. Every call writes its call
+id: 128 bits drawn from the system's secure generator when its `MESSAGE` is written, as 32
+lowercase hexadecimal digits -- a call without a reply too; a `MESSAGE` sent again after a
+`NOT-HERE` keeps it, its `REPLY` writes it again. A `MESSAGE` whose call id is anything else is
+refused with reason 6. The node that receives the call counts its deadline from its arrival, on its own clock. When the
 caller gives up (its delay ends, its future is cancelled), it sends a `CANCEL` of that call id:
 the message is not run if it still waits, and its handling sees the cancellation at its next
 `await` if it runs. A `CANCEL` that comes before its `MESSAGE` is kept 60 s, 1024 at most, and
 that message does not run. A message whose deadline has passed before it runs is dropped and
 counted (`kqvm_remote_expired_dropped`).
+
+**The trace.** `traceparent` and `tracestate` are W3C Trace Context's, written empty for a call
+outside any trace. A call sent while a trace is current -- the one its handling's message came
+with, or the one the program took (`lang.actor.trace_begin`) -- writes that trace's id and flags
+under a parent id drawn anew, and its `tracestate` as it is. A `traceparent` other than version 00
+with a trace id and a parent id not all zeros is read as no trace, never refused; a `tracestate`
+over 512 bytes or with a byte outside the printable ASCII is dropped.
 
 **The wait chain.** An `await` writes its wait chain, and an `async` writes none. The chain
 holds, for each actor that waits on the sender, directly or through others, the chain its

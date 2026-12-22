@@ -484,6 +484,45 @@ val who : struct lang.actor.CallOrigin = lang.actor.call_origin()
 io.println("{who.kind} '{who.actor_url}'")   // prints 2 ''
 ```
 
+## 88.9 The Call Id and the Trace of a Message
+
+```koloq no-check
+lang.actor.message_id() -> string
+lang.actor.trace_id() -> string
+lang.actor.trace_begin(traceparent : string, tracestate : string) -> bool
+```
+
+`message_id()` is the **call id** of the current message: 128 bits written as 32 lowercase
+hexadecimal digits, which no other call shares. Every call has one, a call without a reply too; a
+call from another node keeps the one its sender drew, even when it was sent again after the actor
+moved, and a call is never given the id of the message it was sent from. A handling that has an
+effect outside the program -- a payment, a mail -- keys it on the call id and the caller together
+(`call_origin()`), so that a call sent twice has its effect once: the call id alone is what the
+caller says, and two callers may give the same. In `onBeforeMessage` and `onAfterMessage`, it is
+the id of the message they run around. It is `""` outside a message, for a signal and for a
+lifecycle message (`init`, `onStart`, `onStop`, `onRestart`).
+
+`trace_id()` is the trace the current message belongs to, as W3C Trace Context names it: the 32
+digits of its trace id, `""` outside any trace. The runtime never begins a trace. The program's main
+code takes one with `trace_begin` -- the trace an entry receives from its client, for instance --
+and every call it sends from then on carries it, under a span of its own, and so do the calls those
+make, in the program and over links to other nodes. A timer's firing and a signal carry none.
+`trace_begin` returns `false` in an actor -- a handling never sets the trace of what it sends --
+and for a `traceparent` that is not of the form `00-<32 hex>-<16 hex>-<2 hex>`, in lower case and
+with neither id all zeros; the trace held before stays then.
+
+```koloq
+io.println("'{lang.actor.message_id()}' '{lang.actor.trace_id()}'")   // prints '' ''
+val taken : bool = lang.actor.trace_begin("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "")
+io.println("{taken} {lang.actor.trace_id()}")   // prints true 4bf92f3577b34da6a3ce929d0e0e4736
+```
+
+An `await ... within` also gives its callee a **deadline**: `remaining_ms()` there counts down from
+the limit, or from what is left of the caller's own deadline when that ends sooner -- a nested call's
+deadline only shortens. A plain `await` passes on the caller's deadline alone, and a call without a
+reply none. A message whose caller stopped waiting before it began still runs (41.5), with no time
+left: `remaining_ms()` is `0`, and its own `await`s end at once.
+
 ---
 
 ## Example Demonstrator

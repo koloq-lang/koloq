@@ -339,7 +339,7 @@ void kqvm_actor_run_one_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor,
          * `await` raises CancelledException */
         return;
     }
-    if (msg->deadline_ns != 0 && kqvm_clock_monotonic_ns() > msg->deadline_ns) {
+    if (msg->expire_ns != 0 && kqvm_clock_monotonic_ns() > msg->expire_ns) {
         /* a call from another node whose delay ended before it ran: not run, counted; its caller has
          * given up already (3.5 r. 12) */
         kqvm_remote_note_expired();

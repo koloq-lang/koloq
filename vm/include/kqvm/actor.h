@@ -122,6 +122,11 @@ typedef struct kqvm_actor_message {
      * call from another node, or the one its sender ran under; the awaits of its handling end by it
      * at the latest, and a call from another node past it does not run */
     uint64_t deadline_ns;
+    /* when it is past running (monotonic ns; 0 for never): dropped, counted, if it has not begun by then
+     * -- the deadline of a call from another node, or the one its chain of callers runs under. An
+     * `await ... within` of this process shortens `deadline_ns` alone: its message, already sent,
+     * still runs once its caller gave up (the language's 11.8 r. 4, 5). */
+    uint64_t expire_ns;
     /* the wait chain a call from another node came with (3.5 r. 20): its keys, each ended by '\n'
      * (malloc'd; NULL for none) */
     char* chain;
@@ -133,6 +138,16 @@ typedef struct kqvm_actor_message {
     uint8_t is_hook;
     /* `caller` given to the actor that runs it (kqvm_actor_t.msg_caller) */
     uint8_t caller_given;
+    /* its call id (KAM 2.11 r. 4-6): the one a call from another node came with (`has_call_id`); a
+     * message of this process has none until its handling reads it, which draws it then -- nobody
+     * else sees it, and it is never sent again */
+    uint8_t call_id[16];
+    uint8_t has_call_id;
+    /* its trace (call_context.h): `traceparent` '\n' `tracestate` (malloc'd; NULL for none), its
+     * sender's under a span of its own */
+    char* trace;
+    /* its call id and its trace given to the CPU that runs it (kqvm_cpu_t.msg_call_id, msg_trace) */
+    uint8_t context_given;
 
     struct kqvm_actor_message* next; /* intrusive singly-linked FIFO */
 } kqvm_actor_message_t;
@@ -1859,13 +1874,15 @@ extern uint64_t (*kqvm_actor_epoch_hook)(kqvm_actor_t* actor);
  * `out_dropped`, unlinked: the caller fails its sender's wait and destroys it. `signal`, when
  * the message is one, is kept in the message; a full mailbox under "wait" refuses a signal, as
  * under "reject", and counts it: a signal never waits. NULL for every other message. `deadline_ns`:
- * the deadline of its chain of callers (kqvm_actor_message_t.deadline_ns; 0 for none). */
+ * the deadline its handling runs under (kqvm_actor_message_t.deadline_ns; 0 for none), `expire_ns`
+ * the one past which it does not run (kqvm_actor_message_t.expire_ns). `trace`: its
+ * trace (kqvm_actor_message_t.trace; NULL for none), which the message takes, freed on a failure. */
 kqvm_mailbox_offer_t kqvm_actor_mailbox_offer(kqvm_actor_t* actor, uint64_t method_id, const kqvm_val_t* args,
                                             uint32_t arg_count, uint64_t sender_id, kqvm_actor_msg_kind_t kind,
                                             uint64_t correlation_id, uint64_t admit_token,
                                             kqvm_actor_message_t** out_dropped, const kqvm_actor_signal_t* signal,
                                             struct kqvm_call_context* ctx, struct kqvm_cancel_token* token,
-                                            uint64_t deadline_ns);
+                                            uint64_t deadline_ns, uint64_t expire_ns, char* trace);
 
 /* Posts a message to the back of `actor`'s mailbox. Copies `args`
  * (`arg_count` kqvm_val_t) into a freshly allocated array owned by the
@@ -1921,17 +1938,19 @@ int kqvm_actor_mailbox_post_and_schedule(struct kqvm_scheduler* sched, kqvm_acto
  * without a sender nor a correlation of this process, its reply going back by `link` under the
  * caller's `remote_correlation` (remote.h), not run past `deadline_ns` (monotonic; 0 for none) nor once
  * `token` is cancelled (a reference taken over; NULL for none), with the wait chain `chain` it came
- * with and its caller's text `caller` (kqvm_actor_message_t.caller), both taken over (NULL for none).
- * 0 when an allocation fails (`token` released, `chain` and `caller` freed). */
+ * with and its caller's text `caller` (kqvm_actor_message_t.caller), both taken over (NULL for none),
+ * its call id `call_id` (16 bytes) and its trace `trace` (taken over; NULL for none).
+ * 0 when an allocation fails (`token` released, `chain`, `caller` and `trace` freed). */
 int kqvm_actor_mailbox_post_remote(struct kqvm_scheduler* sched, kqvm_actor_t* actor, uint64_t method_id,
                                   const kqvm_val_t* args, uint32_t arg_count, kqvm_actor_msg_kind_t kind, uint64_t link,
                                   uint64_t remote_correlation, uint64_t deadline_ns, struct kqvm_cancel_token* token,
-                                  char* chain, char* caller);
+                                  char* chain, char* caller, const uint8_t* call_id, char* trace);
 /* The same, not scheduled: the caller holds the scheduler's lock, or there is none. */
 int kqvm_actor_mailbox_post_remote_unscheduled(kqvm_actor_t* actor, uint64_t method_id, const kqvm_val_t* args,
                                               uint32_t arg_count, kqvm_actor_msg_kind_t kind, uint64_t link,
                                               uint64_t remote_correlation, uint64_t deadline_ns,
-                                              struct kqvm_cancel_token* token, char* chain, char* caller);
+                                              struct kqvm_cancel_token* token, char* chain, char* caller,
+                                              const uint8_t* call_id, char* trace);
 
 /* Posts a message as kqvm_actor_mailbox_post does, with what an image's record of it holds: its
  * first arrival (ms since the epoch, 0 when not noted) and the bytes of its record from its

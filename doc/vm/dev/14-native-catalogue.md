@@ -188,6 +188,29 @@ principal, user, user namespace. `lang.actor` cuts it into the structure.
 - A hook's message (`onBeforeMessage`, `onAfterMessage`; `kqvm_actor_message_t.is_hook`) leaves the
   caller of the message it runs within. Outside a message (the root's code), the program.
 
+**The call id and the trace of a message**, three `case`s of `src/core/rt_natives.c` beside it
+(`lang.actor.message_id`, `trace_id`, `trace_begin`; the forms and their helpers in
+`call_context.h`):
+
+- `0x0535` `ACTOR_MESSAGE_ID`, `() -> string`: the call id of the message the CPU runs, 32 lowercase
+  hexadecimal digits (`kqvm_cpu_t.msg_call_id`). A call from another node keeps the one its
+  `MESSAGE` came with; a message of this process gets none when it is posted
+  (`msg_call_id_state` 1) and draws it from the system's secure generator (`pal_random_bytes`) the
+  first time its handling reads it -- a local message is never sent again, so nobody tells the
+  difference, and posting costs nothing. `""` outside a message (the root), for a signal and for a
+  lifecycle message (`msg_call_id_state` 0). The message gives its id and its trace to the CPU once
+  (`kqvm_actor_message_t.context_given`), as its caller: a hook's message keeps them.
+- `0x0536` `ACTOR_TRACE_ID`, `() -> string`: the 32 digits of the trace id of
+  `kqvm_cpu_t.msg_trace` (`traceparent` '\n' `tracestate`, malloc'd), `""` without one. A message a
+  handling sends carries that trace under a parent id drawn anew (`kqvm_trace_child`, in
+  `kqvm_vm_actor_offer` and `kqvm_remote_post`); a timer, a signal and the other messages of the
+  runtime carry none.
+- `0x0538` `ACTOR_TRACE_BEGIN`, `(traceparent: string, tracestate: string) -> bool`: the root takes a
+  trace as its own (`msg_trace` of its CPU, freed at the end of `main.c`). `false` in an actor, for a
+  `traceparent` other than W3C version 00 with ids not all zeros (`kqvm_traceparent_valid`), and
+  out of memory. A `tracestate` over 512 bytes or with a byte outside the printable ASCII is
+  dropped.
+
 ## 14.3 `root`: the language runtime
 
 Natives the compiler emits for language constructs: indexing a map, the `==` equality

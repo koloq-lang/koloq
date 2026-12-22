@@ -9,6 +9,16 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A message's call id and its trace: `lang.actor.message_id()`, `trace_id()` and
+  `trace_begin(traceparent, tracestate)`**. Every call has an id of 128 bits, 32 lowercase
+  hexadecimal digits, a call without a reply too, kept when it is sent again; a handling keys an
+  effect outside the program on it and its caller. The program takes a W3C trace with
+  `trace_begin`, and every call it sends carries it on, under a span of its own, in the program and
+  over links. An `await ... within` now gives its callee that deadline (`remaining_ms()`), when it
+  ends before the caller's own. Guide chapter 88.9.
+- **Links: a `MESSAGE` frame's call id is 32 hexadecimal digits, never empty**, and its `REPLY`
+  writes it again; a `MESSAGE` with an empty call id, as the nodes of earlier builds write for a
+  call without a reply, is refused (reason 6). Update every node of a mesh together.
 - **A message keeps its caller, and an actor reads it: `lang.actor.call_origin()`**. It says who
   the current message comes from -- the program, an actor (by its URL when it is bound), or the
   runtime for a timer, the news of a watch, `init` and `onStart` --, from which node, and the
