@@ -440,6 +440,48 @@ typedef struct kqvm_actor {
     /* onFailure's target, resolved with the others: a failed message of a class that does not
      * override it costs no lookup and no string. */
     uint64_t hook_failure;
+    /* A hook of the in-flight message (onBeforeMessage, onError, onFailure, onAfterMessage) that
+     * waits on an `await`: the message waits with it, and nothing of the mailbox runs meanwhile.
+     * `step` is what the message does once the hook ends (KQVM_HOOK_STEP_*, 0: no hook waits);
+     * the rest is the message's own state the hook's frame stands in for, given back then, and
+     * the roots the hook's run holds (-1: none). */
+    struct {
+        uint8_t step;
+        uint8_t handler_done;   /* onBeforeMessage: the message ended before its handler (refused) */
+        int name_slot;
+        int exc_slot;
+        kqvm_status_t status;
+        uint8_t fault_opcode;
+        uint64_t sender;
+        uint64_t exc;
+        int expects_reply;
+        int is_signal;
+        kqvm_type_id_t signal_type;
+        uint32_t signal_rank;
+        kqvm_type_id_t return_type;
+        size_t reply_slot_addr;
+        uint64_t correlation_id;
+        uint64_t remote_link;
+        uint64_t remote_correlation;
+        int is_lifecycle;
+        uint32_t fn_name_idx;
+        const kqvm_rtti_table_t* fn_names;
+    } hook_wait;
+    /* What the end of the in-flight message prepared before its hooks run, kept here so that a
+     * hook that waits finds it again: the failure a caller gets, the reply (a transfer), the
+     * frame of a reply to another node and its link, the caller held for its reply, and the
+     * step the end goes on from (KQVM_END_*, rt_admin.c). */
+    struct {
+        uint8_t step;
+        uint8_t remote;
+        kqvm_value_transfer_t* failure;
+        kqvm_val_t reply;
+        uint8_t* remote_frame;
+        size_t remote_len;
+        uint64_t remote_link;
+        struct kqvm_actor* held;              /* a caller held while its reply is copied into its heap */
+        struct kqvm_scheduler* held_sched;
+    } msg_end;
 
     /* NULL (the common case): this actor's messages dispatch on the
      * registry's own DEFAULT scheduler (`reg->scheduler`) -- ordinary

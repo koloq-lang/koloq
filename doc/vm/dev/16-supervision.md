@@ -369,9 +369,9 @@ posted hooks are `MSG_CALL` messages without a sender (`KQVM_ACTOR_NO_SENDER`), 
 | `onStart()` | same, after `init` (and after `onRestart`) | message |
 | `onRestart(reason)` | at each restart | message; `reason`: `<Type>: <message>` or `opcode 0xNN fault` after a crash, `"actor stopped"` (policy `always`), `"admin restart"` (16.8); see 16.2 |
 | `onStop()` | after `self.stop()`, or at the end of the program for a living actor | message ([15.19](15-actors.md#1519-stopping-an-actor)) |
-| `onError(exc)` | on every crash that has an exception object | **synchronous call**, outside the mailbox |
-| `onBeforeMessage(method)` | before each message that is not a lifecycle one, if the class overrides it | **synchronous call** (`kqvm_actor_begin_message`), then the message's frame is prepared again; a hook that throws fails the message as its handler would have |
-| `onAfterMessage(method, ok)` | after each such message (`ok` false if it crashed, before any restart) | **synchronous call** (`kqvm_actor_run_after_message`) |
+| `onError(exc)` | on every crash that has an exception object | **call inside the message**, outside the mailbox, a step of its end |
+| `onBeforeMessage(method)` | before each message that is not a lifecycle one, if the class overrides it | **call inside the message** (`kqvm_actor_begin_message`), its frame above the handler's (`kqvm_vm_actor_push_hook`), then the handler from its first word; a hook that throws fails the message as its handler would have |
+| `onAfterMessage(method, ok)` | after each such message (`ok` false if it crashed, before any restart) | **call inside the message** (`kqvm_actor_run_after_message`), a step of its end |
 | `onTimer(name)` | when a timer expires | message ([15.15](15-actors.md#1515-timers)) |
 | `on_signal(sig)` | on an OS signal, for the actor registered by the `signal` module | message posted by the signal thread |
 
@@ -390,7 +390,21 @@ posted hooks are `MSG_CALL` messages without a sender (`KQVM_ACTOR_NO_SENDER`), 
 - saves then restores `cpu->status`, `fault_opcode`, `current_sender`,
   `last_uncaught_exc_addr` and the `msg_*` fields: the rest of
   `kqvm_actor_drive_message` must see the state of the message that crashed.
-  `onBeforeMessage` goes through the same runner.
+  `onBeforeMessage`, `onFailure` and `onAfterMessage` go through the same runner.
+
+**A hook that waits.** A hook is part of its message: an `await` in it suspends the
+message, not the hook alone, and nothing of the mailbox runs meanwhile. The runner then
+keeps the message's state in `actor->hook_wait` (`step`: what the message does once the
+hook ends, `KQVM_HOOK_STEP_HANDLER` or `KQVM_HOOK_STEP_END`) and returns; the message's
+resumption, in `kqvm_actor_drive_message`, ends the hook (`kqvm_actor_hook_end`, the state
+given back) and goes on at that step. The end of a message is a sequence of resumable steps
+(`actor->msg_end.step`, `KQVM_END_*` in `rt_admin.c`): `onError`, `onFailure`,
+`onAfterMessage(false)` then the failure, or `onAfterMessage(true)` then the reply, local
+or to another node; what the end prepared (the failure, the reply, the remote frame) waits
+in `actor->msg_end`, and `kqvm_actor_abandon_message` lets it go when the actor stops while
+a hook waits. Waiting in place instead -- the hook run as a nested call whose `await`
+blocks the thread -- would keep the order but deadlock with one worker, which nobody else
+would serve.
 
 ## 16.8 Administration: `SYSCALL 0x200`–`0x224`
 

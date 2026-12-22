@@ -5708,6 +5708,8 @@ static int img_capture_actor(kqvm_cpu_t* cpu, int waiting) {
             refused = "the actor waits on what an image in progress does not hold";
         } else if (avm == NULL || avm->finally_count > 0 || avm->parked_count > 0) {
             refused = "the actor waits inside a `finally`: an image in progress does not hold one being run";
+        } else if (actor->hook_wait.step != 0) {
+            refused = "the actor waits inside a lifecycle hook: an image in progress does not hold one";
         }
         if (refused != NULL) {
             kqvm_scheduler_release_waiting(sched, actor);
@@ -6078,6 +6080,10 @@ int kqvm_image_roundtrip_waiting(kqvm_actor_t* actor, char* why, size_t why_size
     }
     if (vm->finally_count > 0 || vm->parked_count > 0 || actor->cpu.nested_call_depth > 0) {
         snprintf(why, why_size, "the actor waits inside a `finally` or a nested call");
+        return 0;
+    }
+    if (actor->hook_wait.step != 0) {
+        snprintf(why, why_size, "the actor waits inside a lifecycle hook: an image in progress does not hold one");
         return 0;
     }
     kqvm_cpu_settle_lent(&actor->cpu);   /* its heap is made again: the loans taken back first */
