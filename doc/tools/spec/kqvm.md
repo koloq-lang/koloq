@@ -52,6 +52,7 @@ kqvm --abi | --accepts-abi <identity> | --version | --help
 | `--dynlib-size SIZE` | 1 MiB | the region that holds the globals of the dynamic libraries; `0` allows none |
 | `--frozen-size SIZE` | 64 MiB | the frozen region: the values frozen once and read in place by every actor; reserved, its pages taken as values are frozen; a freeze past it raises `FrozenException`; `0` allows none |
 | `--frozen-remote-share P` | 25 | the share of the frozen region, in percent (0 to 100), that the values frozen again for messages from other nodes may hold while they live; a message whose frozen value finds no room in it is refused, and its caller gets `FrozenException` |
+| `--remote-timeout DURATION` | 30s | how long an `await` of an actor of another node waits when nothing else bounds it (language 11.8.6): a duration as `runtime.toml` writes one (`500ms`, `30s`, `2m`), from 1 ms to 2^31−1 ms; it takes priority over `[runtime].remote_timeout`. `0`, a number without a unit and what is no duration are refused: `kqvm: invalid --remote-timeout value (a duration from 1ms, e.g. 30s)`, status 1 |
 | `--limit CLASSES` | — | run a **limited program** (§7): its root and every actor it creates are refused the natives of the classes named, comma-separated, among `system`, `process` and `service` (`--limit system,process`); another word is refused before the program runs |
 | `--type-table N` \| `max` | `max` (1 048 576 entries) | the entries of the program's type table, which its libraries share |
 | `--dynlib-allow LIST` | `KOLOQ_DYNLIB_ALLOWLIST`, else no restriction | the dynamic libraries a program may load, comma-separated names; a list of commas and blanks only denies all |
@@ -700,9 +701,21 @@ such an id. The VM keeps its proxies in a table of their own:
   - a call that waits for its reply (`await`, `async`) raises `ActorUnreachableException`,
     whose `target` is the actor's URL (`ActorException` where the libraries have no such class);
   - a call without a reply is dropped and counted, as one that finds a full mailbox.
+- **A link lost** fails at once every call waiting for its reply through it,
+  `ActorUnreachableException`: whether it was handled is not known, and it is not sent again
+  (at most once). The proxy stays valid: its next call goes by the link open then to the same
+  node -- the latest of that peer's links that is open --, which it keeps; with none, it is refused as
+  above.
+- **A wait through a proxy is never without a limit**: what neither `within`, nor
+  `call_wait_timeout`, nor the deadline its handling inherited from its chain of callers bounds
+  ends at `--remote-timeout` (30 s), `ActorTimeoutException` (`call timed out after 30000 ms
+  (the remote default)`), and the delay its message carries is that limit -- the deadline the
+  actor called handles it under, whose waits it ends with `inherited()` true. A handling under a
+  deadline inherited takes no default, longer than the default or shorter. `all_responses` and
+  `first_response` without a time limit take none either.
 - **A proxy forgotten** makes a call through it raise `StaleReferenceException`.
 
 The link between two nodes is `net.link` (guide 141); the frames it carries,
 `doc/format/frames.md`.
 
-*(tested by `test_vm_proxies` (the C tests))*
+*(tested by `test_vm_proxies` (the C tests) and `modules/net.link/reconnect`)*

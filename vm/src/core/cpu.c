@@ -3483,6 +3483,10 @@ B_ACALLW: {
     uint32_t callee_timeout_ms = 0;                                   /* the target class's [actor].call_wait_timeout */
     kqvm_wait_cycle_t cycle;
     cpu->post_own_ms = kqvm_runtime_config_call_wait_timeout_ms(0);   /* a proxy's: no class here */
+    if (cpu->post_own_ms == 0 && cpu->call_deadline_ns == 0 && (RA.v.u & KQVM_ACTOR_REMOTE_BIT) != 0) {
+        /* never without a limit: the remote default, when no deadline of the chain bounds it */
+        cpu->post_own_ms = kqvm_runtime_config_remote_timeout_ms();
+    }
     cpu->post_delay_ms = kqvm_cpu_call_limit_ms(cpu, cpu->post_own_ms);
     int posted = kqvm_vm_actor_post(vm, RA.v.u, m, &RA + 1, n, KQVM_ACTOR_MSG_WAIT, &correlation, &callee_timeout_ms, &cycle,
                                    NULL);

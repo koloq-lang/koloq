@@ -496,7 +496,7 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    that runs under a deadline inherited from its chain of callers (a call from another node)
    waits no longer than it: the shorter of the two limits ends every wait, and the exception
    says so (`inherited()`, `origin()`, `chain()`; the guide, 48). Without either, an `await` waits
-   without limit. `all_responses` and `first_response` given a timeout raise
+   without limit, but for an actor of another node (rule 6). `all_responses` and `first_response` given a timeout raise
    `ActorTimeoutException` too when it passes. *(tested by
    `vm/runtime_without_a_limit_a_call_waits`, `vmlang/122_actor_await_timeout`,
    `vmlang/381_actor_typed_exceptions`)*
@@ -536,6 +536,24 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    (`call timed out after <ms> ms`), and the reply that comes later is dropped; the message
    already sent still runs. The limit is checked as in rule 4 (a negative value raises
    `ActorException` when the call is made). *(tested by `regression/lc12_replyto__within_expires`)*
+6. **An `await` of an actor of another node is never without a limit.** In a node (`kqvm --host
+   --node`), an `await` whose call or future goes to an actor of another node (a reference of
+   `net.link`, guide 141), and that neither `within` (rule 4), nor a `call_wait_timeout` (rule
+   2), nor the deadline of its chain bounds, ends at the remote default: `kqvm --remote-timeout`,
+   else `[runtime].remote_timeout`, else 30 seconds; a duration of at least 1 ms, never 0 nor
+   without limit. Past it, the `await` raises `ActorTimeoutException` (`call timed out after
+   30000 ms (the remote default); chain: ...`), and the late reply is dropped. A handling that
+   runs under a deadline inherited from its chain of callers takes no default: that deadline
+   bounds its waits, longer than the default or shorter (rule 2). The default is the delay
+   its message carries: the actor called on the other node handles it under that deadline, and
+   a wait of its own that the deadline ends raises `ActorTimeoutException` with
+   `inherited()` true (`call timed out after <n> ms: a deadline inherited from <caller> (within
+   30000 ms); chain: ...`). `all_responses` and `first_response` without a time limit take no
+   default: their wait has no limit, futures of another node's actors included. Under the
+   debugger no limit applies. When the link to that node is lost, a call waiting for its reply
+   through it raises `ActorUnreachableException` at once: whether it was handled is not known,
+   and it is not sent again; the reference stays valid, and its next call goes by the link open
+   then to the same node. *(tested by `modules/net.link/reconnect`)*
 
 ## 11.9 Actor references
 

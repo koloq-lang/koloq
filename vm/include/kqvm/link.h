@@ -110,7 +110,7 @@ int kqvm_link_status(uint64_t link);
 /* Whether the link is open; its peer's identity copied into `peer` (`cap` bytes). */
 int kqvm_link_is_open(uint64_t link);
 int kqvm_link_peer(uint64_t link, char* peer, size_t cap);
-/* The open link to the node `peer` (the latest when there are several); 0 for none. */
+/* The open link to the node `peer` (the latest open one when there are several); 0 for none. */
 uint64_t kqvm_link_to(const char* peer);
 /* Why it was lost ("" while it is open). */
 int kqvm_link_reason(uint64_t link, char* reason, size_t cap);
@@ -159,5 +159,19 @@ void kqvm_link_close(uint64_t link);
 
 /* Every link closed and its threads joined: at the end of the process. */
 void kqvm_link_shutdown(void);
+
+/* What the links of this process did since it started (lang.vm.metrics): the MESSAGEs and REPLYs
+ * queued on a data lane, and those given out whole to the frame handler; the REFUSALs written,
+ * by their reason (`refused[r - 1]` for KQVM_REFUSED_RIGHT .. KQVM_REFUSED_FROZEN_FULL); the links
+ * held (both handshakes done) and those lost or closed, each once. */
+typedef struct {
+    uint64_t sent;
+    uint64_t received;
+    uint64_t refused[KQVM_REFUSED_FROZEN_FULL];
+    uint64_t opened;
+    uint64_t lost;
+} kqvm_link_counts_t;
+
+void kqvm_link_counts(kqvm_link_counts_t* out);
 
 #endif

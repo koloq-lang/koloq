@@ -811,7 +811,8 @@ int kqvm_actor_throw_uncrossable(kqvm_cpu_t* cpu, uint8_t opcode) {
 }
 
 /* A send to `target_id`, which no local actor has. A proxy's (KQVM_ACTOR_REMOTE_BIT): by its link
- * when it has one (remote.h); with no link to its node nothing leaves -- a call without a reply is
+ * when it has one (remote.h), or by the one open now to the same node when that link was lost; with
+ * no link to its node nothing leaves -- a call without a reply is
  * dropped and counted (as one that finds a full mailbox), one that waits for its reply is
  * refused, ActorUnreachableException --; a proxy forgotten is stale. Any other id: no such actor. */
 static int kqvm_vm_proxy_post(kqvm_cpu_t* cpu, uint64_t target_id, uint64_t method, const kqvm_slot_t* args,
@@ -837,6 +838,15 @@ static int kqvm_vm_proxy_post(kqvm_cpu_t* cpu, uint64_t target_id, uint64_t meth
         }
         cpu->post_refusal = KQVM_REFUSAL_ISOLATED;
         return KQVM_POST_UNCROSSABLE;
+    }
+    if (link != 0 && !kqvm_link_is_open(link)) {
+        /* its link was lost: the proxy stays valid and goes by the link open now to the same
+         * node, when there is one, for this call and the next (Actor Mesh 3.4 r. 19) */
+        uint64_t to = kqvm_remote_link_after(link);
+        if (to != 0) {
+            (void)kqvm_actor_proxy_set_link(cpu->actor_registry, target_id, to);
+            link = to;
+        }
     }
     if (link != 0 && kqvm_link_is_open(link)) {
         kqvm_val_t vals[KQVM_MAX_ACTOR_MSG_ARGS];

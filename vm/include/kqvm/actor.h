@@ -1709,6 +1709,15 @@ size_t kqvm_runtime_config_pool_threads(const char* name, size_t name_len);
  * `[runtime].call_wait_timeout`; always 0 once disabled (below). */
 uint32_t kqvm_runtime_config_call_wait_timeout_ms(uint32_t callee_ms);
 
+/* How long an `await` of an actor of another node waits when nothing else bounds it, in ms:
+ * `kqvm --remote-timeout`, else `[runtime].remote_timeout`, else 30 s (Actor Mesh 2.4 r. 1); never
+ * without a limit, but 0 once call timeouts are disabled (below). */
+#define KQVM_REMOTE_TIMEOUT_DEFAULT_MS 30000u
+uint32_t kqvm_runtime_config_remote_timeout_ms(void);
+
+/* `kqvm --remote-timeout`: `ms` (at least 1), which runtime.toml does not replace. */
+void kqvm_runtime_config_set_remote_timeout_ms(uint32_t ms);
+
 /* No `=>` timeout at all, whatever is configured: under the debugger, where
  * a breakpoint in the callee must not make its caller fail (a paused
  * callee would otherwise time the call out). */
@@ -2367,6 +2376,15 @@ typedef struct kqvm_vm_metrics {
     uint32_t heaps_held;
     uint64_t mailbox_total;
     uint32_t mailbox_max;
+    /* The links of the process since it started (kqvm_link_counts, kqvm_remote_*_dropped): 0 in
+     * an actor's own share. */
+    uint64_t link_sent;
+    uint64_t link_received;
+    uint64_t link_refused[8];   /* by the REFUSAL's reason, 1 (the right) to 8 (a frozen value without room) */
+    uint64_t link_expired_dropped;
+    uint64_t link_late_dropped;
+    uint64_t link_opened;
+    uint64_t link_lost;
 } kqvm_vm_metrics_t;
 
 /* Fills `out` for the program `cpu` runs in; 0 when the list of actors could not be copied

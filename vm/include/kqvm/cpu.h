@@ -469,8 +469,8 @@ typedef struct kqvm_cpu {
      */
     int pending_wait_timed_out;
     uint32_t pending_wait_timeout_ms;
-    /* whether that limit is the deadline inherited from the chain of callers (an ActorTimeoutException
-     * says so) */
+    /* what set that limit, which an ActorTimeoutException says: 0 its own delay, 1 the deadline
+     * inherited from the chain of callers, 2 the remote default (a wait on another node's actor) */
     uint8_t pending_wait_inherited;
     /* and the actor (or proxy) the wait is on, which the exception names last in its chain */
     uint64_t pending_wait_target;

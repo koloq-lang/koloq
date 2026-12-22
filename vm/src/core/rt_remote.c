@@ -359,6 +359,13 @@ uint64_t kqvm_remote_bound(const char* url) {
     return local;
 }
 
+uint64_t kqvm_remote_link_after(uint64_t lost) {
+    char peer[KQVM_LINK_NODE_MAX + 1];
+    if (lost == 0 || !kqvm_link_peer(lost, peer, sizeof peer)) return 0;
+    uint64_t to = kqvm_link_to(peer);
+    return to != lost ? to : 0;
+}
+
 uint64_t kqvm_remote_reference(kqvm_actor_registry_t* reg, uint64_t link, const char* url, uint64_t epoch,
                               const char* contract) {
     if (reg == NULL) reg = g_reg;   /* read on a link's thread, for the program it runs */
@@ -367,10 +374,11 @@ uint64_t kqvm_remote_reference(kqvm_actor_registry_t* reg, uint64_t link, const 
     if (local != KQVM_ACTOR_NIL) return local;   /* the actor is on this node: itself */
     uint64_t proxy = kqvm_actor_proxy_open(reg, url, epoch, contract);
     if (proxy != 0 && link != 0) {
-        /* a proxy already open keeps its link; a new one goes by the link the reference came by */
+        /* a proxy already open keeps its link while it is open; a new one, or one whose link was
+         * lost, goes by the link the reference came by */
         uint64_t had = 0, had_epoch = 0;
         char u[8], c[8];
-        if (kqvm_actor_proxy_route(reg, proxy, &had, u, c, sizeof u, &had_epoch) && had == 0) {
+        if (kqvm_actor_proxy_route(reg, proxy, &had, u, c, sizeof u, &had_epoch) && (had == 0 || !kqvm_link_is_open(had))) {
             kqvm_actor_proxy_set_link(reg, proxy, link);
         }
     }
@@ -809,7 +817,7 @@ char* kqvm_remote_timeout_describe(kqvm_cpu_t* cpu, uint64_t target, uint32_t li
     char target_name[KQVM_REMOTE_URL_MAX] = "";
     if (target != 0) chain_name(reg, cpu->rtti, target, target_name, sizeof target_name);
     uint64_t origin_ms = limit_ms;
-    if (inherited) {
+    if (inherited == 1) {
         origin_ms = chain_origin(buf, origin, origin_cap);
     } else {
         chain_name(reg, cpu->rtti, sender, origin, origin_cap);
@@ -828,10 +836,12 @@ char* kqvm_remote_timeout_describe(kqvm_cpu_t* cpu, uint64_t target, uint32_t li
     names[used] = '\0';
     char shown[KQVM_REMOTE_NAME_MAX];
     chain_text(buf, target_name[0] != '\0' ? target_name : "?", shown, sizeof shown);
-    if (inherited) {
+    if (inherited == 1) {
         snprintf(text, text_cap, "call timed out after %u ms: a deadline inherited from %s (within %llu ms); chain: %s",
                  (unsigned)limit_ms, origin[0] != '\0' ? origin : "the chain of callers", (unsigned long long)origin_ms,
                  shown);
+    } else if (inherited == 2) {
+        snprintf(text, text_cap, "call timed out after %u ms (the remote default); chain: %s", (unsigned)limit_ms, shown);
     } else {
         snprintf(text, text_cap, "call timed out after %u ms (its own limit); chain: %s", (unsigned)limit_ms, shown);
     }
