@@ -119,7 +119,13 @@ io.println("{exposition.len() > 0}")
 again at each `text()`: `koloq_vm_heap_size_bytes` and `koloq_vm_heap_used_bytes`,
 `koloq_vm_gc_total`, `koloq_vm_gc_seconds_total` and `koloq_vm_gc_pause_max_seconds`,
 `koloq_vm_actors`, `koloq_vm_heaps_held`, `koloq_vm_mailbox_messages` and
-`koloq_vm_mailbox_max_messages`. Called again, it changes nothing.
+`koloq_vm_mailbox_max_messages`; then the counters of the links to other nodes, from the
+start of the process: `koloq_vm_link_messages_sent_total`,
+`koloq_vm_link_messages_received_total`, `koloq_vm_link_refusals_total` (one series per
+`reason`: `right`, `expired`, `mailbox_full`, `unknown_method`, `too_large`, `unreadable`,
+`stale`, `frozen_full`), `koloq_vm_link_expired_dropped_total`,
+`koloq_vm_link_late_dropped_total`, `koloq_vm_link_opened_total` and
+`koloq_vm_link_lost_total`. Called again, it changes nothing.
 
 ```koloq
 metrics.register_vm()

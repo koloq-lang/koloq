@@ -1232,8 +1232,8 @@ Range `0x1F01`–`0x1F04`, `src/native/vm_natives.c`. Reads only; class `process
 
 | id | name | role |
 |---|---|---|
-| `0x1F01` | `VM_METRICS` | the program's heaps, collections, actors and mailboxes: 9 fields joined by `\|` |
-| `0x1F02` | `VM_OWN` | the same 9 fields for the calling actor alone (`kqvm_vm_metrics_own`) |
+| `0x1F01` | `VM_METRICS` | the program's heaps, collections, actors and mailboxes, then the process's links: 23 fields joined by `\|` |
+| `0x1F02` | `VM_OWN` | the same 23 fields for the calling actor alone (`kqvm_vm_metrics_own`), the 14 of the links at 0 |
 | `0x1F03` | `VM_PACKAGE` | the program's package, `name\nversion` of its first `package_data` record; `""` without one |
 | `0x1F04` | `VM_BUS_NAMES` | the names the program declares on the bus, a line `name\tkind\tcontract,...` each, joined by `\n`, from its `bus_data` record; `""` without one |
 
@@ -1242,6 +1242,17 @@ Range `0x1F01`–`0x1F04`, `src/native/vm_natives.c`. Reads only; class `process
   in seconds. `kqvm_vm_metrics_collect` (`src/core/rt_admin.c`) adds up the root's heap and
   each actor's, every actor read under its `mailbox_mutex` after a copy of the registry's
   list (the order of `heaps_held`'s reader).
+- Then the links, 14 fields added at the end (D70: a reader of the first nine ignores them),
+  each counted since the start of the process: `link_sent | link_received |
+  link_refused_right | link_refused_expired | link_refused_mailbox_full |
+  link_refused_unknown_method | link_refused_too_large | link_refused_unreadable |
+  link_refused_stale | link_refused_frozen_full | link_expired_dropped | link_late_dropped |
+  link_opened | link_lost`. `kqvm_link_counts` (`src/core/link.c`) gives the frames queued by
+  `kqvm_link_post` (sent) and given out whole on a data lane (received), the `REFUSAL`s
+  `kqvm_link_send` wrote, by their reason (`frames.md`, 1 to 8: the refusals this node sent),
+  the links held after both handshakes and those lost or closed, once each;
+  `kqvm_remote_expired_dropped` and `kqvm_remote_late_dropped` the two drops
+  (`src/core/rt_remote.c`).
 - A collection is one stop of its heap (`kqvm_gc_stats_t.pause_*`, `src/gc/trace.c`): a young
   collection that goes on into the mature and old generations counts once, timed from its
   start to its end. An actor whose heap is given back keeps its statistics
