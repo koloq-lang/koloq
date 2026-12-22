@@ -122,6 +122,10 @@ int kqvm_actor_invoke_on_failure(kqvm_actor_registry_t* reg, kqvm_actor_t* actor
 /* Ends the hook of the in-flight message that ran or waited, the message's state given back:
  * 1 when it completed, 0 when it raised or faulted (its exception in *out_exc). */
 int kqvm_actor_hook_end(kqvm_actor_t* actor, uint64_t* out_exc);
+/* The deterministic mode's fault `kill` (determinism.h), as the message's handler is about to run:
+ * the message fails as it starts, as if its handler had raised -- onError, the caller's exception
+ * or supervision. Called once onBeforeMessage is done, whether it waited or not. */
+void kqvm_actor_det_fault_kill(kqvm_actor_t* actor);
 /* onBeforeAwait's target for `actor`, KQVM_ACTOR_NO_HOOK when its class does not override it. */
 uint64_t kqvm_actor_before_await_target(kqvm_actor_t* actor);
 int kqvm_actor_lifecycle_target(const kqvm_rtti_table_t* rtti, const kqvm_mem_t* actor_mem, uint64_t vtable_addr, kqvm_type_id_t class_id, const char* hook, uint64_t* out_target);

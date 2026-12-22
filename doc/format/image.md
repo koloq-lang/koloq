@@ -225,7 +225,8 @@ owes         u8      1 when its message owes its caller a reply, then:
 An actor reference a frame holds untyped is written by the shape of its actor's class (`24`),
 then the reference. The capture refuses, naming it, what an image in progress does not hold: a
 wait on several replies (`awaitAll`, `awaitAny`), a wait on a future, a wait inside a `finally`,
-and a frame that holds an address inside an object or a `future`.
+a wait inside a lifecycle hook (`onBeforeMessage`, `onAfterMessage`, `onError`), and a frame that
+holds an address inside an object or a `future`.
 
 `__image_stack_report()` writes the stack record of its caller -- each frame of the actor, or of
 the program, with every value the frame holds at that point, as the collector reads them: each

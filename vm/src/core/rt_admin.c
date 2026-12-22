@@ -878,6 +878,10 @@ static void kqvm_actor_drive_message(kqvm_actor_registry_t* reg, kqvm_actor_t* a
             break;
         }
         kqvm_vm_actor_enter_handler(actor, actor->hook_wait.handler_done);
+        kqvm_actor_det_fault_kill(actor);
+        if (cpu->status == KQVM_STATUS_FAULTED) {
+            break;                            /* the injected `kill`: the handler never runs */
+        }
     }
     if (cpu->status == KQVM_STATUS_TERMINATED) {
         kqvm_actor_clear_stop_interrupted(reg, actor);   /* lang.actor.stop: the stop marker follows */

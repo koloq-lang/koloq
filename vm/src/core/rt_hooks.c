@@ -294,6 +294,18 @@ int kqvm_actor_run_after_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor
            KQVM_HOOK_WAITS;
 }
 
+void kqvm_actor_det_fault_kill(kqvm_actor_t* actor) {
+    if (kqvm_det_faults_any() && actor->cpu.status == KQVM_STATUS_RUNNING && kqvm_det_fault(KQVM_DET_FAULT_KILL)) {
+        static const char why[] = "killed by an injected fault";
+        uint64_t exc = kqvm_cpu_new_exception(&actor->cpu, "koloq_actor_exception", why, sizeof why - 1);
+        if (exc != 0) {
+            if (g_kqvm_det_logging) kqvm_det_log("fault kill actor %llu", (unsigned long long)actor->id);
+            actor->cpu.status = KQVM_STATUS_FAULTED;
+            actor->cpu.last_uncaught_exc_addr = exc;
+        }
+    }
+}
+
 static void kqvm_actor_begin_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor,
                                      const kqvm_actor_message_t* msg) {
     kqvm_actor_setup_message_frame(reg, actor, msg);
@@ -321,17 +333,7 @@ static void kqvm_actor_begin_message(kqvm_actor_registry_t* reg, kqvm_actor_t* a
                 actor->cpu.last_uncaught_exc_addr = exc;
             }
         }
-        /* the deterministic mode's fault `kill` (determinism.h): the message fails as it starts,
-         * as if its handler had raised -- onError, the caller's exception or supervision */
-        if (kqvm_det_faults_any() && actor->cpu.status == KQVM_STATUS_RUNNING && kqvm_det_fault(KQVM_DET_FAULT_KILL)) {
-            static const char why[] = "killed by an injected fault";
-            uint64_t exc = kqvm_cpu_new_exception(&actor->cpu, "koloq_actor_exception", why, sizeof why - 1);
-            if (exc != 0) {
-                if (g_kqvm_det_logging) kqvm_det_log("fault kill actor %llu", (unsigned long long)actor->id);
-                actor->cpu.status = KQVM_STATUS_FAULTED;
-                actor->cpu.last_uncaught_exc_addr = exc;
-            }
-        }
+        kqvm_actor_det_fault_kill(actor);
     }
     kqvm_actor_drive(reg, actor);
 }
