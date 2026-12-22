@@ -374,6 +374,23 @@ includes with its version and license: `build/sbom.sh <toolchain> <out>` writes 
 vcpkg ports the release builds, the sources and the toolchain's data, the same bytes for the same
 commit.
 
+**The nightly build**: `.github/workflows/nightly.yml` runs every night at 03:17 UTC (or by
+hand: `gh workflow run nightly`) on main's last commit, unless the pre-release `nightly` was
+already built from it. It calls `release.yml` with every target, `n3-musl-arm64.yml`,
+`kqvm-c99.yml` (all platforms) and `wasm.yml` (no deploy); when all of them pass, the
+archives, the packages and their `SHA256SUMS` replace the GitHub pre-release `nightly` (tag
+`nightly`, never marked latest), whose notes start with `main: <sha>`. It is not a build
+`b<N>`: `SHA256SUMS` is not signed, the files carry no attestation, and the full N3 ran only
+under musl on arm64 -- the other targets are built and checked by the release's jobs, their N3
+is run locally. A red run publishes nothing and keeps its logs in the run; the
+previous `nightly` stays. It runs on main only. The tag `nightly` moves with each publication: a
+clone keeps the old one until it fetches it by force (`git fetch --tags --force`). **Promoting a
+nightly** to a build is done by a maintainer: on main at
+the commit of the notes' `main:` line, `build/version.sh cut` (a commit of the version files
+alone and the tag `b<N>`), push main and the tag; once `n3-musl-arm64.yml` is green on the cut
+commit, `gh workflow run release --ref b<N> -f targets=all`, publish its draft, then
+`build/version.sh reopen`.
+
 **Installing a published build**: `install/install.sh` (served as
 `https://koloq.org/install.sh`) installs the toolchain, or Koloq Runtime with `--runtime`, for
 the current user: it downloads the target's archive and `SHA256SUMS`, checks the signature
