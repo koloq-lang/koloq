@@ -2706,7 +2706,7 @@ int pal_socket_peer_identity(pal_socket_t sock, char* user, size_t user_cap, int
     if (getsockopt(sock, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) != 0) {
         return 0;
     }
-    snprintf(user, user_cap, "%u", (unsigned)uid);
+    if (snprintf(user, user_cap, "%u", (unsigned)uid) >= (int)user_cap) return 0;   /* whole or not at all */
     *out_pid = (int64_t)pid;
     return 1;
 #elif defined(__EMSCRIPTEN__)
@@ -2720,7 +2720,7 @@ int pal_socket_peer_identity(pal_socket_t sock, char* user, size_t user_cap, int
     if (getsockopt(sock, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) {
         return 0;
     }
-    snprintf(user, user_cap, "%u", (unsigned)cred.uid);
+    if (snprintf(user, user_cap, "%u", (unsigned)cred.uid) >= (int)user_cap) return 0;
     *out_pid = (int64_t)cred.pid;
     return 1;
 #else
@@ -2729,7 +2729,7 @@ int pal_socket_peer_identity(pal_socket_t sock, char* user, size_t user_cap, int
     if (getpeereid(sock, &uid, &gid) != 0) {
         return 0;
     }
-    snprintf(user, user_cap, "%u", (unsigned)uid);
+    if (snprintf(user, user_cap, "%u", (unsigned)uid) >= (int)user_cap) return 0;
     *out_pid = -1; /* this system does not say the peer's process */
     return 1;
 #endif

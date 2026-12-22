@@ -75,6 +75,9 @@ typedef struct kqvm_link_in {
 typedef struct kqvm_link {
     uint64_t handle;
     char peer[KQVM_LINK_NODE_MAX + 1];
+    /* the user of the system the peer runs as, proven on both lanes of a local link; empty under
+     * TLS, where the certificate proves the node and no user */
+    char peer_user[KQVM_LINK_USER_MAX + 1];
     uint8_t id[KQVM_LINK_ID_SIZE];
     uint32_t peer_max_frame;
     kqvm_link_lane_t lanes[2];    /* [0] control, [1] data */
@@ -134,6 +137,32 @@ void kqvm_link_set_tls_ops(const kqvm_link_tls_ops_t* ops) {
     g_tls_ops = ops;
 }
 
+/* A participant's state: 0 none, 1 being made (its identity written), 2 made. Claimed by a
+ * compare-and-swap, so that two actors asking at once make one participant; published once the
+ * identity is written, so that whoever sees it made reads the whole identity. */
+#if defined(_MSC_VER)
+#include <intrin.h>
+static volatile long g_participant = 0;
+#define KQVM_LINK_CLAIM(p) (_InterlockedCompareExchange((p), 1, 0) == 0)
+#define KQVM_LINK_PUBLISH(p) ((void)_InterlockedExchange((p), 2))
+#define KQVM_LINK_RELEASE(p) ((void)_InterlockedExchange((p), 0))
+#define KQVM_LINK_STATE(p) _InterlockedCompareExchange((p), 0, 0)
+#else
+static long g_participant = 0;
+static int kqvm_link_claim(long* p) {
+    long expected = 0;
+    return __atomic_compare_exchange_n(p, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+#define KQVM_LINK_CLAIM(p) kqvm_link_claim(p)
+#define KQVM_LINK_PUBLISH(p) __atomic_store_n((p), 2, __ATOMIC_RELEASE)
+#define KQVM_LINK_RELEASE(p) __atomic_store_n((p), 0, __ATOMIC_RELEASE)
+#define KQVM_LINK_STATE(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#endif
+
+/* The identity a participant gave itself: written once, before its state is published; read only by
+ * whoever saw it published. `g_node` is `--node`'s, written before any other thread runs. */
+static char g_given[KQVM_LINK_NODE_MAX + 1];
+
 void kqvm_link_set_node(const char* node) {
     if (node == NULL) {
         g_node[0] = '\0';
@@ -146,7 +175,61 @@ void kqvm_link_set_node(const char* node) {
 }
 
 const char* kqvm_link_node(void) {
-    return g_node;
+    return KQVM_LINK_STATE(&g_participant) == 2 ? g_given : g_node;
+}
+
+int kqvm_link_participate(const char* name) {
+    size_t n = name != NULL ? strlen(name) : 0;
+    if (n == 0 || n > KQVM_LINK_NODE_MAX || strchr(name, 0x1F) != NULL) return KQVM_LINK_PARTICIPATE_INVALID;
+    if (!KQVM_LINK_CLAIM(&g_participant)) return KQVM_LINK_PARTICIPATE_AGAIN;
+    /* claimed: no other call writes the identity now; `--node` wrote its own before any thread ran */
+    if (g_node[0] != '\0' && strcmp(g_node, name) != 0) {
+        KQVM_LINK_RELEASE(&g_participant);
+        return KQVM_LINK_PARTICIPATE_OTHER_NAME;
+    }
+    /* written apart, then published: a reader of kqvm_link_node sees `--node`'s identity, or this one
+     * whole, never one half written */
+    memcpy(g_given, name, n);
+    g_given[n] = '\0';
+    KQVM_LINK_PUBLISH(&g_participant);
+    return KQVM_LINK_PARTICIPATE_OK;
+}
+
+int kqvm_link_is_participant(void) {
+    return KQVM_LINK_STATE(&g_participant) == 2;
+}
+
+/* What this program writes as the package and the namespace of the messages it sends: given once,
+ * claimed and published as a participant is. */
+#if defined(_MSC_VER)
+static volatile long g_identity = 0;
+#else
+static long g_identity = 0;
+#endif
+static char g_package[KQVM_LINK_NAME_MAX + 1];
+static char g_namespace[KQVM_LINK_NAME_MAX + 1];
+
+/* Whether `s` may be a part of a caller: KQVM_LINK_NAME_MAX bytes at most, without a unit separator
+ * (U+001F), which parts a caller's text (lang.actor.call_origin). */
+static int caller_part_ok(const char* s) {
+    return s != NULL && strlen(s) <= KQVM_LINK_NAME_MAX && strchr(s, 0x1F) == NULL;
+}
+
+int kqvm_link_set_identity(const char* package, const char* namespace_) {
+    if (!caller_part_ok(package) || !caller_part_ok(namespace_)) return KQVM_LINK_PARTICIPATE_INVALID;
+    if (!KQVM_LINK_CLAIM(&g_identity)) return KQVM_LINK_PARTICIPATE_AGAIN;
+    snprintf(g_package, sizeof g_package, "%s", package);
+    snprintf(g_namespace, sizeof g_namespace, "%s", namespace_);
+    KQVM_LINK_PUBLISH(&g_identity);
+    return KQVM_LINK_PARTICIPATE_OK;
+}
+
+const char* kqvm_link_package(void) {
+    return KQVM_LINK_STATE(&g_identity) == 2 ? g_package : "";
+}
+
+const char* kqvm_link_namespace(void) {
+    return KQVM_LINK_STATE(&g_identity) == 2 ? g_namespace : "";
 }
 
 static void links_init(void) {
@@ -776,8 +859,9 @@ static int hello_send(kqvm_link_lane_t* ln, int lane, const uint8_t id[KQVM_LINK
     h.major = KQVM_LINK_MAJOR;
     h.minor = KQVM_LINK_MINOR;
     h.lane = (uint8_t)lane;
-    h.node.bytes = g_node;
-    h.node.len = (uint32_t)strlen(g_node);
+    const char* self = kqvm_link_node();
+    h.node.bytes = self;
+    h.node.len = (uint32_t)strlen(self);
     h.max_frame = KQVM_LINK_MAX_FRAME;
     memcpy(h.link, id, KQVM_LINK_ID_SIZE);
     kqvm_frame_buf_t b;
@@ -848,7 +932,7 @@ static int same_peer(kqvm_link_t* l, char* why, size_t cap) {
         }
         return 1;
     }
-    char ua[128], ub[128];
+    char ua[KQVM_LINK_USER_MAX + 1], ub[KQVM_LINK_USER_MAX + 1];
     int64_t pa = -1, pb = -1;
     if (!pal_socket_peer_identity(c->fd, ua, sizeof ua, &pa) || !pal_socket_peer_identity(d->fd, ub, sizeof ub, &pb)) {
         snprintf(why, cap, "the system does not say who the peer is (not a local socket)");
@@ -858,6 +942,7 @@ static int same_peer(kqvm_link_t* l, char* why, size_t cap) {
         snprintf(why, cap, "the two lanes come from two users");
         return 0;
     }
+    snprintf(l->peer_user, sizeof l->peer_user, "%s", ua);
     return 1;
 }
 
@@ -904,7 +989,7 @@ static int handshake(kqvm_link_t* l, char* why, size_t cap) {
             return 0;
         }
     }
-    int order = strcmp(g_node, node);
+    int order = strcmp(kqvm_link_node(), node);
     if (order == 0) {
         snprintf(why, cap, "the peer has this node's identity");
         return 0;
@@ -1035,7 +1120,7 @@ uint64_t kqvm_link_open(const char* peer, kqvm_link_conn_t control, kqvm_link_co
                        int* status) {
     *status = KQVM_LINK_REFUSED;
     const char* refusal = NULL;
-    if (g_node[0] == '\0') {
+    if (kqvm_link_node()[0] == '\0') {
         *status = KQVM_LINK_UNAVAILABLE;
         refusal = "this node has no identity";
     } else if ((control.tls != NULL || data.tls != NULL) && g_tls_ops == NULL) {
@@ -1154,6 +1239,13 @@ int kqvm_link_peer(uint64_t link, char* peer, size_t cap) {
     kqvm_link_t* l = link_at(link);
     if (l == NULL) return 0;
     snprintf(peer, cap, "%s", l->peer);
+    return 1;
+}
+
+int kqvm_link_peer_user(uint64_t link, char* user, size_t cap) {
+    kqvm_link_t* l = link_at(link);
+    if (l == NULL) return 0;
+    snprintf(user, cap, "%s", l->peer_user);
     return 1;
 }
 

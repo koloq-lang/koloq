@@ -521,13 +521,18 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    `await` of a future the one `runtime.toml` gives, and each waits without limit only
    when none is given. Past it, the `await` raises
    `ActorTimeoutException` (`call timed out after 500 ms (its own limit); chain: ...`): a call's late reply is dropped;
-   a future stays valid, and a later `await` of it gives its value. `0` takes only a reply
+   a future stays valid, and a later `await` of it gives its value. The limit is the callee's
+   deadline too (`lang.actor.remaining_ms()`), or what is left of the caller's own when that ends
+   sooner. A call whose message begins past it still runs, with no time left -- unless the
+   called class's descriptor says `[mailbox] expired = "drop"`: it does not run then, and is
+   counted (`ActorInfo.expired()`). A call whose deadline its chain of callers gave is dropped
+   under either, and a future still waiting for it fails with `ActorTimeoutException`. `0` takes only a reply
    already there. A negative constant is `KQC-E335`; a negative value raises
    `ActorException` (`within: a negative time limit`). `within` after an `async` that is not a reply call (its
    future is bounded where it is awaited; a reply call: rule 5), after `all_responses` or `first_response` (they
    take their own time limit), or with a value that is not an integer is `KQC-E335`.
    `within` is a reserved word (1.3). *(tested by `vmlang/385_actor_within`,
-   `vm/runtime_within`, `regression/lc6_within__after_async`,
+   `vm/runtime_within`, `vm/mailbox_expired`, `lang.actor/message_id`, `regression/lc6_within__after_async`,
    `regression/lc6_within__after_all_responses`,
    `regression/lc6_within__a_limit_that_is_not_an_integer`,
    `regression/lc6_within__a_negative_limit`, `regression/lc6_within__a_reserved_word`)*

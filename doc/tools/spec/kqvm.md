@@ -620,6 +620,21 @@ The natives are `actor_context_get` (`0x050D`), `actor_context_set` (`0x050E`),
 `actor_context_cancelled` (`0x050F`), `actor_context_remaining_ms` (`0x0534`) and
 `actor_future_cancel` (`0x052D`); the standard library declares them. *(tested by `vm/actor_call_context` and `serialize/image_context`)*
 
+**The call id and the trace** (frames.md, guide 88.9). Every message a handling or the program sends is a
+call with an id of 128 bits, written as 32 lowercase hexadecimal digits: a call to another node
+draws it when it is written, from the system's secure generator, and keeps it when a `NOT-HERE`
+sends it again; a call within the process draws it when its handling first reads it. A call's id
+is never inherited. A trace (W3C Trace Context, version 00) is never begun by the runtime: the
+program takes one (`trace_begin`), or a call from another node brings it; every call sent while it
+is current carries it, under a parent id of its own. A timer, a signal and a lifecycle message
+carry none, and a signal and a lifecycle message have no call id. An `await ... within` gives the
+callee of the process the deadline of its limit, when it ends before the one the caller runs
+under; a plain `await` passes on the caller's only, a call without a reply none. That deadline
+does not drop the message: begun after it, it runs with no time left (`expire_ns`, the deadline past
+which a message is dropped, stays the one of a link or of the chain of callers). The natives are
+`actor_message_id` (`0x0535`), `actor_trace_id` (`0x0536`) and `actor_trace_begin` (`0x0538`).
+*(tested by `lang.actor/message_id`, `net.link/participants` and `test_vm_remote`)*
+
 
 ## 12. The node's arrival policy
 

@@ -1,0 +1,213 @@
+/*
+Two ordinary programs, run without `--host` or `--node`, that become participants: each calls
+net.link.participate with its identity, then links to the other by two local sockets, as nodes do.
+part-a starts itself again as part-b, which binds a counter to its identity; part-a calls it through
+a reference `remote` makes, then closes the link. An empty identity is refused, and so is a second
+call; a program that `--node` named otherwise is refused the identity it asks for.
+The counter reads who calls it (lang.actor.call_origin): part-a's program, by the package and the
+namespace part-a gave (net.link.identity), from its node, and as the user of the system the link
+proved -- the one both programs run as. It reads the call id each call came with (message_id): 32
+lowercase hexadecimal digits, another for each call, a call without a reply's too; and the trace
+part-a's program took (trace_begin), which every call carries over the link (trace_id).
+*/
+
+program participants
+
+import io
+import os
+import fs
+import fs.temp
+import sys
+import time
+import process
+import net.socket
+import net.link
+import lang.actor
+
+actor interface CounterApi {
+    fn add(n : int64) -> int64
+    fn who() -> string
+    fn context() -> string
+    fn note()
+    fn noted() -> string
+}
+
+fn shape(id : string) -> string {
+    if id.len() != 32 {
+        return "'{id}'"
+    }
+    var i : int32 = 0
+    while i < 32 {
+        if not "0123456789abcdef".contains(id.substring(i, i + 1)) {
+            return "'{id}'"
+        }
+        i = i + 1
+    }
+    return "32 hex digits"
+}
+
+actor class Counter extends Actor implements CounterApi {
+    var total : int64 = 0
+    var last_id : string = ""
+    var noted_said : string = ""
+
+    fn add(n : int64) var -> int64 {
+        self.total = self.total + n
+        return self.total
+    }
+
+    fn who() -> string {
+        val o : struct lang.actor.CallOrigin = lang.actor.call_origin()
+        // the user as the system names it: its number on POSIX, its SID on Windows
+        val proven : bool = sys.user_id() >= 0 ? o.principal == "{sys.user_id()}" : o.principal.starts_with("S-1-")
+        val principal : string = proven ? "the user of the system" : "'{o.principal}'"
+        return "kind {o.kind}, package '{o.package}', namespace '{o.namespace}', node '{o.node}', " +
+            "actor '{o.actor_url}', principal {principal}"
+    }
+
+    fn context() var -> string {
+        val id : string = lang.actor.message_id()
+        val another : bool = id != self.last_id
+        self.last_id = id
+        return "call id {shape(id)}, another than the last call's {another}, trace '{lang.actor.trace_id()}'"
+    }
+
+    fn note() var {
+        self.noted_said = "call id {shape(lang.actor.message_id())}, trace '{lang.actor.trace_id()}'"
+    }
+
+    fn noted() -> string {
+        return self.noted_said
+    }
+}
+
+// What a link's `lost` said, kept until it is asked.
+actor class Watcher extends Actor {
+    var said : string = ""
+
+    fn watch(l : net.link.Link) var {
+        subscribe l.lost
+    }
+
+    fn on_lost(reason : string) handles net.link.Link.lost var {
+        self.said = reason
+    }
+
+    fn said_so_far() -> string {
+        return self.said
+    }
+}
+
+fn wait_for(w : Watcher) -> string {
+    // as long as the other program runs: the case's own time limit bounds it
+    var said : string = await w.said_so_far()
+    while said == "" {
+        time.sleep(time.Duration.from_millis(10))
+        said = await w.said_so_far()
+    }
+    return said
+}
+
+fn local_socket() -> net.socket.Socket {
+    return net.socket.Socket.create(net.socket.AddressFamily.LOCAL, net.socket.SocketType.STREAM)
+}
+
+// The program started again, with `vm_args` before it and `mode` and `path` after it.
+fn start(args : array<string, 0>, vm_args : array<string>, mode : string, path : string) -> process.Child {
+    var cmd : process.Command = process.Command.create(os.get_env_or("KOLOQ_CHECK_VM", "kqvm"))
+    for var a in vm_args {
+        _ = cmd.arg(a)
+    }
+    _ = cmd.arg(args[0])
+    _ = cmd.arg(mode)
+    _ = cmd.arg(path)
+    return cmd.start()
+}
+
+fn try_participate(name : string) -> string {
+    try {
+        net.link.participate(name)
+        return "accepted"
+    } catch (e : net.link.LinkException) {
+        return e.message
+    }
+}
+
+fn main() -> int32 {
+    var args : array<string, 0> = os.args()
+    if args.len() > 2 and args[1] == "peer" {
+        return peer(args[2])
+    }
+    if args.len() > 2 and args[1] == "named" {
+        // started with `--node part-x`: another identity is refused, its own accepted
+        val other : string = try_participate("part-b")
+        val own : string = try_participate("part-x")
+        return other.contains("another identity") and own == "accepted" ? 0 : 5
+    }
+    io.println("part-a: an empty identity: {try_participate("")}")
+    io.println("part-a: participates: {try_participate("part-a")}")
+    io.println("part-a: again: {try_participate("part-a")}")
+    net.link.identity("shop", "acme")
+
+    var path : string = fs.temp.temp_dir() + "/kq_part_{sys.process_id()}.sock"
+    if fs.exists(path) {
+        fs.remove(path)
+    }
+    var server : net.socket.Socket = local_socket()
+    server.bind_path(path)
+    server.listen(4)
+    var c : process.Child = start(args, [], "peer", path)
+    var control : net.socket.Socket = server.accept()
+    var data : net.socket.Socket = server.accept()
+    val l : net.link.Link = net.link.adopt_local("part-b", control.raw(), data.raw())
+    var ready : net.socket.Socket = server.accept()   // part-b bound its counter
+    ready.close()
+    var its_peer : string = await l.peer()
+    io.println("part-a: linked to {its_peer}")
+    val counter : CounterApi = net.link.remote<CounterApi>(l, "cnx://test/shop/counter/1", 1)
+    var a : int64 = await counter.add(5)
+    var b : int64 = await counter.add(7)
+    io.println("part-a: the counter of part-b says {a}, then {b}")
+    var who : string = await counter.who()
+    io.println("part-b: called by {who}")
+    var first : string = await counter.context()
+    io.println("part-b: {first}")
+    var second : string = await counter.context()
+    io.println("part-b: {second}")
+    io.println("part-a: takes a trace: {lang.actor.trace_begin("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "")}")
+    var traced : string = await counter.context()
+    io.println("part-b: {traced}")
+    counter.note()
+    var noted : string = await counter.noted()
+    io.println("part-b, a call without a reply: {noted}")
+    await l.close()
+    io.println("part-b ended: {c.wait().code()}")
+    server.close()
+    fs.remove(path)
+
+    var named : process.Child = start(args, ["--node", "part-x"], "named", path)
+    io.println("a program named part-x by --node ended: {named.wait().code()}")
+    return 0
+}
+
+// part-b: a participant, its counter bound to its identity; 0 when part-a closes its link.
+fn peer(path : string) -> int32 {
+    net.link.participate("part-b")
+    var control : net.socket.Socket = local_socket()
+    control.connect_path(path)
+    var data : net.socket.Socket = local_socket()
+    data.connect_path(path)
+    try {
+        val l : net.link.Link = net.link.adopt_local("part-a", control.raw(), data.raw())
+        val w : Watcher = spawn<Watcher>()
+        await w.watch(l)
+        val counter : Counter = spawn<Counter>()
+        net.link.bind(counter, "cnx://test/shop/counter/1", 1, 1)
+        var ready : net.socket.Socket = local_socket()
+        ready.connect_path(path)
+        ready.close()
+        return wait_for(w) == "closed by the peer" ? 0 : 3
+    } catch (e : net.link.LinkException) {
+        return 4
+    }
+}

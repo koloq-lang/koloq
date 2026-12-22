@@ -177,6 +177,41 @@ static void kqvm_vm_actor_rebuild_transients(kqvm_cpu_t* cpu) {
     }
 }
 
+/* The caller of the message the actor runs now (lang.actor.call_origin): its sender, and the text a
+ * call from another node came with, which the message gives to the actor -- its handling outlives
+ * the message, freed once the scheduler ran it the first time. Its frame laid out again (after
+ * onBeforeMessage) finds the text given already and keeps it. NULL `msg`: none (a resume). */
+static void kqvm_vm_actor_set_caller(kqvm_actor_t* actor, uint64_t sender, kqvm_actor_message_t* msg) {
+    actor->msg_caller_sender = sender;
+    if (msg != NULL && msg->caller != NULL) {
+        free(actor->msg_caller);
+        actor->msg_caller = msg->caller;
+        msg->caller = NULL;
+        msg->caller_given = 1;
+    } else if ((msg == NULL || !msg->caller_given) && actor->msg_caller != NULL) {
+        free(actor->msg_caller);
+        actor->msg_caller = NULL;
+    }
+}
+
+/* The call id and the trace of the message the actor runs now (lang.actor.message_id, trace_id):
+ * the message gives them to its CPU once, as its caller; its frame laid out again (after
+ * onBeforeMessage) keeps what was given, and an id drawn meanwhile. A signal and a lifecycle message
+ * have no call id (kqvm.md 11), and no message of the runtime has a trace. */
+static void kqvm_vm_actor_set_context(kqvm_cpu_t* cpu, kqvm_actor_message_t* msg) {
+    if (msg->context_given) return;
+    msg->context_given = 1;
+    free(cpu->msg_trace);
+    cpu->msg_trace = msg->trace;
+    msg->trace = NULL;
+    if (msg->has_call_id) {
+        memcpy(cpu->msg_call_id, msg->call_id, sizeof cpu->msg_call_id);
+        cpu->msg_call_id_state = 2;
+    } else {
+        cpu->msg_call_id_state = msg->is_signal || msg->is_lifecycle ? 0 : 1;
+    }
+}
+
 /* The resume of an actor made from an image in progress: its frames are laid already
  * (kqvm_vm_lay_frames); the message they run is the one the image held, owing its caller the
  * reply the image says. Its call wait runs again, without onBeforeAwait, and no hook runs around
@@ -200,6 +235,10 @@ static void kqvm_vm_actor_setup_resume(kqvm_actor_t* actor) {
     actor->msg_remote_correlation = 0;
     kqvm_remote_set_chain(actor, NULL);
     cpu->current_sender = cpu->resume_sender;
+    kqvm_vm_actor_set_caller(actor, cpu->resume_sender, NULL);
+    free(cpu->msg_trace);            /* an image holds no call id or trace of its message yet */
+    cpu->msg_trace = NULL;
+    cpu->msg_call_id_state = 1;
     actor->msg_fn_name_idx = handler->name_idx;
     actor->msg_fn_names = handler->module != NULL ? handler->module->rtti : NULL;
     actor->msg_return_type = actor->msg_expects_reply ? handler->return_type : KQVM_TYPE_NONE;
@@ -225,6 +264,11 @@ void kqvm_vm_actor_setup_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor
     actor->msg_remote_link = msg->remote_link;
     actor->msg_remote_correlation = msg->remote_correlation;
     kqvm_remote_set_chain(actor, msg->chain);
+    /* the message gives its caller to the actor: it is the actor's own (not const), the scheduler's */
+    if (!msg->is_hook) {
+        kqvm_vm_actor_set_caller(actor, msg->sender_id, (kqvm_actor_message_t*)msg);
+        kqvm_vm_actor_set_context(cpu, (kqvm_actor_message_t*)msg);
+    }
     actor->msg_reply_slot_addr = 0;
     actor->msg_return_type = KQVM_TYPE_NONE;
     cpu->last_uncaught_exc_addr = 0;
@@ -1046,13 +1090,13 @@ void kqvm_vm_actor_emit(kqvm_vm_t* vm, kqvm_type_id_t signal_type, uint32_t sign
         if (dispatch != NULL) {
             pal_mutex_lock(dispatch->mutex);
             outcome = kqvm_actor_mailbox_offer(target, method, n > 0 ? own : NULL, n, cpu->actor_id, KQVM_ACTOR_MSG_CALL, 0, 0,
-                                              &dropped, &signal, ctx, inherited, 0);
+                                              &dropped, &signal, ctx, inherited, 0, 0, NULL);
             if (outcome == KQVM_MAILBOX_OFFER_ADMITTED && dropped == NULL) dispatch->pending++;
             if (outcome == KQVM_MAILBOX_OFFER_ADMITTED) kqvm_scheduler_enqueue_locked(dispatch, target);
             pal_mutex_unlock(dispatch->mutex);
         } else {
             outcome = kqvm_actor_mailbox_offer(target, method, n > 0 ? own : NULL, n, cpu->actor_id, KQVM_ACTOR_MSG_CALL, 0, 0,
-                                              &dropped, &signal, ctx, inherited, 0);
+                                              &dropped, &signal, ctx, inherited, 0, 0, NULL);
         }
         if (dropped != NULL) kqvm_actor_fail_dropped(cpu, target, dropped);
         /* refused (a full mailbox): counted in its dropped(), the copy freed with the message;
@@ -1222,14 +1266,28 @@ static int kqvm_vm_actor_offer(kqvm_cpu_t* cpu, kqvm_actor_t* target, uint64_t t
         if (token == 0) return KQVM_POST_FAILED;
         kqvm_actor_registry_set_reply_target(cpu->actor_registry, token, target_id);
     }
+    /* the deadline its handling runs under: an `await` or an `async` passes on the one its sender runs
+     * under, and an `await ... within` its own limit when that ends sooner -- a nested call's deadline
+     * only shortens; a message without a reply gets none (kqvm.md 11) */
+    uint64_t inherited_deadline = kind != KQVM_ACTOR_MSG_CALL ? cpu->call_deadline_ns : 0;
+    uint64_t deadline = inherited_deadline;
+    if (kind == KQVM_ACTOR_MSG_WAIT && cpu->post_within && cpu->post_delay_ms != 0) {
+        uint64_t own = kqvm_clock_monotonic_ns() + (uint64_t)cpu->post_delay_ms * 1000000u;
+        if (deadline == 0 || own < deadline) deadline = own;
+    }
+    /* past which it does not run: its chain's deadline; its own too when its class asks
+     * (`[mailbox] expired = "drop"`) */
+    uint64_t expire = target->supervision != NULL && target->supervision->expired_drop ? deadline : inherited_deadline;
+    /* its trace: the sender's, under a span of its own (frames.md, "The trace") */
+    char* trace = kqvm_trace_child(cpu->msg_trace);
     kqvm_actor_message_t* dropped = NULL;
     kqvm_scheduler_t* dispatch = kqvm_actor_dispatch_scheduler(cpu->actor_registry, target);
     kqvm_mailbox_offer_t outcome;
     if (dispatch != NULL) {
         pal_mutex_lock(dispatch->mutex);
         outcome = kqvm_actor_mailbox_offer(target, method, n > 0 ? vals : NULL, n, cpu->actor_id, kind, correlation,
-                                          token, &dropped, NULL, ctx, cancel,
-                                          kind != KQVM_ACTOR_MSG_CALL ? cpu->call_deadline_ns : 0);
+                                          token, &dropped, NULL, ctx, cancel, deadline,
+                                          expire, trace);
         /* `pending` counts each message until it is handled: a queued one from now (it enters
          * the mailbox later, uncounted again), a replacement under "drop-oldest" in the place of
          * the message it dropped */
@@ -1247,8 +1305,8 @@ static int kqvm_vm_actor_offer(kqvm_cpu_t* cpu, kqvm_actor_t* target, uint64_t t
         }
     } else {
         outcome = kqvm_actor_mailbox_offer(target, method, n > 0 ? vals : NULL, n, cpu->actor_id, kind, correlation,
-                                          token, &dropped, NULL, ctx, cancel,
-                                          kind != KQVM_ACTOR_MSG_CALL ? cpu->call_deadline_ns : 0);
+                                          token, &dropped, NULL, ctx, cancel, deadline,
+                                          expire, trace);
     }
     if (dropped != NULL) {
         kqvm_actor_fail_dropped(cpu, target, dropped);

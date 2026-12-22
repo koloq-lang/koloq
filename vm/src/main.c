@@ -434,7 +434,7 @@ static int kqvm_run(int argc, char** argv) {
         }
         if (strcmp(argv[i], "--node") == 0 && i + 1 < argc) {
             /* the node's identity, which its links' handshakes give (net.link) */
-            if (argv[i + 1][0] == '\0' || strlen(argv[i + 1]) > KQVM_LINK_NODE_MAX) {
+            if (argv[i + 1][0] == '\0' || strlen(argv[i + 1]) > KQVM_LINK_NODE_MAX || strchr(argv[i + 1], 0x1F) != NULL) {
                 fprintf(stderr, "kqvm: invalid --node value\n");
                 return 1;
             }
@@ -1035,6 +1035,7 @@ static int kqvm_run(int argc, char** argv) {
     kqvm_timer_manager_destroy(&timers);
     kqvm_restart_scheduler_destroy(&restarts);
     kqvm_call_context_release(cpu.call_ctx);      /* the root's own context and token (context_set) */
+    free(cpu.msg_trace);                          /* the program's own trace (trace_begin) */
     kqvm_cancel_token_release(cpu.call_token);
     if (root_globals.mutex != NULL) pal_mutex_destroy(root_globals.mutex);
     {

@@ -9,6 +9,37 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A message's call id and its trace: `lang.actor.message_id()`, `trace_id()` and
+  `trace_begin(traceparent, tracestate)`**. Every call has an id of 128 bits, 32 lowercase
+  hexadecimal digits, a call without a reply too, kept when it is sent again; a handling keys an
+  effect outside the program on it and its caller. The program takes a W3C trace with
+  `trace_begin`, and every call it sends carries it on, under a span of its own, in the program and
+  over links. An `await ... within` now gives its callee that deadline (`remaining_ms()`), when it
+  ends before the caller's own; the message still runs when it begins past it, with no time
+  left. Guide chapter 88.9.
+- **`[mailbox] expired = "drop"` in an actor class's descriptor**: a call whose caller's
+  deadline passed before it began does not run, and is counted (`ActorInfo.expired()`); the
+  default, `"run"`, runs it with no time left. A future still waiting for a call dropped past
+  its deadline fails with `ActorTimeoutException`. Guide chapter 44.1.
+- **Links: a `MESSAGE` frame's call id is 32 hexadecimal digits, never empty**, and its `REPLY`
+  writes it again. A `MESSAGE` with any other call id is refused (reason 6): a node of this build
+  refuses **every call** from a node of an earlier build, which wrote `<node>#<n>` for an `await`
+  and an `async` and an empty id for a call without a reply. The link itself still opens (the
+  protocol stays 1.0), and only the calls toward the new node are refused. Update every node of a
+  mesh together.
+- **A message keeps its caller, and an actor reads it: `lang.actor.call_origin()`**. It says who
+  the current message comes from -- the program, an actor (by its URL when it is bound), or the
+  runtime for a timer, the news of a watch, `init` and `onStart` --, from which node, and the
+  package and namespace the program gave once with the new `net.link.identity(package,
+  namespace)`. A call from another node keeps the caller its node wrote, except `principal`: the
+  user its link proved (the user of the system the peer runs as, over local sockets; nobody
+  under TLS). Guide chapters 88.8 and 141.5.
+- **Links: nodes of this build and of the release candidates b35 and b37 no longer understand
+  each other.** The caller a `MESSAGE` frame carries gains its `application`, right after its
+  package; the protocol stays 1.0, since nothing before Koloq 1.0 keeps an older reader. Update
+  every node of a mesh together.
+- **`net.link.participate(name)`**: an ordinary program, run without `--host`, holds links under
+  the identity `name` as a node does (guide chapter 141.5).
 - **A node that goes down and comes back is reached again**: a reference to an actor of
   another node stays valid when its link is lost, and goes by the next link the runtime adopts
   to that node, without anything to do in the program. A call waiting for its reply when the

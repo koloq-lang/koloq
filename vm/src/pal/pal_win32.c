@@ -3926,9 +3926,14 @@ int pal_socket_peer_identity(pal_socket_t sock, char* user, size_t user_cap, int
         LPSTR sid = NULL;
         if (tu != NULL && GetTokenInformation(token, TokenUser, tu, need, &need) &&
             ConvertSidToStringSidA(tu->User.Sid, &sid)) {
-            snprintf(user, user_cap, "%s", sid);
+            /* whole or not at all: a SID cut short would name another user */
+            if (strlen(sid) < user_cap) {
+                memcpy(user, sid, strlen(sid) + 1);
+                ok = 1;
+            } else {
+                SetLastError(ERROR_INSUFFICIENT_BUFFER);
+            }
             LocalFree(sid);
-            ok = 1;
         }
         free(tu);
         CloseHandle(token);
