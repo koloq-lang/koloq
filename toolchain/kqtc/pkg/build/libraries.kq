@@ -21,6 +21,92 @@ import kqtc.pkg.resolve
 import kqtc.pkg.store
 import kqtc.pkg.toolchain
 import kqtc.pkg.util
+import crypto
+import encoding.codecs
+
+// — The identity of a package's dependencies, in its build entry —
+
+// A package as the key of what depends on it reads it: its version, its checksum, the names
+// of its dependencies.
+class _KeyNode {
+    var version : string
+    var checksum : string
+    var deps : array<string>
+
+    fn init(version : string, checksum : string, deps : array<string>) var {
+        self.version = version
+        self.checksum = checksum
+        self.deps = deps
+    }
+}
+
+// The identity of what `name` is compiled against: 16 hex digits of the SHA-256 of one line
+// per dependency, `<name> <version> <checksum> <its own identity>`, sorted -- a change anywhere
+// below changes it; "" for a package without dependencies, whose entry keeps its path.
+fn _deps_key(nodes : map<string, _KeyNode>, name : string, var memo : map<string, string>, var path : array<string>) -> string {
+    if memo.contains(name) {
+        return memo[name]
+    }
+    if not nodes.contains(name) {
+        return ""
+    }
+    path.append(name)
+    var lines : array<string> = []
+    for var d in nodes[name].deps {
+        // A cycle, which resolution refuses, is not followed.
+        if not nodes.contains(d) or path.contains(d) {
+            continue
+        }
+        val below : string = _deps_key(nodes, d, memo, path)
+        lines.append("{d} {nodes[d].version} {nodes[d].checksum} {below}")
+    }
+    path.truncate(path.len() - 1)
+    var key : string = ""
+    if lines.len() > 0 {
+        key = encoding.codecs.hex_encode(crypto.sha256(kqtc.pkg.util.sorted_strings(lines).join("\n").encode_utf8())).substring(0, 16)
+    }
+    memo[name] = key
+    return key
+}
+
+/#
+The identity of the dependencies `name` compiles against in `graph`, for its build entry in
+the store ("" for none).
+@param graph  The resolved graph.
+@param name   The package.
+@returns      The identity.
+#/
+export fn graph_deps_key(graph : kqtc.pkg.resolve.ResolvedGraph, name : string) -> string {
+    var nodes : map<string, _KeyNode> = {}
+    for var p in graph.packages() {
+        nodes[p.name()] = _KeyNode(p.version().to_string(), p.materialized().checksum(), graph.edges(p.name()))
+    }
+    var memo : map<string, string> = {}
+    var path : array<string> = []
+    return _deps_key(nodes, name, memo, path)
+}
+
+/#
+The identity of the dependencies `name` compiles against, read from the lock's entries, the
+same as `graph_deps_key` gives for the graph the lock records.
+@param by_name  The lock's entries, by name.
+@param name     The package.
+@returns        The identity.
+#/
+fn _lock_deps_key(by_name : map<string, kqtc.pkg.lock.LockEntry>, name : string) -> string {
+    var nodes : map<string, _KeyNode> = {}
+    for var n in by_name.keys() {
+        var deps : array<string> = []
+        for var dep in by_name[n].dependencies() {
+            var space : int32 = dep.find(" ")
+            deps.append(space >= 0 ? dep.substring(0, space) : dep)
+        }
+        nodes[n] = _KeyNode(by_name[n].version().to_string(), by_name[n].checksum(), deps)
+    }
+    var memo : map<string, string> = {}
+    var path : array<string> = []
+    return _deps_key(nodes, name, memo, path)
+}
 
 // — The libraries a package compiles against —
 
@@ -44,7 +130,7 @@ fn _lib_dirs_for(graph : kqtc.pkg.resolve.ResolvedGraph, store : kqtc.pkg.store.
             directory = target_dir
         } else {
             var p : kqtc.pkg.resolve.ResolvedPackage = graph.get(n)
-            directory = store.build_artifact_path(n, p.version(), p.materialized().checksum(), profile_name, toolchain.build_key(), toolchain.stdlib())
+            directory = store.build_artifact_path(n, p.version(), p.materialized().checksum(), profile_name, toolchain.build_key(), toolchain.stdlib(), graph_deps_key(graph, n))
         }
         var link : string = ""
         var k : int32 = 0
@@ -210,7 +296,7 @@ export fn metadata_libs(manifest : kqtc.pkg.manifest.Manifest, entries : array<k
             directory = profile_dir
         } else if with_store {
             var e : kqtc.pkg.lock.LockEntry = by_name[n]
-            directory = store.build_artifact_path(n, e.version(), e.checksum(), profile, toolchain[0], toolchain[1])
+            directory = store.build_artifact_path(n, e.version(), e.checksum(), profile, toolchain[0], toolchain[1], _lock_deps_key(by_name, n))
         } else {
             continue
         }
@@ -273,13 +359,21 @@ The built package a build of `profile` took for a package of the index (spec 9.5
 @param entry      The lock's entry.
 @param profile    The profile.
 @param toolchain  The toolchain's version key and standard library identity.
+@param entries    The lock's entries, for the identity of its dependencies.
 @returns          The checksum, or "".
 #/
-export fn prebuilt_from(store : kqtc.pkg.store.Store, entry : kqtc.pkg.lock.LockEntry, profile : string, toolchain : array<string>) -> string {
+export fn prebuilt_from(store : kqtc.pkg.store.Store, entry : kqtc.pkg.lock.LockEntry, profile : string, toolchain : array<string>, entries : array<kqtc.pkg.lock.LockEntry>) -> string {
     if entry.checksum().starts_with("sha256:") {
         return ""
     }
-    var mark : string = kqtc.pkg.util.join(store.build_artifact_path(entry.name(), entry.version(), entry.checksum(), profile, toolchain[0], toolchain[1]), KQP_MARK)
+    // Its dependencies are those of its own graph: the project's, or one tool's.
+    var graph : array<kqtc.pkg.lock.LockEntry> = []
+    for var e in entries {
+        if e.tool() == entry.tool() {
+            graph.append(e)
+        }
+    }
+    var mark : string = kqtc.pkg.util.join(store.build_artifact_path(entry.name(), entry.version(), entry.checksum(), profile, toolchain[0], toolchain[1], _lock_deps_key(_locked_by_name(graph), entry.name())), KQP_MARK)
     if not fs.is_file(mark) {
         return ""
     }
@@ -456,12 +550,13 @@ fn _ensure_package_built(resolved : kqtc.pkg.resolve.ResolvedPackage, options : 
             }
         }
     }
-    var artifact_dir : string = store.build_artifact_path(resolved.name(), resolved.version(), checksum, kqtc.pkg.policy.store_profile(options.profile_name, options.policies), toolchain.build_key(), toolchain.stdlib())
+    val deps : string = graph_deps_key(graph, resolved.name())
+    var artifact_dir : string = store.build_artifact_path(resolved.name(), resolved.version(), checksum, kqtc.pkg.policy.store_profile(options.profile_name, options.policies), toolchain.build_key(), toolchain.stdlib(), deps)
     // `--from-source` compiles what a built package seeded (spec 6.10).
     if options.from_source and fs.is_file(kqtc.pkg.util.join(artifact_dir, KQP_MARK)) {
         fs.remove_dir(artifact_dir, true)
     }
-    if store.has_build_artifact(resolved.name(), resolved.version(), checksum, kqtc.pkg.policy.store_profile(options.profile_name, options.policies), toolchain.build_key(), toolchain.stdlib()) {
+    if store.has_build_artifact(resolved.name(), resolved.version(), checksum, kqtc.pkg.policy.store_profile(options.profile_name, options.policies), toolchain.build_key(), toolchain.stdlib(), deps) {
         var reused : array<BuiltArtifact> = []
         for var k in kinds {
             reused.append(BuiltArtifact(resolved.name(), resolved.version(), k, kqtc.pkg.util.join(artifact_dir, resolved.name() + kqtc.names.kind_ext(k))))
