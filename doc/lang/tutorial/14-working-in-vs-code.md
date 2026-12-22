@@ -148,9 +148,9 @@ In `src/lib.kq`, click left of the line number of `counts[word] += 1`: a red dot
 the active file and starts it under the debugger. The program stops there the first time a
 word comes back, at the second `the`:
 
-- **Variables** shows `word`, `"the"`, `text`, and `counts`: unfold it to see `the`, `cat`
-  and `saw`, counted once each;
-- **Call Stack** shows `add`, called from `main`;
+- **Variables** shows `word`, `"the"`, `text`, and `counts`, the map (shown as a
+  single value, `map#1`: it does not unfold);
+- **Call Stack** shows `tally_add`, called from `main`;
 - **Step Over** (F10) runs one line, **Step Into** (F11) goes into a call, **Continue**
   (F5) runs to the next stop.
 

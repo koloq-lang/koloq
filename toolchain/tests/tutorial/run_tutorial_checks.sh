@@ -124,10 +124,12 @@ fi
 if [ $# -eq 0 ] || [[ " $* " == *" 14 "* ]]; then
     mkdir -p "$WORK/tally"
     (cd "$TUTORIAL/tally" && tar --exclude ./target --exclude ./.koloq -cf - .) | (cd "$WORK/tally" && tar -xf -)
-    if ! (cd "$WORK/tally" && koloq build >"$WORK/tally.build" 2>&1 && koloq test >"$WORK/tally.test" 2>&1); then
+    if ! (cd "$WORK/tally" && koloq build >"$WORK/tally.build" 2>&1 && koloq test --timeout 120 >"$WORK/tally.test" 2>&1); then
         echo "FAILED tally: koloq build or test"; tail -15 "$WORK/tally.build" "$WORK/tally.test" 2>/dev/null | sed 's/^/    /'; failed=$((failed + 1))
     elif ! (cd "$WORK/tally" && koloq run >"$WORK/tally.out" 2>"$WORK/tally.err"); then
         echo "FAILED tally: koloq run"; tail -15 "$WORK/tally.err" | sed 's/^/    /'; failed=$((failed + 1))
+    elif [ "${UPDATE:-0}" = 1 ]; then
+        cmp -s "$WORK/tally.out" "$TUTORIAL/tally/run.out" || { cp "$WORK/tally.out" "$TUTORIAL/tally/run.out"; echo "updated tally/run.out"; }
     elif ! diff -u "$TUTORIAL/tally/run.out" "$WORK/tally.out" >"$WORK/tally.diff"; then
         echo "FAILED tally: koloq run differs from run.out"; head -20 "$WORK/tally.diff" | sed 's/^/    /'; failed=$((failed + 1))
     fi
