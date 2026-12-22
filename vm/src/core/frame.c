@@ -180,6 +180,7 @@ int kqvm_frame_lane(uint8_t kind) {
     case KQVM_FRAME_CANCEL:
     case KQVM_FRAME_REFUSAL:
     case KQVM_FRAME_CLOSE:
+    case KQVM_FRAME_HEARTBEAT:
         return KQVM_LANE_CONTROL;
     default:
         return 0;
@@ -464,6 +465,11 @@ void kqvm_frame_write_refusal(kqvm_frame_buf_t* b, uint64_t frame, uint8_t reaso
 
 void kqvm_frame_write_close(kqvm_frame_buf_t* b) {
     size_t at = frame_begin(b, KQVM_FRAME_CLOSE);
+    frame_end(b, at);
+}
+
+void kqvm_frame_write_heartbeat(kqvm_frame_buf_t* b) {
+    size_t at = frame_begin(b, KQVM_FRAME_HEARTBEAT);
     frame_end(b, at);
 }
 

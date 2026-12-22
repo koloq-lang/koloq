@@ -19,6 +19,12 @@
  * that, two nodes writing to each other at once with full buffers would each hold the lock their
  * own reader needs to drain the other.
  *
+ * LIVENESS. A peer that stops without closing its sockets -- a machine down, a process frozen --
+ * leaves its link open for ever unless something is heard: the control lane's reader writes a
+ * HEARTBEAT when nothing was written there for a while, and loses the link when the peer wrote
+ * nothing there for longer (kqvm_link_set_heartbeat). The data lane is not watched: a frame stuck
+ * behind a slow reader is not a silence.
+ *
  * THE END OF A LINK. Lost once (`lose`): the reason kept, both sockets shut -- which wakes both
  * readers --, the writer woken, and the watcher told. The last of the three threads out closes the
  * sockets and frees the sessions and the queues, holding both lanes' locks, so that no writer is
@@ -82,6 +88,7 @@ typedef struct kqvm_link {
     int closing;                 /* `close` here: CLOSE written, the peer's end of the stream waited for */
     int threads;                 /* the readers and the writer still running */
     int released;                /* the connections closed */
+    uint64_t control_written_ns; /* when a frame was last written on the control lane, under `mutex` */
     /* going out, under `mutex` */
     pal_cond_t* out_cond;        /* a frame queued or acknowledged, the link lost */
     kqvm_link_out_t* out_head;    /* in the order of their numbers */
@@ -107,6 +114,8 @@ static size_t g_link_count = 0, g_link_cap = 0;
 static kqvm_link_frame_fn g_on_frame = NULL;
 static void* g_on_frame_arg = NULL;
 static size_t g_queue_limit = KQVM_LINK_QUEUE_DEFAULT;
+static uint32_t g_heartbeat_ms = 0;          /* kqvm_link_set_heartbeat: 0, no HEARTBEAT */
+static uint32_t g_silent_ms = 0;             /* 0: a silent peer is waited for */
 static kqvm_link_lost_fn g_on_lost = NULL;   /* told of every loss, after the watcher */
 static void* g_on_lost_arg = NULL;
 static pal_mutex_t* g_counts_mutex = NULL;   /* g_counts alone: taken last, under any other lock */
@@ -114,6 +123,11 @@ static kqvm_link_counts_t g_counts;          /* kqvm_link_counts */
 
 void kqvm_link_set_queue_limit(size_t bytes) {
     g_queue_limit = bytes;
+}
+
+void kqvm_link_set_heartbeat(uint32_t heartbeat_ms, uint32_t silent_ms) {
+    g_heartbeat_ms = heartbeat_ms;
+    g_silent_ms = silent_ms;
 }
 
 void kqvm_link_set_tls_ops(const kqvm_link_tls_ops_t* ops) {
@@ -541,6 +555,8 @@ static int lane_deliver(kqvm_link_t* l, int lane, char* why, size_t cap) {
             }
             if (lane == KQVM_LANE_DATA) {
                 if (!in_frame(l, kind, body, body_len, why, cap)) return 0;
+            } else if (kind == KQVM_FRAME_HEARTBEAT) {
+                /* nothing to give: that it came is what the reader notes */
             } else if (kind == KQVM_FRAME_ACK) {
                 uint64_t number = 0;
                 if (kqvm_frame_read_ack(body, body_len, &number) != KQVM_FRAME_OK || !out_ack(l, number)) {
@@ -683,12 +699,48 @@ static void link_reader(void* raw) {
     char why[KQVM_LINK_REASON_MAX];
     int status = KQVM_LINK_LOST;
     int ok = lane_deliver(l, lane, why, sizeof why);   /* what came with the handshake */
+    /* the control lane's reader keeps the link alive: it writes a HEARTBEAT when nothing was
+     * written there for g_heartbeat_ms, and loses the link when nothing was read for g_silent_ms */
+    uint32_t beat_ms = lane == KQVM_LANE_CONTROL ? g_heartbeat_ms : 0;
+    uint32_t silent_ms = lane == KQVM_LANE_CONTROL ? g_silent_ms : 0;
+    uint64_t heard_ns = pal_time_monotonic_ns();
     while (ok == 1) {
-        long n = lane_read(ln, chunk, sizeof chunk, 0, NULL);
+        uint64_t written_ns = 0;
+        uint64_t deadline_ns = 0;
+        if (beat_ms != 0 || silent_ms != 0) {
+            pal_mutex_lock(l->mutex);
+            written_ns = l->control_written_ns;
+            pal_mutex_unlock(l->mutex);
+            if (silent_ms != 0) deadline_ns = heard_ns + (uint64_t)silent_ms * 1000000u;
+            uint64_t beat_at = written_ns + (uint64_t)beat_ms * 1000000u;
+            if (beat_ms != 0 && (deadline_ns == 0 || beat_at < deadline_ns)) deadline_ns = beat_at;
+        }
+        long n = lane_read(ln, chunk, sizeof chunk, deadline_ns, NULL);
         pal_mutex_lock(l->mutex);
         int open = l->open;
         pal_mutex_unlock(l->mutex);
         if (!open) break;
+        if (n == -2) {
+            uint64_t now = pal_time_monotonic_ns();
+            if (silent_ms != 0 && now - heard_ns >= (uint64_t)silent_ms * 1000000u) {
+                if (silent_ms % 1000u == 0) {
+                    snprintf(why, sizeof why, "the peer is silent for %u s", (unsigned)(silent_ms / 1000u));
+                } else {
+                    snprintf(why, sizeof why, "the peer is silent for %u ms", (unsigned)silent_ms);
+                }
+                ok = 0;
+                break;
+            }
+            if (beat_ms != 0 && now - written_ns >= (uint64_t)beat_ms * 1000000u) {
+                kqvm_frame_buf_t b;
+                kqvm_frame_buf_init(&b);
+                kqvm_frame_write_heartbeat(&b);
+                if (!b.failed) (void)kqvm_link_send(l->handle, b.data, b.len);   /* a failure loses the link */
+                kqvm_frame_buf_free(&b);
+            }
+            continue;
+        }
+        heard_ns = pal_time_monotonic_ns();
         if (n <= 0) {
             snprintf(why, sizeof why, "the %s lane %s", lane_name(lane), n == 0 ? "was closed" : "failed");
             ok = 0;
@@ -915,6 +967,7 @@ static kqvm_link_t* link_new(const char* peer, kqvm_link_conn_t control, kqvm_li
     l->in_bytes = 0;
     l->in_done = 0;
     l->in_acked = 0;
+    l->control_written_ns = pal_time_monotonic_ns();   /* its hello */
     for (int i = 0; i < 2; i++) {
         l->lanes[i].write = pal_mutex_create();
         l->lanes[i].tls = l->lanes[i].conn.tls != NULL ? pal_mutex_create() : NULL;
@@ -1146,6 +1199,7 @@ int kqvm_link_send(uint64_t link, const uint8_t* bytes, size_t len) {
     pal_mutex_lock(ln->write);
     pal_mutex_lock(l->mutex);
     int open = l->open && !l->released;
+    if (open && lane == KQVM_LANE_CONTROL) l->control_written_ns = pal_time_monotonic_ns();
     pal_mutex_unlock(l->mutex);
     /* a REFUSAL's reason follows its head (5 bytes) and the number of the frame it refuses:
      * counted before it is written, so that the peer never sees it before it is counted */

@@ -656,11 +656,11 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    `ActorStoppedException` (11.6), and a failure its supervision does not restart (11.7) --
    `w.gone(event)` is called with a `lang.actor.Gone`: `actor` is `t`, `mark` the mark,
    `reason` `STOPPED` or `FAILED` (`lang.actor.GoneReason`), `detail` empty. A restart by the
-   supervision is not a going. `GoneReason` has three more values, which Koloq never gives
-   and a system that manages actors outside the process gives, with its own `detail`:
-   `DESTROYED` (the actor will never exist again), `DETACHED` (it left the system that made it
-   reachable), `LOST` (the place it ran on disappeared, with no takeover). A program that reads
-   a reason provides for them, or has a default branch. *(tested by `vmlang/382_actor_watch`,
+   supervision is not a going. `GoneReason` has three more values: `LOST` (the place it ran on
+   disappeared, with no takeover), which Koloq gives for an actor of another node (rule 6), and
+   `DESTROYED` (the actor will never exist again) and `DETACHED` (it left the system that made it
+   reachable), which the control plane of Actor Mesh gives, each with its own `detail`. A
+   program that reads a reason provides for them, or has a default branch. *(tested by `vmlang/382_actor_watch`,
    `vm/actor_watch_failed`; the values by `vm/remote_actor_exceptions`)*
 2. **Once, surely.** `gone` arrives once per watch, after every message `t` sent `w`, and
    whatever the bound of `w`'s mailbox (11.11): it is never refused nor dropped for room. In
@@ -678,6 +678,16 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
 5. A watcher's class may be in a library, static or dynamic. *(tested by
    `regression/lc6_watch__a_watcher_of_a_static_library`,
    `regression/lc6_watch__a_watcher_of_a_dynamic_library`)*
+6. **An actor of another node** (a reference `net.link.remote` made) is watched on this node.
+   A link cut alone tells nothing: the reference stays valid (11.8). The watch is told `LOST`
+   when the actor's node is **declared lost** -- by `net.link.declare_lost(node, cause)`, or
+   when its link was lost and no link to it opened again within `[membership] retired_after`
+   (30 s by default, runtime-config.md section 3.2); `detail` is "node '<node>' lost: <cause>".
+   A watch made after its node was declared lost is told at once, through any reference to the
+   same identity at the same epoch. Koloq alone tells neither `STOPPED` nor `FAILED` for an
+   actor of another node: its node knows it is gone and does not say so to the watching node,
+   where a call through the reference raises the exception that node gives. *(tested by `net.link/node_lost`; the
+   heartbeat and a silent peer by `test_link`)*
 
 ## 11.13 Signals
 
