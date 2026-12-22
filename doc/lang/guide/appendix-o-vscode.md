@@ -55,9 +55,23 @@ the warning *toolchain not found* at start-up. A path setting may start with `~`
 
 ### Telling the extension where Koloq is
 
-When the extension does not find the toolchain by itself, give it the toolchain's `bin/`
-directory in **`koloq.cliPath`**: *Settings* (`Ctrl+,`, `Cmd+,` on macOS), search for
-`koloq.cliPath`, or in `settings.json`:
+When the extension does not find the toolchain by itself, it tells you, and takes you to the
+setting to fill in:
+
+1. A warning appears at start-up: *Koloq toolchain not found: set "koloq.cliPath" to its bin
+   directory (e.g. devenv/koloq/bin), or start VS Code from a shell where KOLOQ_STD_BIN is
+   set.* The check of the version adds its own, *No Koloq toolchain found (koloq): set
+   koloq.cliPath to its bin directory, or put it on the PATH.*; a toolchain too old gives an
+   error instead, with the version found and the version needed.
+2. Each has a button, **Open Settings**.
+3. It opens VS Code's *Settings* filtered on `koloq.cliPath`: type there the toolchain's
+   `bin/` directory. The extension uses it at once and restarts the language server.
+
+A path set but wrong gets the same kind of warning, naming the setting at fault; its
+**Open Settings** shows that setting.
+
+You can also open *Settings* yourself (`Ctrl+,`, `Cmd+,` on macOS) and search for
+`koloq.cliPath`, or write the setting in `settings.json`:
 
 ```json
 {
