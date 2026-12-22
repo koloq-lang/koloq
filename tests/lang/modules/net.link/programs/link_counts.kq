@@ -1,0 +1,176 @@
+/*
+The counters of the links in lang.vm.metrics and metrics.register_vm. node-a reads them
+before any link: all 0. It opens a link with node-b and binds a counter of its own, at epoch 3 of
+an incarnation begun at 2; node-b calls it once with epoch 1, which node-a refuses as stale, and
+once with epoch 3, which it answers. node-a then calls node-b's counter twice. node-a has sent the
+reply and its two calls (3), received node-b's two messages and the two replies (4), refused one
+message as stale, opened one link; own() reads 0 for the links. Once node-a closes the link, it
+counts it lost.
+*/
+
+program link_counts
+
+import io
+import os
+import fs
+import fs.temp
+import sys
+import time
+import process
+import net.socket
+import net.link
+import lang.vm
+import metrics
+
+actor interface CounterApi {
+    fn add(n : int64) -> int64
+}
+
+actor class Counter extends Actor implements CounterApi {
+    var total : int64 = 0
+
+    fn add(n : int64) var -> int64 {
+        self.total = self.total + n
+        return self.total
+    }
+}
+
+// What a link's `lost` said, kept until it is asked.
+actor class Watcher extends Actor {
+    var said : string = ""
+
+    fn watch(l : net.link.Link) var {
+        subscribe l.lost
+    }
+
+    fn on_lost(reason : string) handles net.link.Link.lost var {
+        self.said = reason
+    }
+
+    fn said_so_far() -> string {
+        return self.said
+    }
+}
+
+fn wait_for(w : Watcher) -> string {
+    // as long as the other node runs: the case's own time limit bounds it
+    var said : string = await w.said_so_far()
+    while said == "" {
+        time.sleep(time.Duration.from_millis(10))
+        said = await w.said_so_far()
+    }
+    return said
+}
+
+// The links' fields of a snapshot, in their order.
+fn links(m : struct lang.vm.VmMetrics) -> string {
+    val refused : string = "{m.link_refused_right} {m.link_refused_expired} {m.link_refused_mailbox_full} " +
+        "{m.link_refused_unknown_method} {m.link_refused_too_large} {m.link_refused_unreadable} " +
+        "{m.link_refused_stale} {m.link_refused_frozen_full}"
+    return "sent {m.link_sent}, received {m.link_received}, refused {refused}, expired {m.link_expired_dropped}, " +
+        "late {m.link_late_dropped}, opened {m.link_opened}, lost {m.link_lost}"
+}
+
+fn local_socket() -> net.socket.Socket {
+    return net.socket.Socket.create(net.socket.AddressFamily.LOCAL, net.socket.SocketType.STREAM)
+}
+
+fn start(args : array<string, 0>, path : string) -> process.Child {
+    var cmd : process.Command = process.Command.create(os.get_env_or("KOLOQ_CHECK_VM", "kqvm"))
+    _ = cmd.arg("--host")
+    _ = cmd.arg("--node")
+    _ = cmd.arg("node-b")
+    _ = cmd.arg(args[0])
+    _ = cmd.arg("peer")
+    _ = cmd.arg(path)
+    return cmd.start()
+}
+
+fn main() -> int32 {
+    var args : array<string, 0> = os.args()
+    if args.len() > 2 and args[1] == "peer" {
+        return peer(args[2])
+    }
+    io.println("before: {links(lang.vm.metrics())}")
+    metrics.register_vm()
+    var path : string = fs.temp.temp_dir() + "/kq_counts_{sys.process_id()}.sock"
+    if fs.exists(path) {
+        fs.remove(path)
+    }
+    var server : net.socket.Socket = local_socket()
+    server.bind_path(path)
+    server.listen(4)
+    var c : process.Child = start(args, path)
+    var control : net.socket.Socket = server.accept()
+    var data : net.socket.Socket = server.accept()
+    val l : net.link.Link = net.link.adopt_local("node-b", control.raw(), data.raw())
+    val w : Watcher = spawn<Watcher>()
+    await w.watch(l)
+    val mine : Counter = spawn<Counter>()
+    net.link.bind(mine, "cnx://test/counts/a", 3, 2)
+    var go : net.socket.Socket = server.accept()   // node-b waits for node-a's counter
+    go.close()
+    var ready : net.socket.Socket = server.accept()   // node-b called it, and bound its own
+    ready.close()
+
+    val theirs : CounterApi = net.link.remote<CounterApi>(l, "cnx://test/counts/b", 1)
+    var a : int64 = await theirs.add(5)
+    var b : int64 = await theirs.add(7)
+    io.println("node-a: node-b's counter says {a}, then {b}")
+    io.println("linked: {links(lang.vm.metrics())}")
+    io.println("own: {links(lang.vm.own())}")
+    for var line in metrics.text().split("\n") {
+        if line.starts_with("koloq_vm_link_") {
+            io.println(line)
+        }
+    }
+
+    await l.close()
+    var said : string = wait_for(w)
+    io.println("node-a: {said}; {links(lang.vm.metrics())}")
+    io.println("node-b ended: {c.wait().code()}")
+    server.close()
+    fs.remove(path)
+    return 0
+}
+
+// node-b: calls node-a's counter, stale then in its epoch, and binds its own; 0 when its link is
+// closed by node-a.
+fn peer(path : string) -> int32 {
+    var control : net.socket.Socket = local_socket()
+    control.connect_path(path)
+    var data : net.socket.Socket = local_socket()
+    data.connect_path(path)
+    try {
+        val l : net.link.Link = net.link.adopt_local("node-a", control.raw(), data.raw())
+        val w : Watcher = spawn<Watcher>()
+        await w.watch(l)
+        val mine : Counter = spawn<Counter>()
+        net.link.bind(mine, "cnx://test/counts/b", 1, 1)
+        var go : net.socket.Socket = local_socket()
+        go.connect_path(path)
+        _ = go.recv(1)   // node-a closes it once its counter is bound
+        go.close()
+        val stale : CounterApi = net.link.remote<CounterApi>(l, "cnx://test/counts/a", 1)
+        var code : int32 = 0
+        try {
+            _ = await stale.add(1)
+            code = 5
+        } catch (e : StaleReferenceException) {
+        }
+        val known : CounterApi = net.link.remote<CounterApi>(l, "cnx://test/counts/a", 3)
+        var n : int64 = await known.add(1)
+        if n != 1 {
+            code = 6
+        }
+        var ready : net.socket.Socket = local_socket()
+        ready.connect_path(path)
+        ready.close()
+        if wait_for(w) != "closed by the peer" {
+            return 3
+        }
+        return code
+    } catch (e : net.link.LinkException) {
+        return 4
+    }
+}
