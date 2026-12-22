@@ -2367,6 +2367,15 @@ typedef struct kqvm_vm_metrics {
     uint32_t heaps_held;
     uint64_t mailbox_total;
     uint32_t mailbox_max;
+    /* The links of the process since it started (kqvm_link_counts, kqvm_remote_*_dropped): 0 in
+     * an actor's own share. */
+    uint64_t link_sent;
+    uint64_t link_received;
+    uint64_t link_refused[8];   /* by the REFUSAL's reason, 1 (the right) to 8 (a frozen value without room) */
+    uint64_t link_expired_dropped;
+    uint64_t link_late_dropped;
+    uint64_t link_opened;
+    uint64_t link_lost;
 } kqvm_vm_metrics_t;
 
 /* Fills `out` for the program `cpu` runs in; 0 when the list of actors could not be copied
