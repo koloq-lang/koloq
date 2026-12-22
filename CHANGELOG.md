@@ -13,6 +13,14 @@ What the next published build brings, gathered here until it is cut.
   of another node is raised with every field its node gave it (a `retry_after_ms`, a `reason`),
   where they came back at 0 or empty. Its `cause` stays on its node and comes back as none.
   `serialize` and an image now write an exception the same way, where they refused it.
+- **A full mailbox refuses another node's call at once, with a delay: `MailboxFullException.retry_after_ms`**.
+  A call from another node that finds a bounded mailbox full is refused as it arrives, whatever
+  `when_full` says, where under `"wait"` it held the link's reader and under `"drop-oldest"` it
+  could drop another node's message. The caller's `MailboxFullException` carries
+  `retry_after_ms`, the delay its node advises: the mean handling time times the messages
+  waiting, from 100 ms to 30 s, 1 s without a measure; 0 when the exception was raised on the
+  caller's own node. The `REFUSAL` frame gains a trailing `retry_after_ms` (a minor version's
+  addition, read as 0 when absent). A call without a reply is dropped and counted.
 - **A message's call id and its trace: `lang.actor.message_id()`, `trace_id()` and
   `trace_begin(traceparent, tracestate)`**. Every call has an id of 128 bits, 32 lowercase
   hexadecimal digits, a call without a reply too, kept when it is sent again; a handling keys an

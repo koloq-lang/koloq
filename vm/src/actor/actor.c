@@ -736,7 +736,7 @@ int kqvm_actor_mailbox_post_remote_unscheduled(kqvm_actor_t* actor, uint64_t met
                                               uint32_t arg_count, kqvm_actor_msg_kind_t kind, uint64_t link,
                                               uint64_t remote_correlation, uint64_t deadline_ns,
                                               struct kqvm_cancel_token* token, char* chain, char* caller,
-                                              const uint8_t* call_id, char* trace) {
+                                              const uint8_t* call_id, char* trace, uint32_t* retry_ms) {
     kqvm_actor_message_t* msg = kqvm_actor_message_new(method_id, args, arg_count, KQVM_ACTOR_NO_SENDER, kind, 0, 0, 0);
     if (msg == NULL) {
         kqvm_cancel_token_release(token);
@@ -755,10 +755,39 @@ int kqvm_actor_mailbox_post_remote_unscheduled(kqvm_actor_t* actor, uint64_t met
     msg->token = token;   /* the message owns it now: its destruction gives it back */
     msg->chain = chain;
     msg->caller = caller;
+    msg->counted = 1;   /* under the bound, as a call of this process */
+    const kqvm_supervision_config_t* cfg = actor->supervision;
+    uint32_t limit = cfg != NULL ? cfg->mailbox_limit : 0;
     pal_mutex_lock(actor->mailbox_mutex);
+    if (limit != 0 && (actor->mailbox_counted >= limit || actor->overflow_head != NULL)) {
+        /* full: refused before it enters, whatever `when_full` says -- a call from a link neither
+         * waits for room nor takes another's; one without a reply is counted dropped */
+        size_t queued = actor->mailbox_counted + actor->overflow_count;
+        if (kind == KQVM_ACTOR_MSG_CALL) actor->mailbox_dropped++;
+        pal_mutex_unlock(actor->mailbox_mutex);
+        if (retry_ms != NULL) *retry_ms = kqvm_actor_advised_delay_ms(actor, queued);
+        msg->arg_count = 0;   /* the arguments stay the caller's */
+        kqvm_actor_message_destroy(msg);
+        return KQVM_REMOTE_POST_FULL;
+    }
     kqvm_actor_mailbox_append_locked(actor, msg);
     pal_mutex_unlock(actor->mailbox_mutex);
     return 1;
+}
+
+uint32_t kqvm_actor_advised_delay_ms(const kqvm_actor_t* actor, size_t queued) {
+#if defined(_MSC_VER)
+    uint64_t busy = *(volatile const uint64_t*)&actor->busy_ns;
+    uint64_t ended = *(volatile const uint64_t*)&actor->busy_messages;
+#else
+    uint64_t busy = __atomic_load_n(&actor->busy_ns, __ATOMIC_RELAXED);
+    uint64_t ended = __atomic_load_n(&actor->busy_messages, __ATOMIC_RELAXED);
+#endif
+    if (ended == 0) return 1000u;
+    double ms = (double)busy / (double)ended / 1e6 * (double)queued;
+    if (ms < 100.0) return 100u;
+    if (ms > 30000.0) return 30000u;
+    return (uint32_t)ms;
 }
 
 int kqvm_actor_mailbox_post_recorded(kqvm_actor_t* actor, uint64_t method_id, const kqvm_val_t* args,
@@ -893,7 +922,7 @@ kqvm_mailbox_offer_t kqvm_actor_mailbox_offer(kqvm_actor_t* actor, uint64_t meth
         /* the oldest message of a method gives its place; the lifecycle ones stay */
         kqvm_actor_message_t* prev = NULL;
         kqvm_actor_message_t* m = actor->mailbox_head;
-        while (m != NULL && !m->counted) {
+        while (m != NULL && (!m->counted || m->remote_link != 0)) {   /* nor a call from a link */
             prev = m;
             m = m->next;
         }
