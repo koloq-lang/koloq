@@ -95,6 +95,11 @@ then run the checks:
 
 A pull request carries a green N1 at least, and says which check ran, with its counts.
 
+**The nightly build.** Every night main's last commit is built for every target and checked
+in CI, then published as the GitHub pre-release `nightly` when everything passed: a quick way
+to try main without building it. What it checks, and how a nightly becomes a build `b<N>`:
+[`doc/BUILDING.md`](doc/BUILDING.md) (the nightly build).
+
 **What N0 and N1 count from.** They check the files changed since the last green check on
 this clone; without one, the files the branch changes from `origin/main`. On a fresh clone
 of `main`, with nothing changed yet, that is no file at all: the level prints
