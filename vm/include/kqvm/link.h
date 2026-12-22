@@ -137,7 +137,7 @@ int kqvm_link_peer(uint64_t link, char* peer, size_t cap);
 /* The user of the system the link proved its peer runs as, copied into `user` (`cap` bytes): a local
  * link's; "" under TLS, where the certificate proves the node and no user. 0 for an unknown link. */
 int kqvm_link_peer_user(uint64_t link, char* user, size_t cap);
-/* The open link to the node `peer` (the latest when there are several); 0 for none. */
+/* The open link to the node `peer` (the latest open one when there are several); 0 for none. */
 uint64_t kqvm_link_to(const char* peer);
 /* Why it was lost ("" while it is open). */
 int kqvm_link_reason(uint64_t link, char* reason, size_t cap);
@@ -178,6 +178,12 @@ int kqvm_link_post(uint64_t link, uint8_t* frame, size_t len, uint64_t* number);
 /* The bound of the queues of the links opened after it (KQVM_LINK_QUEUE_DEFAULT until set). */
 void kqvm_link_set_queue_limit(size_t bytes);
 
+/* The liveness of the links: a HEARTBEAT is written on the control lane when nothing was written
+ * there for `heartbeat_ms`, and a link whose control lane read nothing for `silent_ms` is lost --
+ * "the peer is silent for ...". 0 and 0, the default: neither (the VM sets them from runtime.toml,
+ * [membership] heartbeat and retired_after). Read by each link's control reader as it waits. */
+void kqvm_link_set_heartbeat(uint32_t heartbeat_ms, uint32_t silent_ms);
+
 /* What the link's queue holds: its bytes and its frames, written or not, not yet acknowledged. */
 int kqvm_link_queued(uint64_t link, size_t* bytes, size_t* frames);
 
@@ -186,5 +192,19 @@ void kqvm_link_close(uint64_t link);
 
 /* Every link closed and its threads joined: at the end of the process. */
 void kqvm_link_shutdown(void);
+
+/* What the links of this process did since it started (lang.vm.metrics): the MESSAGEs and REPLYs
+ * queued on a data lane, and those given out whole to the frame handler; the REFUSALs written,
+ * by their reason (`refused[r - 1]` for KQVM_REFUSED_RIGHT .. KQVM_REFUSED_FROZEN_FULL); the links
+ * held (both handshakes done) and those lost or closed, each once. */
+typedef struct {
+    uint64_t sent;
+    uint64_t received;
+    uint64_t refused[KQVM_REFUSED_FROZEN_FULL];
+    uint64_t opened;
+    uint64_t lost;
+} kqvm_link_counts_t;
+
+void kqvm_link_counts(kqvm_link_counts_t* out);
 
 #endif

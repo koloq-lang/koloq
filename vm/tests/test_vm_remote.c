@@ -754,8 +754,15 @@ static void test_references(kqvm_actor_registry_t* reg, uint64_t counter) {
     CHECK(kqvm_actor_proxy_route(reg, known, &link, url, contract, sizeof url, &epoch) && link == 7 && epoch == 2,
           "it goes by the link the reference came by, when it had none: %llu", (unsigned long long)link);
     CHECK(kqvm_actor_proxy_set_link(reg, known, 9) && ref_crossed(known, 7, why, sizeof why) == known &&
-          kqvm_actor_proxy_route(reg, known, &link, url, contract, sizeof url, &epoch) && link == 9,
-          "a proxy that has a link keeps it");
+          kqvm_actor_proxy_route(reg, known, &link, url, contract, sizeof url, &epoch) && link == 7,
+          "a proxy whose link is not open goes by the link the reference came by: %llu", (unsigned long long)link);
+    pairs_t kept;
+    uint64_t open = open_link(&kept);
+    CHECK(kqvm_actor_proxy_set_link(reg, known, open) && ref_crossed(known, 7, why, sizeof why) == known &&
+          kqvm_actor_proxy_route(reg, known, &link, url, contract, sizeof url, &epoch) && link == open,
+          "a proxy whose link is open keeps it: %llu", (unsigned long long)link);
+    kqvm_link_close(open);
+    close_peer(&kept);
     uint64_t gone = kqvm_actor_proxy_open(reg, "cnx://node-c/gone", 5, "Counter");
     kqvm_actor_proxy_close(reg, gone);
     uint64_t made = ref_crossed(gone, 7, why, sizeof why);

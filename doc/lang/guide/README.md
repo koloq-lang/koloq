@@ -248,6 +248,7 @@ renumbered into their thematic Parts above.
 - [Appendix L — koloq-prof (Profiling a Program)](appendix-l-koloq-prof.md)
 - [Appendix M — koloq-repl (The Interactive Session)](appendix-m-koloq-repl.md)
 - [Appendix N — Jupyter (The Koloq Kernel)](appendix-n-jupyter.md)
+- [Appendix O — Koloq in VS Code (The Editor Extension)](appendix-o-vscode.md)
 - [Standard Library Demonstrator Catalog](../demo/README.md)
 
 ---

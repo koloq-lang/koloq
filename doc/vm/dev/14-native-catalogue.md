@@ -43,7 +43,7 @@
 0x0801–0x0802  random
 0x0901–0x0907  os
 0x0A01–0x0A1D  fs  (of which 0x0A13–0x0A16: fs.watch)
-0x1D01–0x1D0E  net.link
+0x1D01–0x1D0F  net.link
 0x1F01–0x1F02  lang.vm
 0x2001–0x200A  metrics, metrics.health
 ```
@@ -1282,7 +1282,7 @@ executable (`kqvm_bind_libraries`).
 
 ## 14.30 `net.link`
 
-Range `0x1D01`–`0x1D0E`, `src/native/link_natives.c`, over `src/core/link.c` (the links) and
+Range `0x1D01`–`0x1D0F`, `src/native/link_natives.c`, over `src/core/link.c` (the links) and
 `src/core/rt_remote.c` (the identities). Class `process` of the mask (`kqvm.md` 7.1); an isolated
 copy refuses the whole family. Only in a node: `kqvm --host` with its identity (`--node`), or a
 participant, a program that gave itself one (`LINK_PARTICIPATE`); elsewhere `LINK_ADOPT`,
@@ -1302,8 +1302,9 @@ participant, a program that gave itself one (`LINK_PARTICIPATE`); elsewhere `LIN
 | `0x1D0A` | `LINK_UNBIND` | `(url) -> bool`: whether an actor was bound to it |
 | `0x1D0B` | `LINK_REMOTE` | `<I>(h, url, epoch, probe) -> I`: a reference typed by the contract `I`, the actor bound here or its proxy; throws `LinkException` |
 | `0x1D0C` | `LINK_MOVED` | `(url, node) -> int32`: `0` noted; `1` not a node; `3` the identity empty or too long; `5` out of memory; `7` the node empty or too long; `8` the node is this one |
-| `0x1D0D` | `LINK_PARTICIPATE` | `(name) -> int32`: `0` the program holds links under `name` from now on; `1` a participant already; `2` `--node` gave it another identity; `3` the name empty, holding a NUL or a U+001F, or longer than 255 bytes |
-| `0x1D0E` | `LINK_IDENTITY` | `(package, namespace) -> int32`: what this program writes as the package and the namespace of its messages' caller, once; `0` given; `1` given already; `3` a part longer than 255 bytes, or holding a NUL or a U+001F |
+| `0x1D0D` | `LINK_DECLARE_LOST` | `(node, cause) -> int32`: `0` declared; `1` not a node; `5` out of memory; `7` the node empty or too long; `8` the node is this one |
+| `0x1D0E` | `LINK_PARTICIPATE` | `(name) -> int32`: `0` the program holds links under `name` from now on; `1` a participant already; `2` `--node` gave it another identity; `3` the name empty, holding a NUL or a U+001F, or longer than 255 bytes |
+| `0x1D0F` | `LINK_IDENTITY` | `(package, namespace) -> int32`: what this program writes as the package and the namespace of its messages' caller, once; `0` given; `1` given already; `3` a part longer than 255 bytes, or holding a NUL or a U+001F |
 
 - `LINK_PARTICIPATE` claims the state by a compare-and-swap (`kqvm_link_participate`,
   `src/core/link.c`): two actors that call it at once, one wins, the other is told `1`. The
@@ -1314,23 +1315,39 @@ participant, a program that gave itself one (`LINK_PARTICIPATE`); elsewhere `LIN
 
 ## 14.31 `lang.vm`
 
-Range `0x1F01`–`0x1F02`, `src/native/vm_natives.c`. Reads only; class `process` of the mask
+Range `0x1F01`–`0x1F04`, `src/native/vm_natives.c`. Reads only; class `process` of the mask
 (`kqvm.md` 7.1), as the administration of the actors.
 
 | id | name | role |
 |---|---|---|
-| `0x1F01` | `VM_METRICS` | the program's heaps, collections, actors and mailboxes: 9 fields joined by `\|` |
-| `0x1F02` | `VM_OWN` | the same 9 fields for the calling actor alone (`kqvm_vm_metrics_own`) |
+| `0x1F01` | `VM_METRICS` | the program's heaps, collections, actors and mailboxes, then the process's links: 23 fields joined by `\|` |
+| `0x1F02` | `VM_OWN` | the same 23 fields for the calling actor alone (`kqvm_vm_metrics_own`), the 14 of the links at 0 |
+| `0x1F03` | `VM_PACKAGE` | the program's package, `name\nversion` of its first `package_data` record; `""` without one |
+| `0x1F04` | `VM_BUS_NAMES` | the names the program declares on the bus, a line `name\tkind\tcontract,...` each, joined by `\n`, from its `bus_data` record; `""` without one |
 
 - `VM_METRICS`: `heap_size | heap_used | gc_count | gc_time_total | gc_pause_max | actors |
   heaps_held | mailbox_total | mailbox_max`, the order `vm.kq` reads back; the two durations
   in seconds. `kqvm_vm_metrics_collect` (`src/core/rt_admin.c`) adds up the root's heap and
   each actor's, every actor read under its `mailbox_mutex` after a copy of the registry's
   list (the order of `heaps_held`'s reader).
+- Then the links, 14 fields added at the end (a reader of the first nine ignores them),
+  each counted since the start of the process: `link_sent | link_received |
+  link_refused_right | link_refused_expired | link_refused_mailbox_full |
+  link_refused_unknown_method | link_refused_too_large | link_refused_unreadable |
+  link_refused_stale | link_refused_frozen_full | link_expired_dropped | link_late_dropped |
+  link_opened | link_lost`. `kqvm_link_counts` (`src/core/link.c`) gives the frames queued by
+  `kqvm_link_post` (sent) and given out whole on a data lane (received), the `REFUSAL`s
+  `kqvm_link_send` wrote, by their reason (`frames.md`, 1 to 8: the refusals this node sent),
+  the links held after both handshakes and those lost or closed, once each;
+  `kqvm_remote_expired_dropped` and `kqvm_remote_late_dropped` the two drops
+  (`src/core/rt_remote.c`).
 - A collection is one stop of its heap (`kqvm_gc_stats_t.pause_*`, `src/gc/trace.c`): a young
   collection that goes on into the mature and old generations counts once, timed from its
   start to its end. An actor whose heap is given back keeps its statistics
   (`released_stats`): `gc_count` and `gc_time_total` never go down.
+- `VM_PACKAGE` and `VM_BUS_NAMES` read what the loader kept of the program's metadata section
+  (`kqvm_program_t.package_text`, `bus_text`, `src/core/program.c`; `kqx.md` §10), from the
+  program, module 0, whatever module calls them.
 ## 14.32 `metrics`
 
 Range `0x2001`–`0x200A`, `src/native/metrics_natives.c`. Class `service` of the mask

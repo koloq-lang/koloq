@@ -496,7 +496,7 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    that runs under a deadline inherited from its chain of callers (a call from another node)
    waits no longer than it: the shorter of the two limits ends every wait, and the exception
    says so (`inherited()`, `origin()`, `chain()`; the guide, 48). Without either, an `await` waits
-   without limit. `all_responses` and `first_response` given a timeout raise
+   without limit, but for an actor of another node (rule 6). `all_responses` and `first_response` given a timeout raise
    `ActorTimeoutException` too when it passes. *(tested by
    `vm/runtime_without_a_limit_a_call_waits`, `vmlang/122_actor_await_timeout`,
    `vmlang/381_actor_typed_exceptions`)*
@@ -541,6 +541,24 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    (`call timed out after <ms> ms`), and the reply that comes later is dropped; the message
    already sent still runs. The limit is checked as in rule 4 (a negative value raises
    `ActorException` when the call is made). *(tested by `regression/lc12_replyto__within_expires`)*
+6. **An `await` of an actor of another node is never without a limit.** In a node (`kqvm --host
+   --node`), an `await` whose call or future goes to an actor of another node (a reference of
+   `net.link`, guide 141), and that neither `within` (rule 4), nor a `call_wait_timeout` (rule
+   2), nor the deadline of its chain bounds, ends at the remote default: `kqvm --remote-timeout`,
+   else `[runtime].remote_timeout`, else 30 seconds; a duration of at least 1 ms, never 0 nor
+   without limit. Past it, the `await` raises `ActorTimeoutException` (`call timed out after
+   30000 ms (the remote default); chain: ...`), and the late reply is dropped. A handling that
+   runs under a deadline inherited from its chain of callers takes no default: that deadline
+   bounds its waits, longer than the default or shorter (rule 2). The default is the delay
+   its message carries: the actor called on the other node handles it under that deadline, and
+   a wait of its own that the deadline ends raises `ActorTimeoutException` with
+   `inherited()` true (`call timed out after <n> ms: a deadline inherited from <caller> (within
+   30000 ms); chain: ...`). `all_responses` and `first_response` without a time limit take no
+   default: their wait has no limit, futures of another node's actors included. Under the
+   debugger no limit applies. When the link to that node is lost, a call waiting for its reply
+   through it raises `ActorUnreachableException` at once: whether it was handled is not known,
+   and it is not sent again; the reference stays valid, and its next call goes by the link open
+   then to the same node. *(tested by `modules/net.link/reconnect`)*
 
 ## 11.9 Actor references
 
@@ -643,11 +661,11 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    `ActorStoppedException` (11.6), and a failure its supervision does not restart (11.7) --
    `w.gone(event)` is called with a `lang.actor.Gone`: `actor` is `t`, `mark` the mark,
    `reason` `STOPPED` or `FAILED` (`lang.actor.GoneReason`), `detail` empty. A restart by the
-   supervision is not a going. `GoneReason` has three more values, which Koloq never gives
-   and a system that manages actors outside the process gives, with its own `detail`:
-   `DESTROYED` (the actor will never exist again), `DETACHED` (it left the system that made it
-   reachable), `LOST` (the place it ran on disappeared, with no takeover). A program that reads
-   a reason provides for them, or has a default branch. *(tested by `vmlang/382_actor_watch`,
+   supervision is not a going. `GoneReason` has three more values: `LOST` (the place it ran on
+   disappeared, with no takeover), which Koloq gives for an actor of another node (rule 6), and
+   `DESTROYED` (the actor will never exist again) and `DETACHED` (it left the system that made it
+   reachable), which the control plane of Actor Mesh gives, each with its own `detail`. A
+   program that reads a reason provides for them, or has a default branch. *(tested by `vmlang/382_actor_watch`,
    `vm/actor_watch_failed`; the values by `vm/remote_actor_exceptions`)*
 2. **Once, surely.** `gone` arrives once per watch, after every message `t` sent `w`, and
    whatever the bound of `w`'s mailbox (11.11): it is never refused nor dropped for room. In
@@ -665,6 +683,16 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
 5. A watcher's class may be in a library, static or dynamic. *(tested by
    `regression/lc6_watch__a_watcher_of_a_static_library`,
    `regression/lc6_watch__a_watcher_of_a_dynamic_library`)*
+6. **An actor of another node** (a reference `net.link.remote` made) is watched on this node.
+   A link cut alone tells nothing: the reference stays valid (11.8). The watch is told `LOST`
+   when the actor's node is **declared lost** -- by `net.link.declare_lost(node, cause)`, or
+   when its link was lost and no link to it opened again within `[membership] retired_after`
+   (30 s by default, runtime-config.md section 3.2); `detail` is "node '<node>' lost: <cause>".
+   A watch made after its node was declared lost is told at once, through any reference to the
+   same identity at the same epoch. Koloq alone tells neither `STOPPED` nor `FAILED` for an
+   actor of another node: its node knows it is gone and does not say so to the watching node,
+   where a call through the reference raises the exception that node gives. *(tested by `net.link/node_lost`; the
+   heartbeat and a silent peer by `test_link`)*
 
 ## 11.13 Signals
 

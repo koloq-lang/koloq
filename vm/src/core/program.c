@@ -625,6 +625,36 @@ static int kqvm_program_slot_counts(kqvm_program_t* prog, const kqvm_rtti_table_
 
 /* ---- the load ------------------------------------------------------------ */
 
+/* `name\nversion` of the first `package_data` record ("" without one), and the `bus_data`
+ * record's lines ("" without one), copied from `meta` into `prog`. Returns 0 out of memory. */
+static int kqvm_program_keep_identity(kqvm_program_t* prog, const kqvm_meta_t* meta) {
+    const char* name = meta->package_name != NULL ? meta->package_name : "";
+    const char* version = meta->package_version != NULL ? meta->package_version : "";
+    size_t name_len = strlen(name);
+    size_t version_len = strlen(version);
+    size_t len = meta->package_name != NULL ? name_len + 1 + version_len : 0;
+    prog->package_text = (char*)pal_alloc(len + 1);
+    if (prog->package_text == NULL) {
+        return 0;
+    }
+    if (meta->package_name != NULL) {
+        memcpy(prog->package_text, name, name_len);
+        prog->package_text[name_len] = '\n';
+        memcpy(prog->package_text + name_len + 1, version, version_len);
+    }
+    prog->package_text[len] = '\0';
+    const char* bus = meta->bus_names != NULL ? meta->bus_names : "";
+    size_t bus_len = strlen(bus);
+    prog->bus_text = (char*)pal_alloc(bus_len + 1);
+    if (prog->bus_text == NULL) {
+        return 0;
+    }
+    memcpy(prog->bus_text, bus, bus_len + 1);
+    prog->prog.package = prog->package_text;
+    prog->prog.bus_names = prog->bus_text;
+    return 1;
+}
+
 kqvm_load_status_t kqvm_load_kqx_bytes(kqvm_program_t* prog, const uint8_t* data, size_t size,
                                        size_t heap_size, size_t stack_size) {
     memset(prog, 0, sizeof(*prog));
@@ -771,6 +801,12 @@ kqvm_load_status_t kqvm_load_kqx_bytes(kqvm_program_t* prog, const uint8_t* data
         kqvm_program_destroy(prog);
         return KQVM_LOAD_ERR_BAD_METADATA;
     }
+    /* The package and the names on the bus `lang.vm` gives (vm_natives.c), kept by the program. */
+    if (!kqvm_program_keep_identity(prog, &meta)) {
+        kqvm_meta_destroy(&meta);
+        kqvm_program_destroy(prog);
+        return KQVM_LOAD_ERR_OUT_OF_MEMORY;
+    }
     if (prog->dynlibs != NULL) {
         prog->dynlibs->program_meta = meta;
     } else {
@@ -850,6 +886,8 @@ void kqvm_program_destroy(kqvm_program_t* prog) {
     pal_free(prog->exclusives);
     pal_free(prog->fsigs);
     pal_free(prog->owned);
+    pal_free(prog->package_text);
+    pal_free(prog->bus_text);
     kqvm_rtti_destroy(&prog->rtti);
     memset(prog, 0, sizeof(*prog));
 }

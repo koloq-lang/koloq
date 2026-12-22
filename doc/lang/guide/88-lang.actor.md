@@ -469,7 +469,7 @@ the program does not write it. A message the program sends from its main code co
 watch, `init` and `onStart` come from the runtime (`5`). In `onBeforeMessage` and
 `onAfterMessage`, it is the caller of the message they run around; outside any message, the
 program. Its `package` and `namespace` are what the program gave once with
-[`net.link.identity`](141-net.link.md#1414-a-participant), empty before; its `node` is the node's
+[`net.link.identity`](141-net.link.md#1415-a-participant), empty before; its `node` is the node's
 or the participant's identity.
 
 A call from another node keeps the caller its node wrote. Two of its fields are **proven** by the

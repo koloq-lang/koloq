@@ -1,4 +1,4 @@
-# 14. Where to go next
+# 15. Where to go next
 
 `shop` reads its catalog, answers on the command line and over HTTP, shares its stock
 between actors, is tested and documented, and installs on a machine with only the

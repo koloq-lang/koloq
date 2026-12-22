@@ -157,7 +157,7 @@ int kqvm_native_dispatch_resource(kqvm_cpu_t* cpu, uint32_t native_id);
 
 /* `lang.vm`: what a program reads of the VM it runs in (src/native/vm_natives.c) */
 #define KQVM_NATIVE_ID_VM_MIN 0x1F01u
-#define KQVM_NATIVE_ID_VM_MAX 0x1F02u
+#define KQVM_NATIVE_ID_VM_MAX 0x1F04u
 int kqvm_native_dispatch_vm(kqvm_cpu_t* cpu, uint32_t native_id);
 
 /* `metrics`: the counters, gauges and histograms of the process, and its health
@@ -376,13 +376,13 @@ void kqvm_net_socket_release(int64_t handle);
 #endif
 
 #if KQVM_ENABLE_NET
-/* `net.link` (14 ids, 0x1D01-0x1D0E): the links to other nodes a node holds (link.h), given
+/* `net.link` (15 ids, 0x1D01-0x1D0F): the links to other nodes a node holds (link.h), given
  * their two connections by `adopt` and `adopt_local`; the actors of the node bound to their
  * identities (`bind`), and references to actors by theirs (`remote`). Only in a node (`kqvm --host
  * --node`, or a program that made itself a participant, `participate`), and in the natives that
  * touch the whole process (native_mask.h). */
 #define KQVM_NATIVE_ID_LINK_MIN 0x1D01u
-#define KQVM_NATIVE_ID_LINK_MAX 0x1D0Eu
+#define KQVM_NATIVE_ID_LINK_MAX 0x1D0Fu
 int kqvm_native_dispatch_link(kqvm_cpu_t* cpu, uint32_t native_id);
 #endif
 
