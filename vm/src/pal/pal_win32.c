@@ -1512,12 +1512,15 @@ FILE* pal_fopen_read_write(const char* path) {
     return f;
 }
 
-static int pal_win32_mkdir_one(const char* path, int tolerate_existing) {
+static PSECURITY_DESCRIPTOR pal_win32_owner_only_sd(int inherit);
+
+/* `sa` NULL: the directory takes what its parent passes on. */
+static int pal_win32_mkdir_one(const char* path, int tolerate_existing, SECURITY_ATTRIBUTES* sa) {
     wchar_t* wpath = pal_win32_widen(path);
     if (wpath == NULL) {
         return 0;
     }
-    int ok = CreateDirectoryW(wpath, NULL) != 0;
+    int ok = CreateDirectoryW(wpath, sa) != 0;
     if (!ok && tolerate_existing && GetLastError() == ERROR_ALREADY_EXISTS) {
         /* os.makedirs(exist_ok=True) still fails when the path is a FILE */
         DWORD attrs = GetFileAttributesW(wpath);
@@ -1527,9 +1530,9 @@ static int pal_win32_mkdir_one(const char* path, int tolerate_existing) {
     return ok;
 }
 
-int pal_fs_mkdir(const char* path, int parents) {
+static int pal_win32_mkdir_path(const char* path, int parents, SECURITY_ATTRIBUTES* sa) {
     if (!parents) {
-        return pal_win32_mkdir_one(path, 0);
+        return pal_win32_mkdir_one(path, 0, sa);
     }
     char buf[4096];
     size_t len = strlen(path);
@@ -1553,12 +1556,16 @@ int pal_fs_mkdir(const char* path, int parents) {
         }
         char saved = buf[i];
         buf[i] = '\0';
-        if (!pal_win32_mkdir_one(buf, 1)) {
+        if (!pal_win32_mkdir_one(buf, 1, sa)) {
             return 0;
         }
         buf[i] = saved;
     }
-    return pal_win32_mkdir_one(buf, 1);
+    return pal_win32_mkdir_one(buf, 1, sa);
+}
+
+int pal_fs_mkdir(const char* path, int parents) {
+    return pal_win32_mkdir_path(path, parents, NULL);
 }
 
 /* shutil.rmtree, which on Windows (3.8+) removes a junction or a directory
@@ -1873,10 +1880,23 @@ int pal_fs_set_mode(const char* path, int mode) {
 }
 
 int pal_fs_mkdir_mode(const char* path, int parents, int mode) {
-    /* The mode is ignored: the profile directories (%APPDATA%, %LOCALAPPDATA%)
-     * are private to the user already. */
-    (void)mode;
-    if (!pal_fs_mkdir(path, parents)) {
+    /* Windows has no mode bits. A mode that gives nothing to the group and the others
+     * (0700) makes each directory created private, as mkdtemp does: its user and SYSTEM
+     * alone, nothing inherited from the directory above, and what is created inside
+     * inherits that. Any other mode: what the parent passes on. A directory that existed
+     * already is left as it is, as POSIX leaves it. */
+    PSECURITY_DESCRIPTOR sd = NULL;
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, FALSE };
+    if ((mode & 077) == 0) {
+        sd = pal_win32_owner_only_sd(1);
+        if (sd == NULL) {
+            return 0;   /* never a directory that looks private and is not */
+        }
+        sa.lpSecurityDescriptor = sd;
+    }
+    int made = pal_win32_mkdir_path(path, parents, sd != NULL ? &sa : NULL);
+    LocalFree(sd);
+    if (!made) {
         return 0;
     }
     wchar_t* wpath = pal_win32_widen(path);
