@@ -114,10 +114,15 @@ void kqvm_remote_set_chain(kqvm_actor_t* actor, const char* chain);
 int kqvm_remote_closes_chain(struct kqvm_cpu* cpu, uint64_t target_id);
 
 /* What the ActorTimeoutException of `cpu`'s wait on `target` (an actor or a proxy; 0: unknown) says, ended
- * at `limit_ms` -- `inherited`: by the deadline of its chain of callers, else by its own delay: its
+ * at `limit_ms` -- `inherited` 1: by the deadline of its chain of callers, 2: by the remote default
+ * (an `await` of another node's actor that nothing else bounds), else by its own delay: its
  * message into `text`, the actor that set the limit into `origin` (its URL, or its class), and, as
  * returned, the names of chain() each ended by '\n', the first caller first, then the actor called
  * (malloc'd; NULL when out of memory). Works with no link opened too. */
+/* The link open now to the node `lost` linked to, a link since lost: the latest one adopted for
+ * that peer, or 0 when there is none. What a proxy goes by once its own link is lost (3.4 r. 19). */
+uint64_t kqvm_remote_link_after(uint64_t lost);
+
 char* kqvm_remote_timeout_describe(struct kqvm_cpu* cpu, uint64_t target, uint32_t limit_ms, int inherited,
                                   char* text, size_t text_cap, char* origin, size_t origin_cap);
 

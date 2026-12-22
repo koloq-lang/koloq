@@ -123,7 +123,8 @@ Read once, when the program starts:
 2. else from `runtime/<program>/runtime.toml` beside the program's `.kqx`, `<program>`
    being its file name without the extension (`app.kqx` reads
    `runtime/app/runtime.toml`), if it exists;
-3. else every default applies: one worker per core in each pool, no time limit on `await`.
+3. else every default applies: one worker per core in each pool, no time limit on `await` but
+   for an actor of another node (30 s, language 11.8.6).
 
 The current directory is never searched.
 
@@ -132,6 +133,7 @@ The current directory is never searched.
 | Section | Key | Value | Meaning |
 |---|---|---|---|
 | `[runtime]` | `call_wait_timeout` | a duration, `1ms` to the longest (§2.3) | how long an `await` waits for its reply (language 11.8.2) |
+| `[runtime]` | `remote_timeout` | a duration, `1ms` to the longest (§2.3); `30s` when not given | how long an `await` of an actor of another node waits when nothing else bounds it (language 11.8.6); `kqvm --remote-timeout` takes priority |
 | `[runtime.pools.<name>]` | `threads` | integer, 1 to 2^31−1 | the number of workers of the pool `<name>` |
 | `[runtime.pools.<name>]` | `type` | string | descriptive only |
 

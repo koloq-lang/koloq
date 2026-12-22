@@ -953,6 +953,7 @@ typedef struct {
 
 static struct {
     uint32_t call_wait_timeout_ms;
+    uint32_t remote_timeout_ms;          /* [runtime].remote_timeout; 0: not given */
     int call_timeouts_disabled;
     kqvm_runtime_pool_t pools[KQVM_RUNTIME_MAX_POOLS];
     size_t pool_count;
@@ -1093,6 +1094,12 @@ static char* kqvm_runtime_config_parse(const char* path, const uint8_t* data, si
             } else {
                 msg = kqvm_runtime_line_error(path, number, "%s must be " KQVM_DESC_SPAN_TEXT("1ms") ": %s", key_text, text);
             }
+        } else if (section == SECTION_RUNTIME && kqvm_toml_slice_eq(key, key_len, "remote_timeout")) {
+            if (kqvm_config_span_ms(val, val_len, 1, &value)) {
+                g_runtime_config.remote_timeout_ms = value;
+            } else {
+                msg = kqvm_runtime_line_error(path, number, "%s must be " KQVM_DESC_SPAN_TEXT("1ms") ": %s", key_text, text);
+            }
         } else if (section == SECTION_RUNTIME && kqvm_toml_slice_eq(key, key_len, "call_wait_timeout_ms")) {
             msg = kqvm_runtime_line_error(path, number, "%s " KQVM_DESC_RENAMED_TEXT("call_wait_timeout", "30s") ": %s",
                                          key_text, text);
@@ -1178,6 +1185,23 @@ uint32_t kqvm_runtime_config_call_wait_timeout_ms(uint32_t callee_ms) {
         return 0;
     }
     return callee_ms != 0 ? callee_ms : g_runtime_config.call_wait_timeout_ms;
+}
+
+/* `kqvm --remote-timeout`, kept apart from g_runtime_config, which a load resets; 0: not given */
+static uint32_t g_remote_timeout_option_ms;
+
+void kqvm_runtime_config_set_remote_timeout_ms(uint32_t ms) {
+    g_remote_timeout_option_ms = ms;
+}
+
+uint32_t kqvm_runtime_config_remote_timeout_ms(void) {
+    if (g_runtime_config.call_timeouts_disabled) {
+        return 0;
+    }
+    if (g_remote_timeout_option_ms != 0) {
+        return g_remote_timeout_option_ms;
+    }
+    return g_runtime_config.remote_timeout_ms != 0 ? g_runtime_config.remote_timeout_ms : KQVM_REMOTE_TIMEOUT_DEFAULT_MS;
 }
 
 void kqvm_runtime_config_disable_call_timeouts(void) {
@@ -1446,6 +1470,7 @@ void kqvm_runtime_print_keys(FILE* out) {
     /* runtime.toml, as kqvm_runtime_config_parse reads it */
     fprintf(out, "runtime-config runtime.call_wait_timeout span min=1ms max=2147483647ms\n");
     fprintf(out, "runtime-config runtime.call_wait_timeout_ms renamed call_wait_timeout\n");
+    fprintf(out, "runtime-config runtime.remote_timeout span min=1ms max=2147483647ms\n");
     fprintf(out, "runtime-config runtime.pools.* pools max=%d name=[A-Za-z0-9_-]{1,%d}\n", KQVM_RUNTIME_MAX_POOLS,
             KQVM_RUNTIME_MAX_POOL_NAME);
     fprintf(out, "runtime-config runtime.pools.*.threads int min=1 max=2147483647\n");

@@ -1709,6 +1709,15 @@ size_t kqvm_runtime_config_pool_threads(const char* name, size_t name_len);
  * `[runtime].call_wait_timeout`; always 0 once disabled (below). */
 uint32_t kqvm_runtime_config_call_wait_timeout_ms(uint32_t callee_ms);
 
+/* How long an `await` of an actor of another node waits when nothing else bounds it, in ms:
+ * `kqvm --remote-timeout`, else `[runtime].remote_timeout`, else 30 s (Actor Mesh 2.4 r. 1); never
+ * without a limit, but 0 once call timeouts are disabled (below). */
+#define KQVM_REMOTE_TIMEOUT_DEFAULT_MS 30000u
+uint32_t kqvm_runtime_config_remote_timeout_ms(void);
+
+/* `kqvm --remote-timeout`: `ms` (at least 1), which runtime.toml does not replace. */
+void kqvm_runtime_config_set_remote_timeout_ms(uint32_t ms);
+
 /* No `=>` timeout at all, whatever is configured: under the debugger, where
  * a breakpoint in the callee must not make its caller fail (a paused
  * callee would otherwise time the call out). */

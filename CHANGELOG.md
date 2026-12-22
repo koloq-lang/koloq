@@ -9,6 +9,16 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A node that goes down and comes back is reached again**: a reference to an actor of
+  another node stays valid when its link is lost, and goes by the next link the runtime adopts
+  to that node, without anything to do in the program. A call waiting for its reply when the
+  link is lost still throws `ActorUnreachableException` at once and is not sent again (at most
+  once). Before, the reference stayed on the dead link for good (guide chapter 141.2).
+- **An `await` of another node's actor always has a limit**: one that neither `within` nor a
+  `call_wait_timeout` bounds ends after 30 seconds, `ActorTimeoutException` (`call timed out
+  after 30000 ms (the remote default)`), where it waited for ever for a reply that never came.
+  `kqvm --remote-timeout <duration>`, or `remote_timeout` in the `[runtime]` table of
+  `runtime.toml`, changes it; 0 is refused (language 11.8.6).
 - **A node's identity over TLS is the one its certificate proves**: `net.link.adopt` refuses
   a peer whose certificate does not name the node it announces, as Actor Mesh writes a node's
   identity -- a subject alternative name URI `spiffe://<domain>/node/<node>`, in the domain of
