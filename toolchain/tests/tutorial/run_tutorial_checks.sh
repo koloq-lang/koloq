@@ -10,6 +10,7 @@
 #    shop/<NN>/run.out, when it has one (UPDATE=1 writes it). The library shop/receipts is
 #    tested, and step 12's publication is played: receipts released in git, shop packed,
 #    installed by kqapp, its command run.
+#    Step 14's own project, tally/, is built, tested and run the same way.
 # 2. Each block of a page that quotes a file of a state (```koloq from=shop/04/src/main.kq#till,
 #    ```text from=shop/04/run.out) is that file, or that region of it (blocks.sh).
 # 3. The ```koloq blocks of a page that do not quote a file (nor say `koloq no-check`) are given to
@@ -116,6 +117,19 @@ if [ -d "$WORK/state/12" ]; then
         echo "FAILED step 12: release, pack, install"; tail -15 "$WORK/publish.log" | sed 's/^/    /'; failed=$((failed + 1))
     elif ! grep -q '^lamp Desk lamp at 45.00$' "$pub/list.out"; then
         echo "FAILED step 12: the installed shop does not list its catalog"; head -5 "$pub/list.out" | sed 's/^/    /'; failed=$((failed + 1))
+    fi
+fi
+
+# 1c. step 14's own project, tally/: built, tested, and its run is tally/run.out.
+if [ $# -eq 0 ] || [[ " $* " == *" 14 "* ]]; then
+    mkdir -p "$WORK/tally"
+    (cd "$TUTORIAL/tally" && tar --exclude ./target --exclude ./.koloq -cf - .) | (cd "$WORK/tally" && tar -xf -)
+    if ! (cd "$WORK/tally" && koloq build >"$WORK/tally.build" 2>&1 && koloq test >"$WORK/tally.test" 2>&1); then
+        echo "FAILED tally: koloq build or test"; tail -15 "$WORK/tally.build" "$WORK/tally.test" 2>/dev/null | sed 's/^/    /'; failed=$((failed + 1))
+    elif ! (cd "$WORK/tally" && koloq run >"$WORK/tally.out" 2>"$WORK/tally.err"); then
+        echo "FAILED tally: koloq run"; tail -15 "$WORK/tally.err" | sed 's/^/    /'; failed=$((failed + 1))
+    elif ! diff -u "$TUTORIAL/tally/run.out" "$WORK/tally.out" >"$WORK/tally.diff"; then
+        echo "FAILED tally: koloq run differs from run.out"; head -20 "$WORK/tally.diff" | sed 's/^/    /'; failed=$((failed + 1))
     fi
 fi
 
