@@ -160,4 +160,18 @@ void kqvm_link_close(uint64_t link);
 /* Every link closed and its threads joined: at the end of the process. */
 void kqvm_link_shutdown(void);
 
+/* What the links of this process did since it started (lang.vm.metrics): the MESSAGEs and REPLYs
+ * queued on a data lane, and those given out whole to the frame handler; the REFUSALs written,
+ * by their reason (`refused[r - 1]` for KQVM_REFUSED_RIGHT .. KQVM_REFUSED_FROZEN_FULL); the links
+ * held (both handshakes done) and those lost or closed, each once. */
+typedef struct {
+    uint64_t sent;
+    uint64_t received;
+    uint64_t refused[KQVM_REFUSED_FROZEN_FULL];
+    uint64_t opened;
+    uint64_t lost;
+} kqvm_link_counts_t;
+
+void kqvm_link_counts(kqvm_link_counts_t* out);
+
 #endif

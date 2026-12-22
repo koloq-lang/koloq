@@ -109,6 +109,8 @@ static void* g_on_frame_arg = NULL;
 static size_t g_queue_limit = KQVM_LINK_QUEUE_DEFAULT;
 static kqvm_link_lost_fn g_on_lost = NULL;   /* told of every loss, after the watcher */
 static void* g_on_lost_arg = NULL;
+static pal_mutex_t* g_counts_mutex = NULL;   /* g_counts alone: taken last, under any other lock */
+static kqvm_link_counts_t g_counts;          /* kqvm_link_counts */
 
 void kqvm_link_set_queue_limit(size_t bytes) {
     g_queue_limit = bytes;
@@ -138,7 +140,23 @@ static void links_init(void) {
     if (g_links_mutex == NULL) {
         g_links_mutex = pal_mutex_create();
         g_links_cond = pal_cond_create();
+        g_counts_mutex = pal_mutex_create();
     }
+}
+
+/* One more in the counter `n` of g_counts. */
+static void count_one(uint64_t* n) {
+    pal_mutex_lock(g_counts_mutex);
+    (*n)++;
+    pal_mutex_unlock(g_counts_mutex);
+}
+
+void kqvm_link_counts(kqvm_link_counts_t* out) {
+    memset(out, 0, sizeof *out);
+    if (g_counts_mutex == NULL) return;   /* no link was ever opened */
+    pal_mutex_lock(g_counts_mutex);
+    *out = g_counts;
+    pal_mutex_unlock(g_counts_mutex);
 }
 
 static kqvm_link_t* link_at(uint64_t handle) {
@@ -275,6 +293,7 @@ static void link_lose(kqvm_link_t* l, int status, const char* reason) {
         return;
     }
     l->open = 0;
+    count_one(&g_counts.lost);   /* before anyone is told */
     pal_cond_broadcast(l->out_cond);
     l->status = status;
     snprintf(l->reason, sizeof l->reason, "%s", reason);
@@ -312,6 +331,7 @@ static const char* lane_name(int lane) {
 
 /* A frame given to the frame handler. */
 static void give_out(kqvm_link_t* l, int lane, uint8_t kind, const uint8_t* body, size_t len) {
+    if (lane == KQVM_LANE_DATA) count_one(&g_counts.received);   /* a MESSAGE or a REPLY, whole */
     pal_mutex_lock(g_links_mutex);
     kqvm_link_frame_fn fn = g_on_frame;
     void* arg = g_on_frame_arg;
@@ -1004,6 +1024,7 @@ uint64_t kqvm_link_open(const char* peer, kqvm_link_conn_t control, kqvm_link_co
         link_free(l);
         return 0;
     }
+    count_one(&g_counts.opened);   /* before its readers: its loss is counted after it */
     for (int lane = KQVM_LANE_CONTROL; lane <= KQVM_LANE_DATA; lane++) {
         kqvm_link_reader_t* r = (kqvm_link_reader_t*)malloc(sizeof *r);
         int started = 0;
@@ -1114,6 +1135,12 @@ int kqvm_link_send(uint64_t link, const uint8_t* bytes, size_t len) {
     pal_mutex_lock(l->mutex);
     int open = l->open && !l->released;
     pal_mutex_unlock(l->mutex);
+    /* a REFUSAL's reason follows its head (5 bytes) and the number of the frame it refuses:
+     * counted before it is written, so that the peer never sees it before it is counted */
+    if (open && bytes[4] == KQVM_FRAME_REFUSAL && len > 13 && bytes[13] >= KQVM_REFUSED_RIGHT &&
+        bytes[13] <= KQVM_REFUSED_FROZEN_FULL) {
+        count_one(&g_counts.refused[bytes[13] - 1]);
+    }
     int ok = open && lane_write_all(ln, bytes, len);
     pal_mutex_unlock(ln->write);
     if (open && !ok) {
@@ -1171,6 +1198,7 @@ int kqvm_link_post(uint64_t link, uint8_t* frame, size_t len, uint64_t* number) 
     l->out_bytes += len;
     l->out_frames++;
     if (number != NULL) *number = e->number;
+    count_one(&g_counts.sent);   /* before its writer can write it */
     pal_cond_broadcast(l->out_cond);
     pal_mutex_unlock(l->mutex);
     return KQVM_LINK_POST_QUEUED;
