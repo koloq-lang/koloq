@@ -9,6 +9,15 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`koloq-lsp` gives the classes and functions of a package**: the request
+  `koloq/actorClasses` answers, for a file or a directory of a package, its classes with what
+  they extend and the actor interfaces they implement, and its functions with their signature
+  -- what the checks of its manifests read, from its sources as they are now, without a
+  build (spec `koloq-lsp` 1.4). An editor completes an Actor Mesh manifest's `class`,
+  `factory` and `expose` from it.
+- **The checks of a manifest name the classes of a nested module in full**: a class of
+  `module shop.store` is `shop.store.Store` for `class`, `factory` and `expose`, as the code
+  names it; it was read as `store.Store`.
 - **A node's identity over TLS is the one its certificate proves**: `net.link.adopt` refuses
   a peer whose certificate does not name the node it announces, as Actor Mesh writes a node's
   identity -- a subject alternative name URI `spiffe://<domain>/node/<node>`, in the domain of
