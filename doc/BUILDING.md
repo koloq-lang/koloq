@@ -382,8 +382,10 @@ archives, the packages and their `SHA256SUMS` replace the GitHub pre-release `ni
 `nightly`, never marked latest), whose notes start with `main: <sha>`. It is not a build
 `b<N>`: `SHA256SUMS` is not signed, the files carry no attestation, and the full N3 ran only
 under musl on arm64 -- the other targets are built and checked by the release's jobs, their N3
-runs on the agents' machines. A red run publishes nothing and keeps its logs in the run; the
-previous `nightly` stays. **Promoting a nightly** to a build is the user's gesture: on main at
+is run locally. A red run publishes nothing and keeps its logs in the run; the
+previous `nightly` stays. It runs on main only. The tag `nightly` moves with each publication: a
+clone keeps the old one until it fetches it by force (`git fetch --tags --force`). **Promoting a
+nightly** to a build is done by a maintainer: on main at
 the commit of the notes' `main:` line, `build/version.sh cut` (a commit of the version files
 alone and the tag `b<N>`), push main and the tag; once `n3-musl-arm64.yml` is green on the cut
 commit, `gh workflow run release --ref b<N> -f targets=all`, publish its draft, then
