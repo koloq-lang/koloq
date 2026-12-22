@@ -7,7 +7,7 @@ its UTF-8 bytes; a `hash` is 16 bytes.
 ## A link: two lanes
 
 A link has two connections, two **lanes**: the **control** lane (1) carries the handshake, `ACK`,
-`NOT-HERE`, `CANCEL`, `REFUSAL` and `CLOSE`; the **data** lane (2) carries `MESSAGE`, `REPLY` and
+`NOT-HERE`, `CANCEL`, `REFUSAL`, `CLOSE` and `HEARTBEAT`; the **data** lane (2) carries `MESSAGE`, `REPLY` and
 `CHUNK`. Each connection opens with a **handshake**, in each direction:
 
 | field | type | |
@@ -35,6 +35,7 @@ does not know is skipped by its length.
 | 6 | `REFUSAL` | control | frame `u64`, reason `u8` (1 the right, 2 expired, 3 mailbox full, 4 unknown method, 5 too large, 6 unreadable, 7 stale, 8 a frozen value without room), text `str` |
 | 7 | `CHUNK` | data | the whole frame's number `u64`, rank `u32`, last `u8`, on rank 0 the whole frame's kind `u8`, then at most 64 KiB of its content |
 | 8 | `CLOSE` | control | nothing |
+| 9 | `HEARTBEAT` | control | nothing: the writer is alive (see below) |
 
 **`MESSAGE`**, in this order: frame `u64`; target URL `str`, its epoch `u64`; sender URL `str`
 (empty without an identity), its epoch `u64`, its sequence `u64`; the method by three names --
@@ -104,6 +105,15 @@ and its text. This program then raises that class when it has it and the class d
 
 A frame longer than 64 KiB on the data lane goes as `CHUNK`s, interleaved with the other
 frames, so that a large message does not hold the small ones behind it.
+
+**`HEARTBEAT` and a silent peer.** A node writes a `HEARTBEAT` on the control lane when it wrote
+nothing there for `[membership] heartbeat` (1 s by default, runtime-config.md section 3.2), and the
+link is lost when the peer wrote nothing on the control lane for `[membership] retired_after` (30 s
+by default): its reason is "the peer is silent for 30 s". The data lane is not watched: a large
+frame behind a slow reader is not a silence. `HEARTBEAT` is a minor version's addition: a reader of
+an earlier one skips it as a kind it does not know, and never loses a link to silence.
+
+*(the `HEARTBEAT` written on a quiet control lane, a peer that beats kept, a silent one lost: `test_link`)*
 
 *(the delay, the call id and `CANCEL` tested by `test_vm_remote` and `net.link/remote_actor`; the wait chain and a cycle across two nodes by `net.link/remote_actor`)*
 

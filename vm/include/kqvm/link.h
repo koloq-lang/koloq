@@ -151,6 +151,12 @@ int kqvm_link_post(uint64_t link, uint8_t* frame, size_t len, uint64_t* number);
 /* The bound of the queues of the links opened after it (KQVM_LINK_QUEUE_DEFAULT until set). */
 void kqvm_link_set_queue_limit(size_t bytes);
 
+/* The liveness of the links: a HEARTBEAT is written on the control lane when nothing was written
+ * there for `heartbeat_ms`, and a link whose control lane read nothing for `silent_ms` is lost --
+ * "the peer is silent for ...". 0 and 0, the default: neither (the VM sets them from runtime.toml,
+ * [membership] heartbeat and retired_after). Read by each link's control reader as it waits. */
+void kqvm_link_set_heartbeat(uint32_t heartbeat_ms, uint32_t silent_ms);
+
 /* What the link's queue holds: its bytes and its frames, written or not, not yet acknowledged. */
 int kqvm_link_queued(uint64_t link, size_t* bytes, size_t* frames);
 

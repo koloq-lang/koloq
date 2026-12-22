@@ -117,6 +117,15 @@ int kqvm_remote_closes_chain(struct kqvm_cpu* cpu, uint64_t target_id);
  * that peer, or 0 when there is none. What a proxy goes by once its own link is lost (3.4 r. 19). */
 uint64_t kqvm_remote_link_after(uint64_t lost);
 
+/* The node `node` declared lost now, `cause` why (net.link.declare_lost): the watches of its actors
+ * told `gone` (LOST), their `detail` "node '<node>' lost: <cause>". Without it, a node whose link is
+ * lost is declared so when no link to it opens again within [membership] retired_after. 0 when
+ * no link was ever made in this process. */
+int kqvm_remote_declare_lost(const char* node, const char* cause);
+
+/* The membership's thread stopped and its table freed, before the scheduler goes. */
+void kqvm_remote_stop(void);
+
 /* What the ActorTimeoutException of `cpu`'s wait on `target` (an actor or a proxy; 0: unknown) says, ended
  * at `limit_ms` -- `inherited` 1: by the deadline of its chain of callers, 2: by the remote default
  * (an `await` of another node's actor that nothing else bounds), else by its own delay: its

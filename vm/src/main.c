@@ -28,6 +28,7 @@
 #include "kqvm/log_host.h"
 #include "kqvm/resource_host.h"
 #include "kqvm/link.h"
+#include "kqvm/remote.h"
 #include "kqvm/call_context.h"
 #include "kqvm/cpu.h"
 #include "kqvm/profile.h"
@@ -794,6 +795,7 @@ static int kqvm_run(int argc, char** argv) {
             return 1;
         }
     }
+    kqvm_link_set_heartbeat(kqvm_runtime_config_heartbeat_ms(), kqvm_runtime_config_retired_after_ms());
     if (deterministic) {
         /* before any thread: the streams are fixed for the whole run */
         if (!seed_given) {
@@ -1022,6 +1024,7 @@ static int kqvm_run(int argc, char** argv) {
         }
         kqvm_vm_free(&vm);
     }
+    kqvm_remote_stop();                            /* the membership tells watchers: before the scheduler goes */
     kqvm_timer_manager_shutdown(&timers);          /* both stop and join their thread before the scheduler goes */
     kqvm_restart_scheduler_shutdown(&restarts);
     kqvm_scheduler_shutdown(&sched);

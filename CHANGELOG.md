@@ -21,6 +21,15 @@ What the next published build brings, gathered here until it is cut.
   as its inherited deadline. `kqvm --remote-timeout <duration>`, or `remote_timeout` in the
   `[runtime]` table of `runtime.toml`, changes it; 0 is refused (language 11.8.6).
   `all_responses` and `first_response` without a time limit still wait without one.
+- **A node lost is told to whoever watches its actors**: `lang.actor.watch` on a reference to
+  an actor of another node holds until that node is declared lost, and then tells `gone`, its
+  reason `LOST`, its `detail` naming the node and the cause. A node is declared lost when its
+  link was lost and no link to it opened again within `retired_after`, or at once by the new
+  `net.link.declare_lost(node, cause)`; a link cut alone tells nothing. Before, watching such a
+  reference told `STOPPED` at once. A frozen or unplugged peer is now seen: each node writes a
+  `HEARTBEAT` on a quiet link, and loses a link whose peer is silent for `retired_after`. Both
+  delays are the new `[membership]` keys of `runtime.toml`, `heartbeat` (1 s) and
+  `retired_after` (30 s) (guide chapter 141.4, language 11.12).
 - **A node's identity over TLS is the one its certificate proves**: `net.link.adopt` refuses
   a peer whose certificate does not name the node it announces, as Actor Mesh writes a node's
   identity -- a subject alternative name URI `spiffe://<domain>/node/<node>`, in the domain of

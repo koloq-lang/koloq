@@ -103,9 +103,15 @@ static uint64_t g_expired = 0;
 static kqvm_remote_cancel_t* g_cancels = NULL;
 static uint32_t g_early_cancels = 0;
 static uint32_t g_chained = 0;   /* the actors whose message from another node came with a chain */
+static pal_mutex_t* g_member_mutex = NULL;   /* the absent nodes (Nodes declared lost, below) */
+static pal_cond_t* g_member_cond = NULL;     /* a node absent, or the end */
+static pal_thread_t* g_member_thread = NULL;
+static struct kqvm_remote_absent* g_absent = NULL;
+static int g_member_stop = 0;
 
 static void remote_on_frame(uint64_t link, int lane, uint8_t kind, const uint8_t* body, size_t len, void* arg);
 static void remote_on_lost(uint64_t link, int status, void* arg);
+static void member_absent(const char* node, const char* cause);
 static void write_control(uint64_t link, kqvm_frame_buf_t* b);
 
 void kqvm_remote_start(kqvm_cpu_t* cpu) {
@@ -117,6 +123,8 @@ void kqvm_remote_start(kqvm_cpu_t* cpu) {
     g_globals = cpu->mem->globals;
     kqvm_link_set_frame_handler(remote_on_frame, NULL);
     kqvm_link_set_lost_handler(remote_on_lost, NULL);
+    g_member_mutex = pal_mutex_create();
+    g_member_cond = pal_cond_create();
 }
 
 uint64_t kqvm_remote_late_dropped(void) {
@@ -630,6 +638,8 @@ static void remote_on_lost(uint64_t link, int status, void* arg) {
     if (g_mutex == NULL) return;
     char reason[KQVM_LINK_REASON_MAX];
     if (!kqvm_link_reason(link, reason, sizeof reason)) reason[0] = '\0';
+    char peer[KQVM_LINK_NODE_MAX + 1];
+    if (kqvm_link_peer(link, peer, sizeof peer)) member_absent(peer, reason);   /* its node absent from now on */
     pal_mutex_lock(g_mutex);
     cancels_purge_locked(kqvm_clock_monotonic_ns(), link);   /* their callers are gone with the link */
     pal_mutex_unlock(g_mutex);
@@ -647,6 +657,162 @@ static void remote_on_lost(uint64_t link, int status, void* arg) {
         if (c == NULL) break;
         call_fail(c, "root_ActorUnreachableException", "the link to the actor's node was lost", reason);
     }
+}
+
+/* ---- Nodes declared lost (Actor Mesh 4.7) ------------------------------------------------------ */
+
+/* A node whose link was lost, not declared yet: declared lost at `until_ns` unless a link to it is
+ * open by then. Under g_member_mutex. */
+typedef struct kqvm_remote_absent {
+    char* node;
+    char* cause;                 /* why its link was lost */
+    uint64_t until_ns;           /* on pal_time_monotonic_ns */
+    struct kqvm_remote_absent* next;
+} kqvm_remote_absent_t;
+
+/* "4 s", or "300 ms": how a delay of the membership is said. */
+static void member_span(uint32_t ms, char* out, size_t cap) {
+    if (ms % 1000u == 0) {
+        snprintf(out, cap, "%u s", (unsigned)(ms / 1000u));
+    } else {
+        snprintf(out, cap, "%u ms", (unsigned)ms);
+    }
+}
+
+/* The node declared lost with `cause`: its proxies' watches told. */
+static void member_declare(const char* node, const char* cause) {
+    if (g_reg == NULL) return;
+    size_t cap = strlen(node) + strlen(cause) + 32u;
+    char* detail = (char*)malloc(cap);
+    if (detail == NULL) return;
+    snprintf(detail, cap, "node '%s' lost: %s", node, cause);
+    (void)kqvm_actor_node_lost(g_reg, node, detail);
+    free(detail);
+}
+
+static void absent_free(kqvm_remote_absent_t* a) {
+    free(a->node);
+    free(a->cause);
+    free(a);
+}
+
+/* Under g_member_mutex: the entry of `node` taken out; NULL for none. */
+static kqvm_remote_absent_t* absent_take_locked(const char* node) {
+    for (kqvm_remote_absent_t** at = &g_absent; *at != NULL; at = &(*at)->next) {
+        if (strcmp((*at)->node, node) == 0) {
+            kqvm_remote_absent_t* a = *at;
+            *at = a->next;
+            return a;
+        }
+    }
+    return NULL;
+}
+
+/* The membership's thread: each absent node, at its time, declared lost or forgotten. */
+static void member_run(void* arg) {
+    (void)arg;
+    pal_mutex_lock(g_member_mutex);
+    while (!g_member_stop) {
+        uint64_t now = pal_time_monotonic_ns();
+        kqvm_remote_absent_t* due = NULL;
+        uint64_t next = 0;
+        for (kqvm_remote_absent_t** at = &g_absent; *at != NULL;) {
+            kqvm_remote_absent_t* a = *at;
+            if (a->until_ns <= now) {
+                *at = a->next;
+                a->next = due;
+                due = a;
+            } else {
+                if (next == 0 || a->until_ns < next) next = a->until_ns;
+                at = &a->next;
+            }
+        }
+        if (due != NULL) {
+            pal_mutex_unlock(g_member_mutex);
+            while (due != NULL) {
+                kqvm_remote_absent_t* a = due;
+                due = a->next;
+                if (kqvm_link_to(a->node) == 0) {
+                    /* no link to it came back in time */
+                    char span[32];
+                    member_span(kqvm_runtime_config_retired_after_ms(), span, sizeof span);
+                    size_t cap = strlen(a->cause) + 64u;
+                    char* cause = (char*)malloc(cap);
+                    if (cause != NULL) {
+                        snprintf(cause, cap, "%s; no new link within %s", a->cause, span);
+                        member_declare(a->node, cause);
+                        free(cause);
+                    }
+                }
+                absent_free(a);
+            }
+            pal_mutex_lock(g_member_mutex);
+            continue;
+        }
+        if (next == 0) {
+            pal_cond_wait(g_member_cond, g_member_mutex);
+        } else {
+            (void)pal_cond_timedwait(g_member_cond, g_member_mutex, next);
+        }
+    }
+    pal_mutex_unlock(g_member_mutex);
+}
+
+/* The link to `node` lost, `cause` why: the node absent from now on, declared lost after
+ * retired_after unless a link to it opens meanwhile. A later loss puts its time off. */
+static void member_absent(const char* node, const char* cause) {
+    if (g_member_mutex == NULL || node == NULL || node[0] == '\0') return;
+    kqvm_remote_absent_t* a = (kqvm_remote_absent_t*)calloc(1, sizeof *a);
+    if (a != NULL) {
+        a->node = strdup(node);
+        a->cause = strdup(cause != NULL && cause[0] != '\0' ? cause : "its link was lost");
+    }
+    if (a == NULL || a->node == NULL || a->cause == NULL) {
+        if (a != NULL) absent_free(a);
+        return;
+    }
+    a->until_ns = pal_time_monotonic_ns() + (uint64_t)kqvm_runtime_config_retired_after_ms() * 1000000u;
+    pal_mutex_lock(g_member_mutex);
+    if (g_member_stop) {
+        pal_mutex_unlock(g_member_mutex);
+        absent_free(a);
+        return;
+    }
+    kqvm_remote_absent_t* old = absent_take_locked(node);
+    a->next = g_absent;
+    g_absent = a;
+    if (g_member_thread == NULL) g_member_thread = pal_thread_create(member_run, NULL);
+    pal_cond_broadcast(g_member_cond);
+    pal_mutex_unlock(g_member_mutex);
+    if (old != NULL) absent_free(old);
+}
+
+int kqvm_remote_declare_lost(const char* node, const char* cause) {
+    if (g_member_mutex == NULL || node == NULL || node[0] == '\0') return 0;
+    pal_mutex_lock(g_member_mutex);
+    kqvm_remote_absent_t* old = absent_take_locked(node);
+    pal_mutex_unlock(g_member_mutex);
+    if (old != NULL) absent_free(old);
+    member_declare(node, cause != NULL ? cause : "");
+    return 1;
+}
+
+void kqvm_remote_stop(void) {
+    if (g_member_mutex == NULL) return;
+    pal_mutex_lock(g_member_mutex);
+    g_member_stop = 1;
+    pal_thread_t* t = g_member_thread;
+    g_member_thread = NULL;
+    pal_cond_broadcast(g_member_cond);
+    pal_mutex_unlock(g_member_mutex);
+    if (t != NULL) pal_thread_join(t);
+    pal_mutex_lock(g_member_mutex);
+    while (g_absent != NULL) {
+        kqvm_remote_absent_t* a = g_absent;
+        g_absent = a->next;
+        absent_free(a);
+    }
+    pal_mutex_unlock(g_member_mutex);
 }
 
 
