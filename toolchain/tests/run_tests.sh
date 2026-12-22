@@ -75,7 +75,8 @@ pkg_cli() {
     wait
     for mode in $modes; do
         # A failed case: koloq-sweep's FAILED line, with the programmed test's own [FAIL] lines.
-        grep -E "^koloq-sweep: +FAILED|^koloq-sweep: .*\[(FAIL|ERROR)\]" "$WORK/pkgcli-$mode.out" | head -40 | sed "s/^/  $mode: /"
+        # -a: a test may print a byte that makes grep take the whole output for binary.
+        grep -a -E "^koloq-sweep: +FAILED|^koloq-sweep: .*\[(FAIL|ERROR)\]" "$WORK/pkgcli-$mode.out" | head -40 | sed "s/^/  $mode: /"
         echo "$mode: $(tail -1 "$WORK/pkgcli-$mode.out")"
         grep -q " passed" <(tail -1 "$WORK/pkgcli-$mode.out") || status=1
     done
