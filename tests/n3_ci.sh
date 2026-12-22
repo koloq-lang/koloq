@@ -81,6 +81,29 @@ part() {
     # copy the tree with its owner and make git repositories in the copies: git refuses a
     # repository whose owner is not the user running it.
     git config --global --add safe.directory "*"
+    # The runner's Git for Windows has no shasum, which the tests use (the default SHA-1, and
+    # -a 256): one over sha1sum and sha256sum, beside the environment.
+    if is_windows && ! command -v shasum >/dev/null 2>&1; then
+        local shim
+        shim="$(dirname "$devenv")/shim"
+        mkdir -p "$shim"
+        cat > "$shim/shasum" <<'SH'
+#!/usr/bin/env bash
+a=1
+args=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -a) a="$2"; shift 2 ;;
+        -a*) a="${1#-a}"; shift ;;
+        *) args+=("$1"); shift ;;
+    esac
+done
+exec "sha${a}sum" "${args[@]}"
+SH
+        chmod +x "$shim/shasum"
+        PATH="$PATH:$(cygpath -u "$shim")"
+        export PATH
+    fi
     bash build/devenv.sh setup --prefix "$devenv" --yes
     # shellcheck disable=SC1091
     set +u; . "$devenv/koloq.source"; set -u
