@@ -19,15 +19,24 @@
 #define KQVM_NATIVE_ID_VM_BUS_NAMES 0x1F04u
 
 /* The fields of lang.vm.VmMetrics, "|"-joined in the order the struct declares them (vm.kq
- * unpacks them); the durations in seconds. */
+ * unpacks them); the durations in seconds. The links' fields come last (an addition at the end:
+ * a reader of the first nine ignores them). */
 static int kqvm_native_vm_write(kqvm_cpu_t* cpu, const kqvm_vm_metrics_t* m) {
-    char packed[384];
+    char packed[768];
     int len = snprintf(packed, sizeof(packed), "%llu|%llu|%llu|%.17g|%.17g|%lu|%lu|%llu|%lu",
                        (unsigned long long)m->heap_size, (unsigned long long)m->heap_used,
                        (unsigned long long)m->gc_count, (double)m->gc_time_ns / 1e9,
                        (double)m->gc_pause_max_ns / 1e9, (unsigned long)m->actors, (unsigned long)m->heaps_held,
                        (unsigned long long)m->mailbox_total, (unsigned long)m->mailbox_max);
-    uint64_t addr = kqvm_cpu_alloc_string_result(cpu, packed, (size_t)len);
+    const uint64_t links[] = {m->link_sent,         m->link_received,        m->link_refused[0],
+                              m->link_refused[1],   m->link_refused[2],      m->link_refused[3],
+                              m->link_refused[4],   m->link_refused[5],      m->link_refused[6],
+                              m->link_refused[7],   m->link_expired_dropped, m->link_late_dropped,
+                              m->link_opened,       m->link_lost};
+    for (size_t i = 0; i < sizeof(links) / sizeof(links[0]) && len > 0 && (size_t)len < sizeof(packed); i++) {
+        len += snprintf(packed + len, sizeof(packed) - (size_t)len, "|%llu", (unsigned long long)links[i]);
+    }
+    uint64_t addr = kqvm_cpu_alloc_string_result(cpu, packed, strlen(packed));
     kqvm_native_write_stack(cpu, 0, kqvm_val_address(KQVM_TYPE_STRING, addr));
     return 1;
 }

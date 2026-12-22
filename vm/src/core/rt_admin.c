@@ -5,6 +5,7 @@
  * Part of the runtime (runtime.c and the rt_*.c beside it); what the parts share is in
  * runtime_internal.h. */
 #include "kqvm/cpu.h"
+#include "kqvm/link.h"
 #include "kqvm/profile.h"
 #include "kqvm/remote.h"
 
@@ -52,8 +53,24 @@ static void kqvm_vm_metrics_add_heap(kqvm_vm_metrics_t* out, const kqvm_gc_stats
     }
 }
 
+/* The links' share of the program's metrics: the process's, whatever actor reads them. */
+static void kqvm_vm_metrics_add_links(kqvm_vm_metrics_t* out) {
+    kqvm_link_counts_t c;
+    kqvm_link_counts(&c);
+    out->link_sent = c.sent;
+    out->link_received = c.received;
+    for (int i = 0; i < 8; i++) {
+        out->link_refused[i] = c.refused[i];
+    }
+    out->link_expired_dropped = kqvm_remote_expired_dropped();
+    out->link_late_dropped = kqvm_remote_late_dropped();
+    out->link_opened = c.opened;
+    out->link_lost = c.lost;
+}
+
 int kqvm_vm_metrics_collect(kqvm_cpu_t* cpu, kqvm_vm_metrics_t* out) {
     memset(out, 0, sizeof(*out));
+    kqvm_vm_metrics_add_links(out);
     const kqvm_globals_t* g = cpu->mem->globals;
     kqvm_cpu_t* root = g != NULL && g->root_cpu != NULL ? g->root_cpu : cpu;
     kqvm_vm_metrics_add_heap(out, &root->mem->gc.stats, root->mem->heap_size, 1);
