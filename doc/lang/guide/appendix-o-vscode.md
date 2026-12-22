@@ -53,6 +53,31 @@ sets those variables), or set `koloq.cliPath` to the toolchain's `bin/` director
 Code started from the desktop does not have the variables: that is the usual reason for
 the warning *toolchain not found* at start-up. A path setting may start with `~`.
 
+### Telling the extension where Koloq is
+
+When the extension does not find the toolchain by itself, give it the toolchain's `bin/`
+directory in **`koloq.cliPath`**: *Settings* (`Ctrl+,`, `Cmd+,` on macOS), search for
+`koloq.cliPath`, or in `settings.json`:
+
+```json
+{
+  "koloq.cliPath": "~/.koloq/toolchains/<build>/bin"
+}
+```
+
+`<build>` is the directory the installer unpacked the toolchain into, the name
+`koloq --version` shows (`1.0.0-rc.2+b38`, say); under Windows the same folder is
+`%USERPROFILE%\.koloq\toolchains\<build>\bin`, and a development tree's is `devenv/koloq/bin`.
+Name the toolchain's own `bin/`, the one with `lib/` beside it: the extension takes the
+standard library from there. `~/.koloq/bin` holds only links to the commands of the version in
+use, with no `lib/` beside it — set it, and give `koloq.stdLibPath` the toolchain's `lib/` too.
+
+A user setting serves every folder you open; a workspace setting (*Workspace* tab, or
+`.vscode/settings.json`) pins one project to a toolchain. `koloq.languageServer.nativePath`
+and `koloq.debug.adapterPath` name `koloq-lsp` and `koloq-dap` alone, when they are somewhere
+else. The extension checks each path when it changes, restarts the language server, and says
+in a warning which setting is wrong; **Koloq: Check Toolchain** shows what it found.
+
 At start-up the extension runs `koloq --version` and compares it with the range it needs.
 A toolchain too old gets an error naming the version found and the version needed; none
 found, a warning; both offer *Open Settings*. **Koloq: Check Toolchain** checks again and
