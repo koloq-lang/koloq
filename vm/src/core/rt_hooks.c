@@ -217,6 +217,7 @@ static int kqvm_actor_run_hook_sync(kqvm_actor_registry_t* reg, kqvm_actor_t* ac
         msg.sender_id = KQVM_ACTOR_NO_SENDER;
         msg.kind = KQVM_ACTOR_MSG_CALL;
         msg.is_lifecycle = 1;
+        msg.is_hook = 1;   /* its caller, call id and trace stay the ones of the message it runs within */
         cpu->status = KQVM_STATUS_RUNNING;
         kqvm_actor_setup_message_frame(reg, actor, &msg);
     }
@@ -392,12 +393,6 @@ void kqvm_actor_run_one_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor,
          * `await` raises CancelledException */
         return;
     }
-    if (msg->deadline_ns != 0 && kqvm_clock_monotonic_ns() > msg->deadline_ns) {
-        /* a call from another node whose delay ended before it ran: not run, counted; its caller has
-         * given up already (3.5 r. 12) */
-        kqvm_remote_note_expired();
-        return;
-    }
     if (msg->bound_epoch != 0 && msg->bound_epoch != kqvm_actor_epoch_of(actor)) {
         /* a timer or a signal of an instance a restart abandoned: not the fresh one's (no reply
          * waits for it) */
@@ -415,6 +410,29 @@ void kqvm_actor_run_one_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor,
             kqvm_actor_fail_skipped_message(reg, msg, 1);
             return;
         }
+    }
+    if (msg->expire_ns != 0 && kqvm_clock_monotonic_ns() > msg->expire_ns) {
+        /* a call whose deadline passed before it began: not run, counted -- from another node
+         * (frames.md), under its chain's deadline, or under its caller's own when its class says
+         * `[mailbox] expired = "drop"`. A future that still waits for it here fails with
+         * ActorTimeoutException; no onError, no supervision, as a message a full mailbox drops. */
+        pal_mutex_lock(actor->mailbox_mutex);
+        actor->mailbox_expired++;
+        pal_mutex_unlock(actor->mailbox_mutex);
+        if (msg->remote_link != 0) {
+            kqvm_remote_note_expired();
+        } else if (msg->kind != KQVM_ACTOR_MSG_CALL && msg->correlation_id != 0 && !actor->heap_released) {
+            static const char text[] = "call expired before it began";
+            uint64_t exc = kqvm_cpu_new_exception(&actor->cpu, "koloq_actor_timeout_exception", text, sizeof text - 1);
+            kqvm_value_transfer_t* t = exc != 0 ? kqvm_value_transfer_capture(&actor->cpu, exc) : NULL;
+            if (t != NULL) {
+                kqvm_actor_registry_fail_reply_with(reg, msg->correlation_id,
+                                                   kqvm_val_u64(KQVM_TYPE_UINT64, (uint64_t)(uintptr_t)t));
+            } else {
+                kqvm_actor_registry_fail_reply(reg, msg->correlation_id);
+            }
+        }
+        return;
     }
     if (!kqvm_actor_gone_message_runs(reg, actor, msg)) {
         return;   /* a `gone` whose mark unwatch took: dropped */
@@ -720,7 +738,7 @@ static void kqvm_actor_set_field(kqvm_cpu_t* cpu, int slot, kqvm_type_id_t type,
  * its limit, whether the deadline inherited from the chain of callers set it, the actor that set
  * it and the chain of waits; 0 when the heap is full. */
 static uint64_t kqvm_actor_new_timeout_exception(kqvm_cpu_t* cpu, uint32_t timeout_ms) {
-    int inherited = cpu->pending_wait_inherited != 0;
+    int inherited = cpu->pending_wait_inherited;   /* 1: the chain's deadline, 2: the remote default */
     char text[1024], origin[512];
     char* names = kqvm_remote_timeout_describe(cpu, cpu->pending_wait_target, timeout_ms, inherited, text, sizeof text, origin,
                                               sizeof origin);
@@ -734,7 +752,7 @@ static uint64_t kqvm_actor_new_timeout_exception(kqvm_cpu_t* cpu, uint32_t timeo
         return exc;
     }
     kqvm_actor_set_field(cpu, slot, type, "limit", kqvm_val_i64(KQVM_TYPE_INT64, (int64_t)timeout_ms));
-    kqvm_actor_set_field(cpu, slot, type, "inherited_limit", kqvm_val_i64(KQVM_TYPE_BOOL, inherited));
+    kqvm_actor_set_field(cpu, slot, type, "inherited_limit", kqvm_val_i64(KQVM_TYPE_BOOL, inherited == 1));
     uint64_t str = kqvm_cpu_alloc_string_result(cpu, origin, strlen(origin));
     if (str != 0) kqvm_actor_set_field(cpu, slot, type, "set_by", kqvm_val_address(KQVM_TYPE_STRING, str));
     /* chain(): the array held by the exception, rooted through it, before its strings are made */
@@ -1001,9 +1019,23 @@ int kqvm_actor_wait_for_correlation(kqvm_cpu_t* cpu, uint64_t correlation_id, ui
     if (cpu->actor_registry == NULL) {
         return 0;
     }
+    /* A wait for an actor of another node is never without a limit: what no `within`, no
+     * call_wait_timeout and no deadline of its chain of callers bounds, the remote default does
+     * (Actor Mesh 2.4 r. 1; spec 11.8 r. 6). A chain's deadline is the limit itself, longer
+     * than the default or not. */
+    int remote_default = 0;
+    if (timeout_ms == 0 && cpu->call_deadline_ns == 0) {
+        uint64_t target = kqvm_actor_registry_reply_target(cpu->actor_registry, correlation_id);
+        uint32_t remote_ms = (target & KQVM_ACTOR_REMOTE_BIT) != 0 ? kqvm_runtime_config_remote_timeout_ms() : 0;
+        if (remote_ms != 0) {
+            timeout_ms = remote_ms;
+            remote_default = 1;
+        }
+    }
     uint32_t own_ms = timeout_ms;
     timeout_ms = kqvm_cpu_call_limit_ms(cpu, timeout_ms);   /* the deadline of its chain of callers, at the latest */
     cpu->pending_wait_inherited = (uint8_t)(cpu->call_deadline_ns != 0 && timeout_ms != 0 && (own_ms == 0 || timeout_ms < own_ms));
+    if (!cpu->pending_wait_inherited && remote_default) cpu->pending_wait_inherited = 2;   /* the remote default set it */
     cpu->pending_wait_target = timeout_ms != 0 ? kqvm_actor_registry_reply_target(cpu->actor_registry, correlation_id) : 0;
     /* A cancelled call (its future's `cancel()`), or a wait inside a message that was cancelled
      * (its own token or one of its callers'): CancelledException here, no wait -- the call's

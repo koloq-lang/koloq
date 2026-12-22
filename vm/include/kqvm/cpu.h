@@ -371,6 +371,10 @@ typedef struct kqvm_cpu {
     /* Its own limit, before the deadline it runs under bounds it (0: none): which of the two set the
      * delay. */
     uint32_t post_own_ms;
+    /* Set while an `await ... within` is sent: `post_delay_ms` is then a limit the program wrote, which
+     * the message of a callee in this process gets as its deadline (kqvm.md 11); the default limit of
+     * a plain `await` stays the caller's own. */
+    uint8_t post_within;
     /* Set on the CPU a message from another node is read in: what it freezes again counts in the
      * region's remote share (kqvm_frozen_block_open_remote). */
     uint8_t frozen_remote;
@@ -383,6 +387,14 @@ typedef struct kqvm_cpu {
     /* The deadline of the message this CPU runs (kqvm_actor_message_t.deadline_ns; 0 for none): no
      * wait of its handling lasts past it (kqvm_cpu_call_limit_ms). */
     uint64_t call_deadline_ns;
+    /* The call id of the message this CPU runs (lang.actor.message_id, guide 88.9):
+     * `msg_call_id_state` 0 for none (outside a message, a signal, a lifecycle message), 1 not drawn
+     * yet (drawn when first read), 2 in `msg_call_id`. */
+    uint8_t msg_call_id[16];
+    uint8_t msg_call_id_state;
+    /* Its trace (call_context.h; malloc'd, NULL for none): the calls it sends carry it on, each under
+     * a span of its own. The program's own, outside any message, set by lang.actor.trace_begin. */
+    char* msg_trace;
     uint8_t pending_wait_dest_reg;
     uint8_t pending_wait_opcode;
     int has_pending_wait;
@@ -469,8 +481,8 @@ typedef struct kqvm_cpu {
      */
     int pending_wait_timed_out;
     uint32_t pending_wait_timeout_ms;
-    /* whether that limit is the deadline inherited from the chain of callers (an ActorTimeoutException
-     * says so) */
+    /* what set that limit, which an ActorTimeoutException says: 0 its own delay, 1 the deadline
+     * inherited from the chain of callers, 2 the remote default (a wait on another node's actor) */
     uint8_t pending_wait_inherited;
     /* and the actor (or proxy) the wait is on, which the exception names last in its chain */
     uint64_t pending_wait_target;

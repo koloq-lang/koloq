@@ -30,7 +30,8 @@ typedef enum {
     KQVM_FRAME_CANCEL = 5,
     KQVM_FRAME_REFUSAL = 6,
     KQVM_FRAME_CHUNK = 7,
-    KQVM_FRAME_CLOSE = 8
+    KQVM_FRAME_CLOSE = 8,
+    KQVM_FRAME_HEARTBEAT = 9     /* no content: the peer is alive, its control lane quiet */
 } kqvm_frame_kind_t;
 
 /* Why a message was refused on arrival (A.9 r. 31). */
@@ -103,7 +104,7 @@ kqvm_frame_status_t kqvm_frame_head(const uint8_t* buf, size_t len, uint32_t max
 
 typedef struct {
     uint8_t kind;               /* the values of mesh.CallerKind, 1 to 5 */
-    kqvm_frame_str_t package, signer, level, namespace_, node, actor, principal, user, user_namespace;
+    kqvm_frame_str_t package, application, signer, level, namespace_, node, actor, principal, user, user_namespace;
 } kqvm_frame_caller_t;
 
 typedef struct {
@@ -192,6 +193,7 @@ void kqvm_frame_write_not_here(kqvm_frame_buf_t* b, uint64_t frame, const char* 
 void kqvm_frame_write_cancel(kqvm_frame_buf_t* b, const char* call_id, size_t call_id_len);
 void kqvm_frame_write_refusal(kqvm_frame_buf_t* b, uint64_t frame, uint8_t reason, const char* text, size_t text_len);
 void kqvm_frame_write_close(kqvm_frame_buf_t* b);
+void kqvm_frame_write_heartbeat(kqvm_frame_buf_t* b);
 
 kqvm_frame_status_t kqvm_frame_read_ack(const uint8_t* body, size_t body_len, uint64_t* frame);
 kqvm_frame_status_t kqvm_frame_read_not_here(const uint8_t* body, size_t body_len, uint64_t* frame, kqvm_frame_str_t* node);

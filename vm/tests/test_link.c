@@ -8,7 +8,8 @@
  * connections shut), each loss told once; the data lane: frames given out whole and in the order
  * of their numbers, in chunks, acknowledged, refused past the largest message, a number twice or a
  * chunk out of its rank losing the link; frames posted, numbered, written whole or in chunks with
- * the small ones between, kept to their ACK, a full queue refusing at once.
+ * the small ones between, kept to their ACK, a full queue refusing at once; a HEARTBEAT written on
+ * a quiet control lane, a peer that beats kept open, a silent one lost.
  * Exit 0 = PASS.
  */
 #include <pthread.h>
@@ -633,6 +634,37 @@ static void test_going_out(void) {
     CHECK(post(h, "late", 4, NULL) == KQVM_LINK_POST_NOT_OPEN, "nothing posted once lost");
 }
 
+/* A peer silent past the delay loses its link; one that writes a HEARTBEAT keeps it; the link's
+ * own HEARTBEAT comes when its control lane is quiet. */
+static void test_liveness(void) {
+    printf("liveness: the heartbeat and a silent peer\n");
+    kqvm_link_set_heartbeat(100, 600);
+    pairs_t p;
+    uint64_t h = open_link(&p);
+    uint8_t b[64];
+    uint64_t t0 = pal_time_monotonic_ns();
+    size_t n = read_frame(p.control[1], b, sizeof b);
+    uint64_t waited_ms = (pal_time_monotonic_ns() - t0) / 1000000u;
+    CHECK(n == 5 && b[4] == KQVM_FRAME_HEARTBEAT, "a HEARTBEAT on the quiet control lane: %zu bytes, kind %u", n,
+          (unsigned)b[4]);
+    CHECK(waited_ms < 500, "within the heartbeat: %llu ms", (unsigned long long)waited_ms);
+    /* the peer's heartbeats keep the link open past the delay */
+    for (int i = 0; i < 10; i++) {
+        frame(p.control[1], KQVM_FRAME_HEARTBEAT, "");
+        usleep(100000);
+    }
+    CHECK(g_lost_count == 0 && kqvm_link_is_open(h), "open past the delay while the peer beats");
+    CHECK(g_frames == 0, "a HEARTBEAT is given to no handler: %d", g_frames);
+    /* then silent: lost */
+    char reason[KQVM_LINK_REASON_MAX];
+    CHECK(wait_for(&g_lost_count, 1), "a silent peer: lost");
+    CHECK(g_lost_status == KQVM_LINK_LOST, "lost, status %d", g_lost_status);
+    CHECK(kqvm_link_reason(h, reason, sizeof reason) && strcmp(reason, "the peer is silent for 600 ms") == 0, "why: %s",
+          reason);
+    pairs_close_peer(&p);
+    kqvm_link_set_heartbeat(0, 0);
+}
+
 int main(void) {
     pal_runtime_init();   /* SIGPIPE ignored, as in kqvm: a write to a closed peer fails */
     kqvm_link_set_node("node-a");
@@ -642,6 +674,7 @@ int main(void) {
     test_frames_and_losses();
     test_coming_in();
     test_going_out();
+    test_liveness();
     kqvm_link_shutdown();
     if (failures == 0) {
         printf("PASS\n");

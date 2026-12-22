@@ -9,7 +9,8 @@ the runtime.
 You already know how to program; you have never used Koloq. Each step teaches a few
 forms of the language and one tool of the toolchain, and ends on a package that builds and
 passes its tests. The state of `shop` at the end of each step is in [`shop/`](shop/), so
-you can start at any step.
+you can start at any step. Step 14 leaves `shop` for a small project of its own, in
+[`tally/`](tally/).
 
 ## How to read it
 
@@ -24,7 +25,7 @@ says so.
 
 **The short path**, steps 0 to 5, takes about two hours: enough to write, test, debug
 and document a program. The steps after it start from the state the one before left:
-read them in order, or pick one. The whole tutorial takes about five hours and twenty
+read them in order, or pick one. The whole tutorial takes about five hours and forty
 minutes.
 
 The [language guide](../guide/README.md) goes further on everything the tutorial shows:
@@ -51,4 +52,5 @@ each step ends with the chapters to read next.
 11. [Where does the time go](11-where-does-the-time-go.md) — reading your own program; `koloq profile`, `koloq prof` (20 min)
 12. [Share it](12-share-it.md) — dependencies, the manifest; `koloq add`, `koloq pack`, `kqapp` (25 min)
 13. [With a coding agent](13-with-a-coding-agent.md) — the skills for coding agents, `koloq-mcp` (10 min)
-14. [Where to go next](14-where-to-go-next.md) — the guide, the specification, the demonstrators (5 min)
+14. [Working in VS Code](14-working-in-vs-code.md) — a small project of its own, `tally`, created, built, run, tested, debugged and profiled in the editor (20 min)
+15. [Where to go next](15-where-to-go-next.md) — the guide, the specification, the demonstrators (5 min)

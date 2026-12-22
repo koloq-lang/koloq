@@ -612,7 +612,11 @@ they mean, and the VS Code extension reads the same file to complete and documen
      that writes only some of its `alone` tables gets those tables checked, and no other.
      `published-as = { table = "bus.actor", class = "class", kind = "kind" }` names
      the manifest's table that publishes a class under a kind, for `for` (rule 8); an array
-     table is read element by element.
+     table is read element by element. A program built from such a manifest carries its names:
+     `koloq build` gives kqc each element as `--bus-actor <name>:<kind>:<class>` (the name
+     being the key the table keeps `unique`), and kqc writes them into the program's `bus_data`
+     record, each with the actor interfaces its class implements (`doc/format/kqo.md` §5), which
+     `lang.vm.bus_names()` reads back.
      `codes = { unknown-table = "KAM-E001", unknown-key = "KAM-E002", common = "KAM-E121" }`
      gives the codes of the errors no table names: an unknown table, an unknown key, a
      common rule (`unique`). Without `codes`, those errors have none. A schema that gives
@@ -720,8 +724,8 @@ they mean, and the VS Code extension reads the same file to complete and documen
    the place from there (`factory`, `message and signal in expose.http`). Under a code, an
    unknown key reads `unknown key `kinds`; allowed: name, class, kind, …`. The messages:
    `unknown key 'delivry' in [messages] (mesh: delivery, dedup_window, …)`;
-   `unknown key 'limt' in [mailbox] (runtime: limit, when_full; mesh: monitor, …)` (a
-   warning without Actor Mesh, then `(runtime: limit, when_full)`);
+   `unknown key 'limt' in [mailbox] (runtime: limit, when_full, expired; mesh: monitor, …)` (a
+   warning without Actor Mesh, then `(runtime: limit, when_full, expired)`);
    `unknown table [mailbx] (runtime: did you mean [mailbox]?)`, `(not runtime's)`;
    `unknown table [durabilty] (mesh: did you mean [durability]?)`, or `(neither koloq's
    nor mesh's)`; `interval in [durability] is a duration ("15min"), not 15`;

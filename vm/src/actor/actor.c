@@ -170,6 +170,8 @@ void kqvm_actor_registry_destroy(kqvm_actor_registry_t* reg) {
         pal_free(actor->checkpoint);
         kqvm_call_context_release(actor->cpu.call_ctx);
         kqvm_cancel_token_release(actor->cpu.call_token);
+        free(actor->msg_caller);
+        free(actor->cpu.msg_trace);
         pal_free(actor->restart_times);
         for (uint32_t a = 0; actor->init_args != NULL && a < actor->init_arg_count; a++) {
             kqvm_value_transfer_drop(actor->init_args[a]);
@@ -266,6 +268,7 @@ void kqvm_actor_registry_destroy(kqvm_actor_registry_t* reg) {
     while (reg->proxies != NULL) {
         kqvm_actor_proxy_t* next = reg->proxies->next;
         free(reg->proxies->url);
+        free(reg->proxies->lost_detail);
         free(reg->proxies->contract);
         free(reg->proxies);
         reg->proxies = next;
@@ -325,6 +328,8 @@ kqvm_actor_t* kqvm_actor_spawn(kqvm_actor_registry_t* reg, const kqvm_rtti_table
     memset(actor, 0, sizeof(*actor));
     actor->epoch = 1;
     actor->msg_chain = NULL;
+    actor->msg_caller_sender = KQVM_ACTOR_NO_SENDER;
+    actor->msg_caller = NULL;
 
     if (!kqvm_mem_init_shared(&actor->mem, globals, heap_size, stack_size)) {
         pal_free(actor);
@@ -575,6 +580,8 @@ void kqvm_actor_destroy(kqvm_actor_registry_t* reg, kqvm_actor_t* actor) {
     kqvm_cancel_token_release(actor->cpu.call_token);
     pal_free(actor->restart_times);
     free(actor->msg_chain);
+    free(actor->msg_caller);
+    free(actor->cpu.msg_trace);
     for (uint32_t i = 0; actor->init_args != NULL && i < actor->init_arg_count; i++) {
         kqvm_value_transfer_drop(actor->init_args[i]);
     }
@@ -636,6 +643,7 @@ static kqvm_actor_message_t* kqvm_actor_message_new(uint64_t method_id, const kq
     msg->gone_mark = 0;
     msg->gone_actor = 0;
     msg->gone_reason = 0;
+    msg->gone_detail = NULL;
     msg->is_signal = 0;
     msg->signal_type = 0;
     msg->signal_rank = 0;
@@ -648,7 +656,15 @@ static kqvm_actor_message_t* kqvm_actor_message_new(uint64_t method_id, const kq
     msg->remote_link = 0;
     msg->remote_correlation = 0;
     msg->deadline_ns = 0;
+    msg->expire_ns = 0;
     msg->chain = NULL;
+    msg->caller = NULL;
+    msg->is_hook = 0;
+    msg->caller_given = 0;
+    memset(msg->call_id, 0, sizeof msg->call_id);
+    msg->has_call_id = 0;
+    msg->trace = NULL;
+    msg->context_given = 0;
     msg->next = NULL;
     return msg;
 }
@@ -719,18 +735,26 @@ int kqvm_actor_mailbox_post(kqvm_actor_t* actor, uint64_t method_id, const kqvm_
 int kqvm_actor_mailbox_post_remote_unscheduled(kqvm_actor_t* actor, uint64_t method_id, const kqvm_val_t* args,
                                               uint32_t arg_count, kqvm_actor_msg_kind_t kind, uint64_t link,
                                               uint64_t remote_correlation, uint64_t deadline_ns,
-                                              struct kqvm_cancel_token* token, char* chain) {
+                                              struct kqvm_cancel_token* token, char* chain, char* caller,
+                                              const uint8_t* call_id, char* trace) {
     kqvm_actor_message_t* msg = kqvm_actor_message_new(method_id, args, arg_count, KQVM_ACTOR_NO_SENDER, kind, 0, 0, 0);
     if (msg == NULL) {
         kqvm_cancel_token_release(token);
         free(chain);
+        free(caller);
+        free(trace);
         return 0;
     }
+    memcpy(msg->call_id, call_id, sizeof msg->call_id);
+    msg->has_call_id = 1;
+    msg->trace = trace;
     msg->remote_link = link;
     msg->remote_correlation = remote_correlation;
     msg->deadline_ns = deadline_ns;
+    msg->expire_ns = deadline_ns;
     msg->token = token;   /* the message owns it now: its destruction gives it back */
     msg->chain = chain;
+    msg->caller = caller;
     pal_mutex_lock(actor->mailbox_mutex);
     kqvm_actor_mailbox_append_locked(actor, msg);
     pal_mutex_unlock(actor->mailbox_mutex);
@@ -772,7 +796,7 @@ int kqvm_actor_mailbox_post_recorded(kqvm_actor_t* actor, uint64_t method_id, co
 }
 
 int kqvm_actor_mailbox_post_gone(kqvm_actor_t* actor, uint64_t method_id, uint64_t mark, uint64_t gone_actor,
-                                uint8_t reason) {
+                                uint8_t reason, const char* detail) {
     /* outside the mailbox's bound, never dropped for room; an application message, which
      * onBeforeMessage/onAfterMessage wrap (spec 11.6 rule 1) */
     kqvm_actor_message_t* msg = kqvm_actor_message_new(method_id, NULL, 0, KQVM_ACTOR_NO_SENDER, KQVM_ACTOR_MSG_CALL, 0, 0, 0);
@@ -782,6 +806,13 @@ int kqvm_actor_mailbox_post_gone(kqvm_actor_t* actor, uint64_t method_id, uint64
     msg->gone_mark = mark;
     msg->gone_actor = gone_actor;
     msg->gone_reason = reason;
+    if (detail != NULL && detail[0] != '\0') {
+        msg->gone_detail = strdup(detail);
+        if (msg->gone_detail == NULL) {
+            kqvm_actor_message_destroy(msg);
+            return 0;
+        }
+    }
     pal_mutex_lock(actor->mailbox_mutex);
     kqvm_actor_mailbox_append_locked(actor, msg);
     pal_mutex_unlock(actor->mailbox_mutex);
@@ -810,19 +841,22 @@ kqvm_mailbox_offer_t kqvm_actor_mailbox_offer(kqvm_actor_t* actor, uint64_t meth
                                             uint64_t correlation_id, uint64_t admit_token,
                                             kqvm_actor_message_t** out_dropped, const kqvm_actor_signal_t* signal,
                                             struct kqvm_call_context* ctx, struct kqvm_cancel_token* token,
-                                            uint64_t deadline_ns) {
+                                            uint64_t deadline_ns, uint64_t expire_ns, char* trace) {
     *out_dropped = NULL;
     kqvm_actor_message_t* msg = kqvm_actor_message_new(method_id, args, arg_count, sender_id, kind, correlation_id,
                                                      0, 0);
     if (msg == NULL) {
         kqvm_call_context_release(ctx);
         kqvm_cancel_token_release(token);
+        free(trace);
         return KQVM_MAILBOX_OFFER_FAILED;
     }
     msg->ctx = ctx;
     msg->token = token;
+    msg->trace = trace;
     msg->counted = 1;
     msg->deadline_ns = deadline_ns;
+    msg->expire_ns = expire_ns;
     if (signal != NULL) {
         msg->is_signal = 1;
         msg->signal_type = signal->type;
@@ -963,6 +997,9 @@ void kqvm_actor_message_destroy(kqvm_actor_message_t* msg) {
     }
     pal_free(msg->image_fields);
     free(msg->chain);
+    free(msg->caller);
+    free(msg->trace);
+    free(msg->gone_detail);
     kqvm_call_context_release(msg->ctx);
     kqvm_cancel_token_release(msg->token);
     pal_free(msg);
@@ -2402,6 +2439,7 @@ static kqvm_actor_proxy_t* kqvm_actor_proxy_find_locked(kqvm_actor_registry_t* r
 
 static void kqvm_actor_proxy_free(kqvm_actor_proxy_t* p) {
     free(p->url);
+    free(p->lost_detail);
     free(p->contract);
     free(p);
 }
@@ -2452,6 +2490,20 @@ int kqvm_actor_proxy_set_link(kqvm_actor_registry_t* reg, uint64_t id, uint64_t 
     }
     pal_mutex_unlock(reg->proxy_mutex);
     return p != NULL;
+}
+
+int kqvm_actor_proxy_lost_detail(kqvm_actor_registry_t* reg, uint64_t id, char* detail, size_t cap) {
+    if (reg == NULL || reg->proxy_mutex == NULL || (id & KQVM_ACTOR_REMOTE_BIT) == 0) {
+        return 0;
+    }
+    pal_mutex_lock(reg->proxy_mutex);
+    kqvm_actor_proxy_t* p = kqvm_actor_proxy_find_locked(reg, id);
+    int lost = p != NULL && p->lost_detail != NULL;
+    if (lost && detail != NULL && cap > 0) {
+        snprintf(detail, cap, "%s", p->lost_detail);
+    }
+    pal_mutex_unlock(reg->proxy_mutex);
+    return lost;
 }
 
 int kqvm_actor_proxy_route(kqvm_actor_registry_t* reg, uint64_t id, uint64_t* link, char* url, char* contract, size_t cap,

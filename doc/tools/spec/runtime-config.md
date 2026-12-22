@@ -79,6 +79,7 @@ same messages. *(tested by the `descriptor_values`, `restart_policy` and
 | `[restart]` | `max_delay` | a duration, `0s` to the longest | `"0s"` (no cap) | the largest delay |
 | `[mailbox]` | `limit` | integer, 1 to 2^31−1 | none (no bound) | the messages of methods that may wait in the mailbox of an actor of the class; the lifecycle messages never count. The administration can set it at load in place of the descriptor's, before the class's first spawn (system call `0x22E`, asm guide 20.6) *(tested by `mailbox_reject`, `mailbox_drop_oldest`, `mailbox_wait`, `37_mailbox_counters`)* |
 | `[mailbox]` | `when_full` | `"reject"`, `"wait"`, `"drop-oldest"` | `"reject"` | what a message meets when the mailbox is full (guide 44.1): refused, its sender waiting for room within its call time limit, or replacing the oldest waiting message. `"spill"` is not a value of this version |
+| `[mailbox]` | `expired` | `"run"`, `"drop"` | `"run"` | a call of this process whose caller's deadline (`await ... within`) passed before it began: run with no time left, or dropped and counted (`lang.actor` `ActorInfo.expired()`; guide 44.1). A call under its chain's deadline, or from another node, is dropped under either; a call without a reply has no deadline *(tested by `mailbox_expired`, `descriptor_wrong_21_mailbox_expired`)* |
 | `[stream]` | `credits` | integer, 1 to 2^31−1 | 16 | the values a stream of a method of the class may hold for its reader (kqvm.md section 13) *(tested by `41_streams`)* |
 | `[stream]` | `when_full` | `"wait"`, `"drop-oldest"` | `"wait"` | what a `yield` meets past the credits: the method waits for room, or the oldest value is dropped |
 
@@ -123,7 +124,8 @@ Read once, when the program starts:
 2. else from `runtime/<program>/runtime.toml` beside the program's `.kqx`, `<program>`
    being its file name without the extension (`app.kqx` reads
    `runtime/app/runtime.toml`), if it exists;
-3. else every default applies: one worker per core in each pool, no time limit on `await`.
+3. else every default applies: one worker per core in each pool, no time limit on `await` but
+   for an actor of another node (30 s, language 11.8.6).
 
 The current directory is never searched.
 
@@ -132,12 +134,18 @@ The current directory is never searched.
 | Section | Key | Value | Meaning |
 |---|---|---|---|
 | `[runtime]` | `call_wait_timeout` | a duration, `1ms` to the longest (§2.3) | how long an `await` waits for its reply (language 11.8.2) |
+| `[runtime]` | `remote_timeout` | a duration, `1ms` to the longest (§2.3); `30s` when not given | how long an `await` of an actor of another node waits when nothing else bounds it (language 11.8.6); `kqvm --remote-timeout` takes priority |
+| `[membership]` | `heartbeat` | a duration, `1ms` to the longest (§2.3); `1s` when not given | a link whose control lane carried nothing for this long carries a `HEARTBEAT` (frames.md) |
+| `[membership]` | `retired_after` | a duration, `1ms` to the longest (§2.3), longer than `heartbeat` when both are given; `30s` when not given | a peer silent this long loses its link; a node whose link is lost, and to which no link opens again this long, is declared lost: the watches of its actors are told `gone`, `LOST` (language 11.12) |
 | `[runtime.pools.<name>]` | `threads` | integer, 1 to 2^31−1 | the number of workers of the pool `<name>` |
 | `[runtime.pools.<name>]` | `type` | string | descriptive only |
 
 1. `<name>` is a bare key of 1 to 64 letters, digits, `_` or `-`; at most 32 pools. The
    default pool is named `actors`; `kqvm --workers <n>` takes priority over its `threads`.
 2. Under the debugger, no time limit applies.
+3. One of the two `[membership]` keys alone moves the default of the other, so that a quiet link
+   carries two heartbeats before its peer is silent: `heartbeat` is half of `retired_after` when that
+   is shorter than `2s`, and `retired_after` twice `heartbeat` when that is longer than `15s`.
 
 ### 3.3 Errors
 
@@ -147,4 +155,6 @@ with status 1, when the file cannot be read, or has a line of another form (§1)
 unknown section (`unknown section …`), a key outside any section, an unknown key
 (`unknown key '<k>' in [<section>]`), a value that is not a positive integer
 (`<k> must be a positive integer: …`) or not a string (`type must be a string: …`), or
-more than 32 pools. Every message names the file and the line.
+more than 32 pools; and when `retired_after` is not longer than `heartbeat`, both written
+(`[membership] retired_after must be longer than heartbeat`, naming the file alone). Every other
+message names the file and the line.

@@ -7,7 +7,7 @@ its UTF-8 bytes; a `hash` is 16 bytes.
 ## A link: two lanes
 
 A link has two connections, two **lanes**: the **control** lane (1) carries the handshake, `ACK`,
-`NOT-HERE`, `CANCEL`, `REFUSAL` and `CLOSE`; the **data** lane (2) carries `MESSAGE`, `REPLY` and
+`NOT-HERE`, `CANCEL`, `REFUSAL`, `CLOSE` and `HEARTBEAT`; the **data** lane (2) carries `MESSAGE`, `REPLY` and
 `CHUNK`. Each connection opens with a **handshake**, in each direction:
 
 | field | type | |
@@ -28,21 +28,23 @@ does not know is skipped by its length.
 | kind | name | lane | content |
 |---|---|---|---|
 | 1 | `MESSAGE` | data | see below |
-| 2 | `REPLY` | data | frame `u64`, correlation `u64`, call id `str`, outcome `u8` (0 a value, 1 an exception: its class `str` and text `str`), then the value's length `u32` and its bytes (a value of length 0: the method has no result) |
+| 2 | `REPLY` | data | frame `u64`, correlation `u64`, call id `str` (the `MESSAGE`'s), outcome `u8` (0 a value, 1 an exception: its class `str` and text `str`), then the value's length `u32` and its bytes (a value of length 0: the method has no result) |
 | 3 | `ACK` | control | the highest data frame delivered in order, `u64`; cumulative |
 | 4 | `NOT-HERE` | control | frame `u64`, the node that has the actor `str` (empty when unknown) |
 | 5 | `CANCEL` | control | the call id `str` |
 | 6 | `REFUSAL` | control | frame `u64`, reason `u8` (1 the right, 2 expired, 3 mailbox full, 4 unknown method, 5 too large, 6 unreadable, 7 stale, 8 a frozen value without room), text `str` |
 | 7 | `CHUNK` | data | the whole frame's number `u64`, rank `u32`, last `u8`, on rank 0 the whole frame's kind `u8`, then at most 64 KiB of its content |
 | 8 | `CLOSE` | control | nothing |
+| 9 | `HEARTBEAT` | control | nothing: the writer is alive (see below) |
 
 **`MESSAGE`**, in this order: frame `u64`; target URL `str`, its epoch `u64`; sender URL `str`
 (empty without an identity), its epoch `u64`, its sequence `u64`; the method by three names --
 the declaring type's canonical name `str`, the method's name `str`, its signature's hash (16
 bytes); the call's kind `u8` (1 without a reply, 2 `await`, 3 `async`); correlation `u64` (0
 exactly when there is no reply); the delay left in milliseconds `u64`, a duration; the wait
-chain, `u16` then as many URLs; the caller (its kind `u8`, 1 to 5, then nine `str`, as an image's
-message); the call id `str`; the call context (cancelled `u8`, its values `u8`, 8 at most, each
+chain, `u16` then as many URLs; the caller (its kind `u8`, 1 to 5, then ten `str`: package,
+application, signer, level, namespace, node, actor, principal, user, user namespace); the call id `str`, 32 lowercase
+hexadecimal digits, never empty; the call context (cancelled `u8`, its values `u8`, 8 at most, each
 a key and a value of 256 bytes at most); `traceparent`, `tracestate`; the call's age in
 milliseconds `u64`; the arguments' count `u32` (32 at most), their bytes' length `u32` and their
 bytes -- the records they reach (a count, then each record), then each argument's shape and value,
@@ -52,14 +54,25 @@ A field a later minor version adds comes after them, and an older reader skips i
 
 **The delay, the call id and `CANCEL`.** An `await` writes as its delay its own limit (`within`,
 else `call_wait_timeout`), and never more than what is left of the deadline its handling runs
-under; an `async` writes what is left of that deadline; 0 is no delay. An `await` or an `async`
-writes the call id `<node>#<correlation>`, unique among the calls of the node that sends it. The
-node that receives the call counts its deadline from its arrival, on its own clock. When the
+under; an `async` writes what is left of that deadline; 0 is no delay. Every call writes its call
+id: 128 bits drawn from the system's secure generator when its `MESSAGE` is written, as 32
+lowercase hexadecimal digits -- a call without a reply too; a `MESSAGE` sent again after a
+`NOT-HERE` keeps it, its `REPLY` writes it again. A `MESSAGE` whose call id is anything else is
+refused with reason 6. Nodes of earlier builds wrote `<node>#<n>` (an empty id without a reply):
+a node of this build refuses all their calls, though the link opens (the protocol stays 1.0), so
+every node of a mesh is updated together. The node that receives the call counts its deadline from its arrival, on its own clock. When the
 caller gives up (its delay ends, its future is cancelled), it sends a `CANCEL` of that call id:
 the message is not run if it still waits, and its handling sees the cancellation at its next
 `await` if it runs. A `CANCEL` that comes before its `MESSAGE` is kept 60 s, 1024 at most, and
 that message does not run. A message whose deadline has passed before it runs is dropped and
 counted (`kqvm_remote_expired_dropped`).
+
+**The trace.** `traceparent` and `tracestate` are W3C Trace Context's, written empty for a call
+outside any trace. A call sent while a trace is current -- the one its handling's message came
+with, or the one the program took (`lang.actor.trace_begin`) -- writes that trace's id and flags
+under a parent id drawn anew, and its `tracestate` as it is. A `traceparent` other than version 00
+with a trace id and a parent id not all zeros is read as no trace, never refused; a `tracestate`
+over 512 bytes or with a byte outside the printable ASCII is dropped.
 
 **The wait chain.** An `await` writes its wait chain, and an `async` writes none. The chain
 holds, for each actor that waits on the sender, directly or through others, the chain its
@@ -98,12 +111,31 @@ version's addition: a reader of an earlier one refuses the `REFUSAL` as malforme
 waits for its delay. A `REPLY` whose frozen value finds no room on the caller's node raises the same
 there.
 
+**The caller.** A `MESSAGE` writes who sends it: the program (2) or the actor (1) by its URL when
+it is bound, the package and the namespace the program gave (`net.link.identity`), this node; the
+other strings empty -- `application` is empty while no application is deployed. The node that reads
+it refuses a caller whose node is not the link's peer (reason 1), and one whose strings hold a
+U+001F or a NUL (reason 6). It keeps the rest for `lang.actor.call_origin` as the sender declared
+it -- its kind, package, application, namespace and actor, which it cannot check --, but its
+`principal` is the user the link proved, never what the sender wrote: on a link over local sockets
+the user of the system the peer runs as (its number on POSIX, its SID on Windows), empty under TLS,
+where the certificate proves the node and no user.
+
 **A failure without a writing.** An exception whose object has no writing comes back by its class
 and its text. This program then raises that class when it has it and the class descends from
 `Exception`, and `RemoteFailureException` otherwise.
 
 A frame longer than 64 KiB on the data lane goes as `CHUNK`s, interleaved with the other
 frames, so that a large message does not hold the small ones behind it.
+
+**`HEARTBEAT` and a silent peer.** A node writes a `HEARTBEAT` on the control lane when it wrote
+nothing there for `[membership] heartbeat` (1 s by default, runtime-config.md section 3.2), and the
+link is lost when the peer wrote nothing on the control lane for `[membership] retired_after` (30 s
+by default): its reason is "the peer is silent for 30 s". The data lane is not watched: a large
+frame behind a slow reader is not a silence. `HEARTBEAT` is a minor version's addition: a reader of
+an earlier one skips it as a kind it does not know, and never loses a link to silence.
+
+*(the `HEARTBEAT` written on a quiet control lane, a peer that beats kept, a silent one lost: `test_link`)*
 
 *(the delay, the call id and `CANCEL` tested by `test_vm_remote` and `net.link/remote_actor`; the wait chain and a cycle across two nodes by `net.link/remote_actor`)*
 

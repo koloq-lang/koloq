@@ -81,6 +81,12 @@ typedef struct kqvm_program {
     /* The heap whose memory could not be reserved when the load fails with
      * KQVM_LOAD_ERR_OUT_OF_MEMORY there, for the message that names it; 0 otherwise. */
     size_t refused_heap;
+    /* What `lang.vm` gives of the program's metadata (doc/format/kqx.md section 10), owned here:
+     * `name\nversion` of its package, and the names it declares on the bus, a line
+     * `name\tkind\tcontract,...` each; "" when the section has none. `prog.package` and
+     * `prog.bus_names` point at them. */
+    char* package_text;
+    char* bus_text;
 } kqvm_program_t;
 
 /* Binds the imports of a loaded executable: each symbol resolved among the

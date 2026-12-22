@@ -61,6 +61,8 @@ static void fill_message(kqvm_frame_message_t* m, const uint8_t* args, size_t ar
     m->origin_ms = 2000;
     m->caller.kind = 1;
     m->caller.package = S("shop");
+    m->caller.application = S("acme/store");
+    m->caller.signer = S("acme");
     m->caller.node = S("node-a");
     m->caller.actor = S("cnx://prod.acme.example/shop/till/1");
     m->call_id = S("c-123");
@@ -237,8 +239,9 @@ int main(void) {
           g.sequence == 42 && same(g.type, "shop_Cart") && same(g.method, "add") && g.signature[15] == 0xAF &&
           g.call_kind == 2 && g.correlation == 1001 && g.delay_ms == 2500, "message head the same");
     CHECK(g.chain_count == 2 && same(g.chain[1], "cnx://prod.acme.example/shop/desk/2"), "the chain");
-    CHECK(g.caller.kind == 1 && same(g.caller.package, "shop") && same(g.caller.node, "node-a") && g.caller.user.len == 0,
-          "the caller");
+    CHECK(g.caller.kind == 1 && same(g.caller.package, "shop") && same(g.caller.application, "acme/store") &&
+              same(g.caller.signer, "acme") && same(g.caller.node, "node-a") && g.caller.user.len == 0,
+          "the caller, its application after its package");
     CHECK(same(g.call_id, "c-123") && g.cancelled == 0 && g.value_count == 1 && same(g.keys[0], "tenant") &&
           same(g.values[0], "acme") && g.traceparent.len == 55 && g.tracestate.len == 0 && g.age_ms == 15, "context, trace, age");
     CHECK(g.arg_count == 2 && g.args_len == sizeof args && memcmp(g.args, args, sizeof args) == 0, "the arguments");

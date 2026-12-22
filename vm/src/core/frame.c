@@ -180,6 +180,7 @@ int kqvm_frame_lane(uint8_t kind) {
     case KQVM_FRAME_CANCEL:
     case KQVM_FRAME_REFUSAL:
     case KQVM_FRAME_CLOSE:
+    case KQVM_FRAME_HEARTBEAT:
         return KQVM_LANE_CONTROL;
     default:
         return 0;
@@ -232,6 +233,7 @@ void kqvm_frame_write_message(kqvm_frame_buf_t* b, const kqvm_frame_message_t* m
     const kqvm_frame_caller_t* c = &m->caller;
     put_u8(b, c->kind);
     put_fstr(b, c->package);
+    put_fstr(b, c->application);
     put_fstr(b, c->signer);
     put_fstr(b, c->level);
     put_fstr(b, c->namespace_);
@@ -287,6 +289,7 @@ kqvm_frame_status_t kqvm_frame_read_message(const uint8_t* body, size_t body_len
     kqvm_frame_caller_t* c = &m->caller;
     c->kind = (uint8_t)get_le(&r, 1);
     c->package = get_str(&r);
+    c->application = get_str(&r);
     c->signer = get_str(&r);
     c->level = get_str(&r);
     c->namespace_ = get_str(&r);
@@ -464,6 +467,11 @@ void kqvm_frame_write_refusal(kqvm_frame_buf_t* b, uint64_t frame, uint8_t reaso
 
 void kqvm_frame_write_close(kqvm_frame_buf_t* b) {
     size_t at = frame_begin(b, KQVM_FRAME_CLOSE);
+    frame_end(b, at);
+}
+
+void kqvm_frame_write_heartbeat(kqvm_frame_buf_t* b) {
+    size_t at = frame_begin(b, KQVM_FRAME_HEARTBEAT);
     frame_end(b, at);
 }
 

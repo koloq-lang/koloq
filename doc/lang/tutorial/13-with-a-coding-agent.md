@@ -53,4 +53,4 @@ checks it with `koloq-mcp`, and runs `koloq test` before saying it is done.
 
 **Read next**: [the `koloq-mcp` appendix](../guide/appendix-k-koloq-mcp.md), the `koloq skills`
 command in [the `koloq` appendix](../guide/appendix-g-koloq.md#maintenance-and-diagnostics).
-Next step: [14. Where to go next](14-where-to-go-next.md).
+Next step: [14. Working in VS Code](14-working-in-vs-code.md).

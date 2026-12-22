@@ -22,6 +22,8 @@
 #define KQVM_LINK_PAIR_TIMEOUT_MS 10000u                    /* a handshake not done by then: refused */
 #define KQVM_LINK_NODE_MAX 255u                             /* the longest node identity */
 #define KQVM_LINK_REASON_MAX 256u
+#define KQVM_LINK_USER_MAX 255u                             /* the longest user of the system a link proves (a SID's text, 184 at most) */
+#define KQVM_LINK_NAME_MAX 255u                             /* the longest package or namespace of a caller */
 
 /* One lane's connection: a socket, and the TLS session over it (NULL for none). */
 typedef struct {
@@ -79,6 +81,28 @@ typedef void (*kqvm_link_lost_fn)(uint64_t link, int status, void* arg);
 void kqvm_link_set_node(const char* node);
 const char* kqvm_link_node(void);
 
+/* What kqvm_link_participate says. */
+enum {
+    KQVM_LINK_PARTICIPATE_OK = 0,
+    KQVM_LINK_PARTICIPATE_AGAIN = 1,       /* the program is a participant already */
+    KQVM_LINK_PARTICIPATE_OTHER_NAME = 2,  /* `kqvm --node` gave it another identity */
+    KQVM_LINK_PARTICIPATE_INVALID = 3      /* the name is empty, holds U+001F or is longer than KQVM_LINK_NODE_MAX */
+};
+/* Makes of this program a participant (`net.link.participate`): it holds links under the identity
+ * `name` as a node does, without `kqvm --host`. Once: a second call is refused, and so is a name
+ * other than the one `kqvm --node` gave. Safe from any thread. */
+int kqvm_link_participate(const char* name);
+/* Whether this program is a participant. */
+int kqvm_link_is_participant(void);
+
+/* What this program writes as the package and the namespace of its messages' caller
+ * (`net.link.identity`): once, KQVM_LINK_PARTICIPATE_OK, else _AGAIN for a second call, _INVALID for
+ * a part longer than KQVM_LINK_NAME_MAX or holding U+001F. Safe from any thread. */
+int kqvm_link_set_identity(const char* package, const char* namespace_);
+/* What it gave; "" before. */
+const char* kqvm_link_package(void);
+const char* kqvm_link_namespace(void);
+
 /* The handshake on both lanes with the node `peer`, then the link held: its handle, or 0 with why
  * in `reason` (`cap` bytes) and *status. The connections are the link's from this call on, even
  * when it is refused (then closed). Blocks for the handshake, KQVM_LINK_PAIR_TIMEOUT_MS at most. */
@@ -110,7 +134,10 @@ int kqvm_link_status(uint64_t link);
 /* Whether the link is open; its peer's identity copied into `peer` (`cap` bytes). */
 int kqvm_link_is_open(uint64_t link);
 int kqvm_link_peer(uint64_t link, char* peer, size_t cap);
-/* The open link to the node `peer` (the latest when there are several); 0 for none. */
+/* The user of the system the link proved its peer runs as, copied into `user` (`cap` bytes): a local
+ * link's; "" under TLS, where the certificate proves the node and no user. 0 for an unknown link. */
+int kqvm_link_peer_user(uint64_t link, char* user, size_t cap);
+/* The open link to the node `peer` (the latest open one when there are several); 0 for none. */
 uint64_t kqvm_link_to(const char* peer);
 /* Why it was lost ("" while it is open). */
 int kqvm_link_reason(uint64_t link, char* reason, size_t cap);
@@ -151,6 +178,12 @@ int kqvm_link_post(uint64_t link, uint8_t* frame, size_t len, uint64_t* number);
 /* The bound of the queues of the links opened after it (KQVM_LINK_QUEUE_DEFAULT until set). */
 void kqvm_link_set_queue_limit(size_t bytes);
 
+/* The liveness of the links: a HEARTBEAT is written on the control lane when nothing was written
+ * there for `heartbeat_ms`, and a link whose control lane read nothing for `silent_ms` is lost --
+ * "the peer is silent for ...". 0 and 0, the default: neither (the VM sets them from runtime.toml,
+ * [membership] heartbeat and retired_after). Read by each link's control reader as it waits. */
+void kqvm_link_set_heartbeat(uint32_t heartbeat_ms, uint32_t silent_ms);
+
 /* What the link's queue holds: its bytes and its frames, written or not, not yet acknowledged. */
 int kqvm_link_queued(uint64_t link, size_t* bytes, size_t* frames);
 
@@ -159,5 +192,19 @@ void kqvm_link_close(uint64_t link);
 
 /* Every link closed and its threads joined: at the end of the process. */
 void kqvm_link_shutdown(void);
+
+/* What the links of this process did since it started (lang.vm.metrics): the MESSAGEs and REPLYs
+ * queued on a data lane, and those given out whole to the frame handler; the REFUSALs written,
+ * by their reason (`refused[r - 1]` for KQVM_REFUSED_RIGHT .. KQVM_REFUSED_FROZEN_FULL); the links
+ * held (both handshakes done) and those lost or closed, each once. */
+typedef struct {
+    uint64_t sent;
+    uint64_t received;
+    uint64_t refused[KQVM_REFUSED_FROZEN_FULL];
+    uint64_t opened;
+    uint64_t lost;
+} kqvm_link_counts_t;
+
+void kqvm_link_counts(kqvm_link_counts_t* out);
 
 #endif

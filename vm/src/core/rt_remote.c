@@ -28,6 +28,7 @@
 #define KQVM_REMOTE_NAME_MAX 512u
 #define KQVM_REMOTE_CALLER_ACTOR 1u     /* mesh.CallerKind */
 #define KQVM_REMOTE_CALLER_PROGRAM 2u
+#define KQVM_REMOTE_CALLER_RUNTIME 5u
 
 /* An actor of this node known by its identity. */
 typedef struct kqvm_remote_binding {
@@ -57,6 +58,7 @@ typedef struct kqvm_remote_call {
     uint8_t* bytes;              /* its MESSAGE as written, sent again after a NOT-HERE (malloc'd) */
     size_t len;
     uint8_t redirects;           /* how many NOT-HEREs moved it already */
+    char call_id[KQVM_CALL_ID_HEX + 1];   /* its call id, which its CANCEL names */
     struct kqvm_remote_call* next;
 } kqvm_remote_call_t;
 
@@ -103,9 +105,15 @@ static uint64_t g_expired = 0;
 static kqvm_remote_cancel_t* g_cancels = NULL;
 static uint32_t g_early_cancels = 0;
 static uint32_t g_chained = 0;   /* the actors whose message from another node came with a chain */
+static pal_mutex_t* g_member_mutex = NULL;   /* the absent nodes (Nodes declared lost, below) */
+static pal_cond_t* g_member_cond = NULL;     /* a node absent, or the end */
+static pal_thread_t* g_member_thread = NULL;
+static struct kqvm_remote_absent* g_absent = NULL;
+static int g_member_stop = 0;
 
 static void remote_on_frame(uint64_t link, int lane, uint8_t kind, const uint8_t* body, size_t len, void* arg);
 static void remote_on_lost(uint64_t link, int status, void* arg);
+static void member_absent(const char* node, const char* cause);
 static void write_control(uint64_t link, kqvm_frame_buf_t* b);
 
 void kqvm_remote_start(kqvm_cpu_t* cpu) {
@@ -117,6 +125,8 @@ void kqvm_remote_start(kqvm_cpu_t* cpu) {
     g_globals = cpu->mem->globals;
     kqvm_link_set_frame_handler(remote_on_frame, NULL);
     kqvm_link_set_lost_handler(remote_on_lost, NULL);
+    g_member_mutex = pal_mutex_create();
+    g_member_cond = pal_cond_create();
 }
 
 uint64_t kqvm_remote_late_dropped(void) {
@@ -359,6 +369,13 @@ uint64_t kqvm_remote_bound(const char* url) {
     return local;
 }
 
+uint64_t kqvm_remote_link_after(uint64_t lost) {
+    char peer[KQVM_LINK_NODE_MAX + 1];
+    if (lost == 0 || !kqvm_link_peer(lost, peer, sizeof peer)) return 0;
+    uint64_t to = kqvm_link_to(peer);
+    return to != lost ? to : 0;
+}
+
 uint64_t kqvm_remote_reference(kqvm_actor_registry_t* reg, uint64_t link, const char* url, uint64_t epoch,
                               const char* contract) {
     if (reg == NULL) reg = g_reg;   /* read on a link's thread, for the program it runs */
@@ -367,10 +384,11 @@ uint64_t kqvm_remote_reference(kqvm_actor_registry_t* reg, uint64_t link, const 
     if (local != KQVM_ACTOR_NIL) return local;   /* the actor is on this node: itself */
     uint64_t proxy = kqvm_actor_proxy_open(reg, url, epoch, contract);
     if (proxy != 0 && link != 0) {
-        /* a proxy already open keeps its link; a new one goes by the link the reference came by */
+        /* a proxy already open keeps its link while it is open; a new one, or one whose link was
+         * lost, goes by the link the reference came by */
         uint64_t had = 0, had_epoch = 0;
         char u[8], c[8];
-        if (kqvm_actor_proxy_route(reg, proxy, &had, u, c, sizeof u, &had_epoch) && had == 0) {
+        if (kqvm_actor_proxy_route(reg, proxy, &had, u, c, sizeof u, &had_epoch) && (had == 0 || !kqvm_link_is_open(had))) {
             kqvm_actor_proxy_set_link(reg, proxy, link);
         }
     }
@@ -622,6 +640,8 @@ static void remote_on_lost(uint64_t link, int status, void* arg) {
     if (g_mutex == NULL) return;
     char reason[KQVM_LINK_REASON_MAX];
     if (!kqvm_link_reason(link, reason, sizeof reason)) reason[0] = '\0';
+    char peer[KQVM_LINK_NODE_MAX + 1];
+    if (kqvm_link_peer(link, peer, sizeof peer)) member_absent(peer, reason);   /* its node absent from now on */
     pal_mutex_lock(g_mutex);
     cancels_purge_locked(kqvm_clock_monotonic_ns(), link);   /* their callers are gone with the link */
     pal_mutex_unlock(g_mutex);
@@ -639,6 +659,162 @@ static void remote_on_lost(uint64_t link, int status, void* arg) {
         if (c == NULL) break;
         call_fail(c, "root_ActorUnreachableException", "the link to the actor's node was lost", reason);
     }
+}
+
+/* ---- Nodes declared lost (Actor Mesh 4.7) ------------------------------------------------------ */
+
+/* A node whose link was lost, not declared yet: declared lost at `until_ns` unless a link to it is
+ * open by then. Under g_member_mutex. */
+typedef struct kqvm_remote_absent {
+    char* node;
+    char* cause;                 /* why its link was lost */
+    uint64_t until_ns;           /* on pal_time_monotonic_ns */
+    struct kqvm_remote_absent* next;
+} kqvm_remote_absent_t;
+
+/* "4 s", or "300 ms": how a delay of the membership is said. */
+static void member_span(uint32_t ms, char* out, size_t cap) {
+    if (ms % 1000u == 0) {
+        snprintf(out, cap, "%u s", (unsigned)(ms / 1000u));
+    } else {
+        snprintf(out, cap, "%u ms", (unsigned)ms);
+    }
+}
+
+/* The node declared lost with `cause`: its proxies' watches told. */
+static void member_declare(const char* node, const char* cause) {
+    if (g_reg == NULL) return;
+    size_t cap = strlen(node) + strlen(cause) + 32u;
+    char* detail = (char*)malloc(cap);
+    if (detail == NULL) return;
+    snprintf(detail, cap, "node '%s' lost: %s", node, cause);
+    (void)kqvm_actor_node_lost(g_reg, node, detail);
+    free(detail);
+}
+
+static void absent_free(kqvm_remote_absent_t* a) {
+    free(a->node);
+    free(a->cause);
+    free(a);
+}
+
+/* Under g_member_mutex: the entry of `node` taken out; NULL for none. */
+static kqvm_remote_absent_t* absent_take_locked(const char* node) {
+    for (kqvm_remote_absent_t** at = &g_absent; *at != NULL; at = &(*at)->next) {
+        if (strcmp((*at)->node, node) == 0) {
+            kqvm_remote_absent_t* a = *at;
+            *at = a->next;
+            return a;
+        }
+    }
+    return NULL;
+}
+
+/* The membership's thread: each absent node, at its time, declared lost or forgotten. */
+static void member_run(void* arg) {
+    (void)arg;
+    pal_mutex_lock(g_member_mutex);
+    while (!g_member_stop) {
+        uint64_t now = pal_time_monotonic_ns();
+        kqvm_remote_absent_t* due = NULL;
+        uint64_t next = 0;
+        for (kqvm_remote_absent_t** at = &g_absent; *at != NULL;) {
+            kqvm_remote_absent_t* a = *at;
+            if (a->until_ns <= now) {
+                *at = a->next;
+                a->next = due;
+                due = a;
+            } else {
+                if (next == 0 || a->until_ns < next) next = a->until_ns;
+                at = &a->next;
+            }
+        }
+        if (due != NULL) {
+            pal_mutex_unlock(g_member_mutex);
+            while (due != NULL) {
+                kqvm_remote_absent_t* a = due;
+                due = a->next;
+                if (kqvm_link_to(a->node) == 0) {
+                    /* no link to it came back in time */
+                    char span[32];
+                    member_span(kqvm_runtime_config_retired_after_ms(), span, sizeof span);
+                    size_t cap = strlen(a->cause) + 64u;
+                    char* cause = (char*)malloc(cap);
+                    if (cause != NULL) {
+                        snprintf(cause, cap, "%s; no new link within %s", a->cause, span);
+                        member_declare(a->node, cause);
+                        free(cause);
+                    }
+                }
+                absent_free(a);
+            }
+            pal_mutex_lock(g_member_mutex);
+            continue;
+        }
+        if (next == 0) {
+            pal_cond_wait(g_member_cond, g_member_mutex);
+        } else {
+            (void)pal_cond_timedwait(g_member_cond, g_member_mutex, next);
+        }
+    }
+    pal_mutex_unlock(g_member_mutex);
+}
+
+/* The link to `node` lost, `cause` why: the node absent from now on, declared lost after
+ * retired_after unless a link to it opens meanwhile. A later loss puts its time off. */
+static void member_absent(const char* node, const char* cause) {
+    if (g_member_mutex == NULL || node == NULL || node[0] == '\0') return;
+    kqvm_remote_absent_t* a = (kqvm_remote_absent_t*)calloc(1, sizeof *a);
+    if (a != NULL) {
+        a->node = strdup(node);
+        a->cause = strdup(cause != NULL && cause[0] != '\0' ? cause : "its link was lost");
+    }
+    if (a == NULL || a->node == NULL || a->cause == NULL) {
+        if (a != NULL) absent_free(a);
+        return;
+    }
+    a->until_ns = pal_time_monotonic_ns() + (uint64_t)kqvm_runtime_config_retired_after_ms() * 1000000u;
+    pal_mutex_lock(g_member_mutex);
+    if (g_member_stop) {
+        pal_mutex_unlock(g_member_mutex);
+        absent_free(a);
+        return;
+    }
+    kqvm_remote_absent_t* old = absent_take_locked(node);
+    a->next = g_absent;
+    g_absent = a;
+    if (g_member_thread == NULL) g_member_thread = pal_thread_create(member_run, NULL);
+    pal_cond_broadcast(g_member_cond);
+    pal_mutex_unlock(g_member_mutex);
+    if (old != NULL) absent_free(old);
+}
+
+int kqvm_remote_declare_lost(const char* node, const char* cause) {
+    if (g_member_mutex == NULL || node == NULL || node[0] == '\0') return 0;
+    pal_mutex_lock(g_member_mutex);
+    kqvm_remote_absent_t* old = absent_take_locked(node);
+    pal_mutex_unlock(g_member_mutex);
+    if (old != NULL) absent_free(old);
+    member_declare(node, cause != NULL ? cause : "");
+    return 1;
+}
+
+void kqvm_remote_stop(void) {
+    if (g_member_mutex == NULL) return;
+    pal_mutex_lock(g_member_mutex);
+    g_member_stop = 1;
+    pal_thread_t* t = g_member_thread;
+    g_member_thread = NULL;
+    pal_cond_broadcast(g_member_cond);
+    pal_mutex_unlock(g_member_mutex);
+    if (t != NULL) pal_thread_join(t);
+    pal_mutex_lock(g_member_mutex);
+    while (g_absent != NULL) {
+        kqvm_remote_absent_t* a = g_absent;
+        g_absent = a->next;
+        absent_free(a);
+    }
+    pal_mutex_unlock(g_member_mutex);
 }
 
 
@@ -809,7 +985,7 @@ char* kqvm_remote_timeout_describe(kqvm_cpu_t* cpu, uint64_t target, uint32_t li
     char target_name[KQVM_REMOTE_URL_MAX] = "";
     if (target != 0) chain_name(reg, cpu->rtti, target, target_name, sizeof target_name);
     uint64_t origin_ms = limit_ms;
-    if (inherited) {
+    if (inherited == 1) {
         origin_ms = chain_origin(buf, origin, origin_cap);
     } else {
         chain_name(reg, cpu->rtti, sender, origin, origin_cap);
@@ -828,10 +1004,12 @@ char* kqvm_remote_timeout_describe(kqvm_cpu_t* cpu, uint64_t target, uint32_t li
     names[used] = '\0';
     char shown[KQVM_REMOTE_NAME_MAX];
     chain_text(buf, target_name[0] != '\0' ? target_name : "?", shown, sizeof shown);
-    if (inherited) {
+    if (inherited == 1) {
         snprintf(text, text_cap, "call timed out after %u ms: a deadline inherited from %s (within %llu ms); chain: %s",
                  (unsigned)limit_ms, origin[0] != '\0' ? origin : "the chain of callers", (unsigned long long)origin_ms,
                  shown);
+    } else if (inherited == 2) {
+        snprintf(text, text_cap, "call timed out after %u ms (the remote default); chain: %s", (unsigned)limit_ms, shown);
     } else {
         snprintf(text, text_cap, "call timed out after %u ms (its own limit); chain: %s", (unsigned)limit_ms, shown);
     }
@@ -863,11 +1041,6 @@ int kqvm_remote_closes_chain(kqvm_cpu_t* cpu, uint64_t target_id) {
 
 /* ---- Going out --------------------------------------------------------------------------------- */
 
-/* The call id of this node's call `correlation`: "<node>#<correlation>". */
-static void call_id_of(uint64_t correlation, char* out, size_t cap) {
-    snprintf(out, cap, "%s#%llu", kqvm_link_node(), (unsigned long long)correlation);
-}
-
 void kqvm_remote_abandon(uint64_t correlation) {
     if (g_mutex == NULL || correlation == 0) return;
     pal_mutex_lock(g_mutex);
@@ -881,11 +1054,9 @@ void kqvm_remote_abandon(uint64_t correlation) {
     }
     pal_mutex_unlock(g_mutex);
     if (c == NULL) return;   /* not a call to another node, or answered already */
-    char call_id[KQVM_LINK_NODE_MAX + 24];
-    call_id_of(correlation, call_id, sizeof call_id);
     kqvm_frame_buf_t b;
     kqvm_frame_buf_init(&b);
-    kqvm_frame_write_cancel(&b, call_id, strlen(call_id));
+    kqvm_frame_write_cancel(&b, c->call_id, strlen(c->call_id));
     write_control(c->link, &b);
     call_free(c);
 }
@@ -1018,19 +1189,45 @@ int kqvm_remote_post(kqvm_cpu_t* cpu, uint64_t proxy, uint64_t link, const char*
     m.method.len = (uint32_t)strlen(name);
     m.call_kind = kind == KQVM_ACTOR_MSG_WAIT ? 2u : kind == KQVM_ACTOR_MSG_ASYNC ? 3u : 1u;
     m.correlation = correlation;
-    /* the delay its caller waits, as a duration; and a call id for a call with a reply, which its
-     * CANCEL names: this node and the correlation, unique among this node's calls */
+    /* the delay its caller waits, as a duration */
     m.delay_ms = kind == KQVM_ACTOR_MSG_WAIT    ? cpu->post_delay_ms
                  : kind == KQVM_ACTOR_MSG_ASYNC ? kqvm_cpu_call_limit_ms(cpu, 0)
                                                : 0;
-    char call_id[KQVM_LINK_NODE_MAX + 24];
-    call_id[0] = '\0';
-    if (correlation != 0) call_id_of(correlation, call_id, sizeof call_id);
+    /* its call id, drawn now, with or without a reply (frames.md, "The delay, the call id and CANCEL"): the same when a NOT-HERE
+     * sends it again, the one its CANCEL names; and its trace, the sender's under a span of its own */
+    char call_id[KQVM_CALL_ID_HEX + 1];
+    uint8_t id[KQVM_CALL_ID_BYTES];
+    char* trace = kqvm_trace_child(cpu->msg_trace);
+    if (!kqvm_call_id_draw(id) || (cpu->msg_trace != NULL && trace == NULL)) {
+        free(trace);
+        pal_free(args);
+        free(chain);
+        if (correlation != 0) kqvm_actor_registry_discard_reply(cpu->actor_registry, correlation);
+        return KQVM_POST_FAILED;
+    }
+    kqvm_call_id_hex(id, call_id);
     m.call_id.bytes = call_id;
-    m.call_id.len = (uint32_t)strlen(call_id);
+    m.call_id.len = KQVM_CALL_ID_HEX;
+    size_t state_len = 0;
+    const char* state = kqvm_trace_state(trace, &state_len);
+    m.traceparent.bytes = trace != NULL ? trace : "";
+    m.traceparent.len = trace != NULL ? KQVM_TRACEPARENT_LEN : 0;
+    m.tracestate.bytes = state;
+    m.tracestate.len = (uint32_t)state_len;
+    /* its caller as the runtime knows it (7.6 r. 14): the program or the actor that sends, by its URL
+     * when it has one, and what the program gave as its package and namespace; the node that reads
+     * it puts in `principal` what its link proved, whatever is written here */
+    const char* package = kqvm_link_package();
+    const char* namespace_ = kqvm_link_namespace();
     m.caller.kind = sender == KQVM_ACTOR_ROOT_ID ? KQVM_REMOTE_CALLER_PROGRAM : KQVM_REMOTE_CALLER_ACTOR;
+    m.caller.package.bytes = package;
+    m.caller.package.len = (uint32_t)strlen(package);
+    m.caller.namespace_.bytes = namespace_;
+    m.caller.namespace_.len = (uint32_t)strlen(namespace_);
     m.caller.node.bytes = node;
     m.caller.node.len = (uint32_t)strlen(node);
+    m.caller.actor.bytes = sender_url;
+    m.caller.actor.len = (uint32_t)strlen(sender_url);
     m.arg_count = n;
     m.args = args;
     m.args_len = args_len;
@@ -1039,6 +1236,7 @@ int kqvm_remote_post(kqvm_cpu_t* cpu, uint64_t proxy, uint64_t link, const char*
     kqvm_frame_write_message(&b, &m);
     pal_free(args);
     free(chain);
+    free(trace);
     int result = KQVM_POST_DONE;
     if (b.failed) {
         kqvm_frame_buf_free(&b);
@@ -1070,6 +1268,7 @@ int kqvm_remote_post(kqvm_cpu_t* cpu, uint64_t proxy, uint64_t link, const char*
                 c->len = b.len;
             }
             c->redirects = 0;
+            memcpy(c->call_id, call_id, sizeof c->call_id);
         }
         /* Known and numbered before any answer is looked up: once the frame is queued, its REPLY may
          * free the call, and its REFUSAL names it by the number. The link never calls back here. */
@@ -1159,6 +1358,70 @@ static int seq_in_order_locked(uint64_t link, const kqvm_frame_str_t* sender, ui
     return 1;
 }
 
+/* ---- The caller of a message (lang.actor.call_origin) ------------------------------------------ */
+
+#define KQVM_REMOTE_CALLER_PARTS 10u   /* the strings of a caller after its kind (7.6 r. 14) */
+
+/* The text of a caller: its kind, a digit, then each of its ten strings after a U+001F, in the order
+ * of 7.6 r. 14. NULL when out of memory, or when a part holds a U+001F or a NUL, which would part it
+ * otherwise. */
+static char* caller_compose(uint8_t kind, const kqvm_frame_str_t parts[KQVM_REMOTE_CALLER_PARTS]) {
+    size_t total = 2u;
+    for (unsigned i = 0; i < KQVM_REMOTE_CALLER_PARTS; i++) {
+        if (parts[i].len > 0 && (memchr(parts[i].bytes, 0x1F, parts[i].len) != NULL ||
+                                 memchr(parts[i].bytes, 0, parts[i].len) != NULL)) {
+            return NULL;
+        }
+        total += 1u + parts[i].len;
+    }
+    char* text = (char*)malloc(total);
+    if (text == NULL) return NULL;
+    size_t used = 0;
+    text[used++] = (char)('0' + kind);
+    for (unsigned i = 0; i < KQVM_REMOTE_CALLER_PARTS; i++) {
+        text[used++] = 0x1F;
+        if (parts[i].len > 0) memcpy(text + used, parts[i].bytes, parts[i].len);
+        used += parts[i].len;
+    }
+    text[used] = '\0';
+    return text;
+}
+
+static kqvm_frame_str_t caller_part(const char* s) {
+    kqvm_frame_str_t p;
+    p.bytes = s;
+    p.len = (uint32_t)strlen(s);
+    return p;
+}
+
+/* The caller of a MESSAGE read from `link`: the frame's, with the user the link proved as its
+ * principal. */
+static char* caller_text(uint64_t link, const kqvm_frame_caller_t* c) {
+    char user[KQVM_LINK_USER_MAX + 1];
+    if (!kqvm_link_peer_user(link, user, sizeof user)) user[0] = '\0';
+    kqvm_frame_str_t parts[KQVM_REMOTE_CALLER_PARTS] = {
+        c->package, c->application, c->signer, c->level, c->namespace_, c->node, c->actor,
+        caller_part(user), c->user, c->user_namespace};
+    return caller_compose(c->kind, parts);
+}
+
+char* kqvm_remote_caller_of(kqvm_actor_registry_t* reg, int in_message, uint64_t sender) {
+    uint8_t kind = !in_message || sender == KQVM_ACTOR_ROOT_ID ? KQVM_REMOTE_CALLER_PROGRAM
+                   : sender == KQVM_ACTOR_NO_SENDER            ? KQVM_REMOTE_CALLER_RUNTIME
+                                                               : KQVM_REMOTE_CALLER_ACTOR;
+    char url[KQVM_REMOTE_URL_MAX];
+    uint64_t epoch = 0;
+    url[0] = '\0';
+    if (kind == KQVM_REMOTE_CALLER_ACTOR && !kqvm_remote_identity_of(reg, sender, url, sizeof url, &epoch)) url[0] = '\0';
+    /* the runtime is no code of a package: only the node it runs on */
+    int code = kind != KQVM_REMOTE_CALLER_RUNTIME;
+    kqvm_frame_str_t parts[KQVM_REMOTE_CALLER_PARTS] = {
+        caller_part(code ? kqvm_link_package() : ""), caller_part(""), caller_part(""), caller_part(""),
+        caller_part(code ? kqvm_link_namespace() : ""), caller_part(kqvm_link_node()), caller_part(url),
+        caller_part(""), caller_part(""), caller_part("")};
+    return caller_compose(kind, parts);
+}
+
 static void on_message(uint64_t link, const uint8_t* body, size_t len) {
     kqvm_frame_message_t* m = (kqvm_frame_message_t*)malloc(sizeof *m);
     if (m == NULL) return;
@@ -1172,11 +1435,26 @@ static void on_message(uint64_t link, const uint8_t* body, size_t len) {
         free(m);
         return;
     }
+    /* its call id, never empty: 32 lowercase hexadecimal digits (A.9 r. 18) */
+    uint8_t call_id[KQVM_CALL_ID_BYTES];
+    if (!kqvm_call_id_parse(m->call_id.bytes, m->call_id.len, call_id)) {
+        send_refusal(link, m->frame, KQVM_REFUSED_UNREADABLE, "the call id is not 32 lowercase hexadecimal digits");
+        free(m);
+        return;
+    }
     /* the caller is the node the link proved (A.9 r. 20) */
     char peer[KQVM_LINK_NODE_MAX + 1];
     if (!kqvm_link_peer(link, peer, sizeof peer) || strlen(peer) != m->caller.node.len ||
         memcmp(peer, m->caller.node.bytes, m->caller.node.len) != 0) {
         send_refusal(link, m->frame, KQVM_REFUSED_RIGHT, "the caller is not the node of the link");
+        free(m);
+        return;
+    }
+    /* its caller, as lang.actor.call_origin gives it: what the frame says, but the user the link
+     * proved as `principal` (7.6 r. 12; 16.2 r. 7, 8), never what the sender wrote */
+    char* caller = caller_text(link, &m->caller);
+    if (caller == NULL) {
+        send_refusal(link, m->frame, KQVM_REFUSED_UNREADABLE, "the caller cannot be read");
         free(m);
         return;
     }
@@ -1203,6 +1481,7 @@ static void on_message(uint64_t link, const uint8_t* body, size_t len) {
         kqvm_frame_buf_init(&b);
         kqvm_frame_write_not_here(&b, m->frame, moved_to, strlen(moved_to));
         write_control(link, &b);
+        free(caller);
         free(m);
         return;
     }
@@ -1210,6 +1489,7 @@ static void on_message(uint64_t link, const uint8_t* body, size_t len) {
      * stale; after this binding, the actor is elsewhere now -- NOT-HERE, and its proxy redirects */
     if (m->target_epoch < bound_since) {
         send_refusal(link, m->frame, KQVM_REFUSED_STALE, "the reference names an incarnation of the actor before this one");
+        free(caller);
         free(m);
         return;
     }
@@ -1218,12 +1498,14 @@ static void on_message(uint64_t link, const uint8_t* body, size_t len) {
         kqvm_frame_buf_init(&b);
         kqvm_frame_write_not_here(&b, m->frame, moved_to, strlen(moved_to));
         write_control(link, &b);
+        free(caller);
         free(m);
         return;
     }
     uint64_t method = method_found(g_rtti, actor->class_type_id, &m->type, &m->method, m->signature);
     if (method == 0) {
         send_refusal(link, m->frame, KQVM_REFUSED_UNKNOWN_METHOD, "the actor has no such method");
+        free(caller);
         free(m);
         return;
     }
@@ -1234,6 +1516,7 @@ static void on_message(uint64_t link, const uint8_t* body, size_t len) {
     if (!in_order) {
         /* came after a later one of its sender: dropped and counted (3.5 r. 16 ter) */
         send_refusal(link, m->frame, KQVM_REFUSED_STALE, "the message came after a later one of its sender");
+        free(caller);
         free(m);
         return;
     }
@@ -1250,6 +1533,7 @@ static void on_message(uint64_t link, const uint8_t* body, size_t len) {
         } else {
             send_refusal(link, m->frame, KQVM_REFUSED_UNREADABLE, why[0] != '\0' ? why : "too many arguments");
         }
+        free(caller);
         free(m);
         return;
     }
@@ -1270,6 +1554,7 @@ static void on_message(uint64_t link, const uint8_t* body, size_t len) {
             cancel_free(early);
             pal_mutex_unlock(g_mutex);
             for (uint32_t i = 0; i < m->arg_count; i++) kqvm_value_transfer_drop(vals[i]);
+            free(caller);
             free(m);
             return;
         }
@@ -1312,9 +1597,11 @@ static void on_message(uint64_t link, const uint8_t* body, size_t len) {
             }
         }
     }
+    /* its trace, kept for its handling; one that cannot be read is none, never a refusal (frames.md, "The trace") */
+    char* trace = kqvm_trace_make(m->traceparent.bytes, m->traceparent.len, m->tracestate.bytes, m->tracestate.len);
     if (!kqvm_actor_mailbox_post_remote(kqvm_actor_dispatch_scheduler(g_reg, actor), actor, method, vals, m->arg_count,
                                        kind, link, kind == KQVM_ACTOR_MSG_CALL ? 0 : m->correlation, deadline,
-                                       token, chain)) {
+                                       token, chain, caller, call_id, trace)) {
         for (uint32_t i = 0; i < m->arg_count; i++) kqvm_value_transfer_drop(vals[i]);
         send_refusal(link, m->frame, KQVM_REFUSED_MAILBOX_FULL, "out of memory");
     }
@@ -1477,8 +1764,11 @@ uint64_t kqvm_remote_reply_write(kqvm_actor_t* actor, int failed, kqvm_val_t val
     memset(&r, 0, sizeof r);
     r.frame = 0;   /* the link numbers it */
     r.correlation = actor->msg_remote_correlation;
-    r.call_id.bytes = "";
-    r.call_id.len = 0;
+    /* the call id of the message it answers (A.9 r. 22) */
+    char call_id[KQVM_CALL_ID_HEX + 1] = "";
+    if (actor->cpu.msg_call_id_state == 2) kqvm_call_id_hex(actor->cpu.msg_call_id, call_id);
+    r.call_id.bytes = call_id;
+    r.call_id.len = (uint32_t)strlen(call_id);
     r.outcome = failed ? 1u : 0u;
     char why[160] = "";
     uint8_t* bytes = NULL;

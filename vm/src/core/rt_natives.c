@@ -89,6 +89,11 @@
 #define KQVM_NATIVE_ID_PROFILE_RESUME 0x0532u    /* () : nvmprof counts again */
 #define KQVM_NATIVE_ID_PROFILE_PAUSE 0x0533u     /* () : nvmprof stops counting */
 #define KQVM_NATIVE_ID_ACTOR_CONTEXT_REMAINING_MS 0x0534u   /* () -> int64 */
+#define KQVM_NATIVE_ID_ACTOR_MESSAGE_ID 0x0535u       /* () -> string */
+#define KQVM_NATIVE_ID_ACTOR_TRACE_ID 0x0536u         /* () -> string */
+#define KQVM_NATIVE_ID_ACTOR_MESSAGE_CALLER 0x0537u   /* () -> string */
+#define KQVM_NATIVE_ID_ACTOR_TRACE_BEGIN 0x0538u      /* (traceparent: string, tracestate: string) -> bool */
+#define KQVM_NATIVE_ID_ACTOR_EXPIRED 0x0539u          /* (a: Actor) -> int64 */
 
 /* `math`/`io`/`random`/`convert` own id #defines and handler
  * bodies live in dedicated files under src/native/ (math_natives.c,
@@ -967,6 +972,86 @@ static int kqvm_native_actor_context_remaining_ms(kqvm_cpu_t* cpu) {
     return 1;
 }
 
+/* actor_message_caller() -> string: the caller of the message this actor runs (7.6 r. 14), in a hook
+ * the caller of the message it runs within, the program outside a message: its kind, a digit 1 to
+ * 5, then its ten strings, each after a U+001F (kqvm_remote_caller_of). "" when out of memory. */
+static int kqvm_native_actor_message_caller(kqvm_cpu_t* cpu) {
+    kqvm_actor_t* self = cpu->self_actor;
+    char* text = NULL;
+    if (self != NULL && self->msg_caller != NULL) {
+        text = strdup(self->msg_caller);   /* a call from another node: what it came with */
+    } else {
+        text = kqvm_remote_caller_of(cpu->actor_registry, self != NULL,
+                                     self != NULL ? self->msg_caller_sender : KQVM_ACTOR_ROOT_ID);
+    }
+    uint64_t addr = kqvm_cpu_alloc_string_result(cpu, text != NULL ? text : "", text != NULL ? strlen(text) : 0);
+    free(text);
+    kqvm_native_write_stack(cpu, 0, kqvm_val_address(KQVM_TYPE_STRING, addr));
+    return 1;
+}
+
+/* actor_message_id() -> string: the call id of the message this CPU runs, 32 lowercase hexadecimal
+ * digits (guide 88.9) -- in a hook the one of the message it runs around; a message of this
+ * process draws it when first read. "" outside a message, for a signal and a lifecycle message, and
+ * when the system gives no random bytes. */
+static int kqvm_native_actor_message_id(kqvm_cpu_t* cpu) {
+    char hex[KQVM_CALL_ID_HEX + 1] = "";
+    if (cpu->msg_call_id_state == 1 && kqvm_call_id_draw(cpu->msg_call_id)) cpu->msg_call_id_state = 2;
+    if (cpu->msg_call_id_state == 2) kqvm_call_id_hex(cpu->msg_call_id, hex);
+    uint64_t addr = kqvm_cpu_alloc_string_result(cpu, hex, strlen(hex));
+    kqvm_native_write_stack(cpu, 0, kqvm_val_address(KQVM_TYPE_STRING, addr));
+    return 1;
+}
+
+/* actor_trace_id() -> string: the trace id of the message this CPU runs (the 32 digits of its
+ * `traceparent`), or of the program's own trace outside a message; "" without a trace. */
+static int kqvm_native_actor_trace_id(kqvm_cpu_t* cpu) {
+    const char* trace = cpu->msg_trace;
+    uint64_t addr = kqvm_cpu_alloc_string_result(cpu, trace != NULL ? trace + 3 : "", trace != NULL ? 32u : 0u);
+    kqvm_native_write_stack(cpu, 0, kqvm_val_address(KQVM_TYPE_STRING, addr));
+    return 1;
+}
+
+/* actor_trace_begin(traceparent, tracestate) -> bool: the program, outside any message, takes the
+ * trace `traceparent` (W3C, version 00) and `tracestate` as its own -- the calls it sends from now on
+ * carry it, each under a span of its own, as an entry gives its client's trace (guide 88.9).
+ * false in an actor (a handling never sets its trace), for a malformed `traceparent`, or out
+ * of memory; the trace held before stays then. */
+static int kqvm_native_actor_trace_begin(kqvm_cpu_t* cpu) {
+    size_t d0, d1;
+    kqvm_val_t parent = kqvm_native_read_stack(cpu, 0, &d0);
+    kqvm_val_t state = kqvm_native_read_stack(cpu, d0, &d1);
+    uint32_t p_len = 0, st_len = 0;
+    const uint8_t* p = kqvm_string_bytes(cpu->mem, parent.as.u64, &p_len);
+    const uint8_t* st = kqvm_string_bytes(cpu->mem, state.as.u64, &st_len);
+    char* trace = NULL;
+    if (cpu->self_actor == NULL && p != NULL && st != NULL) {
+        trace = kqvm_trace_make((const char*)p, p_len, (const char*)st, st_len);
+    }
+    if (trace != NULL) {
+        free(cpu->msg_trace);
+        cpu->msg_trace = trace;
+    }
+    kqvm_native_write_stack(cpu, d0 + d1, kqvm_val_i64(KQVM_TYPE_BOOL, trace != NULL ? 1 : 0));
+    return 1;
+}
+
+/* actor_expired(a) -> int64: the calls `a` dropped because their deadline passed before they began
+ * (kqvm_actor_t.mailbox_expired); -1 for no actor. */
+static int kqvm_native_actor_expired(kqvm_cpu_t* cpu) {
+    size_t d0;
+    kqvm_val_t a = kqvm_native_read_stack(cpu, 0, &d0);
+    kqvm_actor_t* actor = cpu->actor_registry != NULL ? kqvm_actor_lookup(cpu->actor_registry, a.as.u64) : NULL;
+    int64_t n = -1;
+    if (actor != NULL) {
+        pal_mutex_lock(actor->mailbox_mutex);
+        n = (int64_t)actor->mailbox_expired;
+        pal_mutex_unlock(actor->mailbox_mutex);
+    }
+    kqvm_native_write_stack(cpu, d0, kqvm_val_i64(KQVM_TYPE_INT64, n));
+    return 1;
+}
+
 /* actor_future_cancel(f) -> bool: cancels the call of `f` before its reply -- its `await` raises
  * CancelledException, and the callee's message is cancelled: not run if it still waits in the
  * mailbox, seen at its next `await` if it runs, and by the calls it made. false when the reply
@@ -1108,6 +1193,16 @@ int kqvm_native_call(kqvm_cpu_t* cpu, uint32_t native_id) {
             return kqvm_native_actor_context_cancelled(cpu);
         case KQVM_NATIVE_ID_ACTOR_CONTEXT_REMAINING_MS:
             return kqvm_native_actor_context_remaining_ms(cpu);
+        case KQVM_NATIVE_ID_ACTOR_MESSAGE_CALLER:
+            return kqvm_native_actor_message_caller(cpu);
+        case KQVM_NATIVE_ID_ACTOR_MESSAGE_ID:
+            return kqvm_native_actor_message_id(cpu);
+        case KQVM_NATIVE_ID_ACTOR_TRACE_ID:
+            return kqvm_native_actor_trace_id(cpu);
+        case KQVM_NATIVE_ID_ACTOR_TRACE_BEGIN:
+            return kqvm_native_actor_trace_begin(cpu);
+        case KQVM_NATIVE_ID_ACTOR_EXPIRED:
+            return kqvm_native_actor_expired(cpu);
         case KQVM_NATIVE_ID_ACTOR_FUTURE_CANCEL:
             return kqvm_native_actor_future_cancel(cpu);
         case KQVM_NATIVE_ID_ARRIVAL_HOLD:
