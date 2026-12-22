@@ -1228,6 +1228,18 @@ int kqvm_remote_post(kqvm_cpu_t* cpu, uint64_t proxy, uint64_t link, const char*
     m.caller.node.len = (uint32_t)strlen(node);
     m.caller.actor.bytes = sender_url;
     m.caller.actor.len = (uint32_t)strlen(sender_url);
+    /* the call context of Koloq (2.4 r. 13 ter): the values the sender's handling inherited or set, and
+     * its cancellation, which a call without a reply does not carry -- nobody waits for it */
+    const kqvm_call_context_t* ctx = cpu->call_ctx;
+    m.value_count = 0;
+    for (uint8_t i = 0; ctx != NULL && i < ctx->count && i < KQVM_FRAME_MAX_VALUES; i++) {
+        m.keys[i].bytes = ctx->values[i].key;
+        m.keys[i].len = ctx->values[i].key_len;
+        m.values[i].bytes = ctx->values[i].value;
+        m.values[i].len = ctx->values[i].value_len;
+        m.value_count++;
+    }
+    m.cancelled = kind != KQVM_ACTOR_MSG_CALL && kqvm_cancel_token_cancelled(cpu->call_token) ? 1u : 0u;
     m.arg_count = n;
     m.args = args;
     m.args_len = args_len;
@@ -1597,11 +1609,31 @@ static void on_message(uint64_t link, const uint8_t* body, size_t len) {
             }
         }
     }
+    /* the values of its call context, which its handling inherits and its own calls carry on; a
+     * cancelled call runs as a call cancelled here: its handling sees it at its next await */
+    kqvm_call_context_t* ctx = NULL;
+    for (uint8_t i = 0; i < m->value_count; i++) {
+        kqvm_call_context_t* next = kqvm_call_context_with(ctx, m->keys[i].bytes, m->keys[i].len, m->values[i].bytes,
+                                                           m->values[i].len);
+        kqvm_call_context_release(ctx);
+        ctx = next;
+        if (ctx == NULL) break;
+    }
+    if (m->value_count > 0 && ctx == NULL) {
+        send_refusal(link, m->frame, KQVM_REFUSED_UNREADABLE, "a value of the call context cannot be read");
+        for (uint32_t i = 0; i < m->arg_count; i++) kqvm_value_transfer_drop(vals[i]);
+        kqvm_cancel_token_release(token);
+        free(chain);
+        free(caller);
+        free(m);
+        return;
+    }
+    if (m->cancelled && token != NULL) kqvm_cancel_token_cancel(token);
     /* its trace, kept for its handling; one that cannot be read is none, never a refusal (frames.md, "The trace") */
     char* trace = kqvm_trace_make(m->traceparent.bytes, m->traceparent.len, m->tracestate.bytes, m->tracestate.len);
     if (!kqvm_actor_mailbox_post_remote(kqvm_actor_dispatch_scheduler(g_reg, actor), actor, method, vals, m->arg_count,
                                        kind, link, kind == KQVM_ACTOR_MSG_CALL ? 0 : m->correlation, deadline,
-                                       token, chain, caller, call_id, trace)) {
+                                       token, ctx, chain, caller, call_id, trace)) {
         for (uint32_t i = 0; i < m->arg_count; i++) kqvm_value_transfer_drop(vals[i]);
         send_refusal(link, m->frame, KQVM_REFUSED_MAILBOX_FULL, "out of memory");
     }
