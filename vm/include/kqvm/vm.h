@@ -129,6 +129,11 @@ typedef struct kqvm_prog {
     const struct kqvm_receiver* receivers;
     uint32_t receiver_count;
     uint32_t import_count;
+    /* A loaded program's package (`name\nversion`) and the names it declares on the bus (a line
+     * `name\tkind\tcontract,...` each), which `lang.vm` gives; NULL for a library or a module
+     * built without them, read as "". */
+    const char* package;
+    const char* bus_names;
 } kqvm_prog_t;
 
 /* A function reference (an ADDRESS-tagged slot, `loadfn`, `callr`, a message's

@@ -77,6 +77,8 @@ export class BuildOptions {
     var verbose : bool
     /# Libraries named on the command line: static, dynamic, either. #/
     var link_static : array<string>
+    /# The names the program declares on the bus, `name:kind:class` each (`--bus-actor`): its `bus_data` record. #/
+    var bus_actors : array<string>
     var link_dynamic : array<string>
     var link_any : array<string>
     /# The package identity, written into the metadata of every unit (not given to the linker). #/
@@ -139,6 +141,7 @@ export class BuildOptions {
         self.clean_objects = false
         self.verbose = false
         self.link_static = []
+        self.bus_actors = []
         self.link_dynamic = []
         self.link_any = []
         self.package = kqtc.linker.session.PackageIdentity()
@@ -440,6 +443,13 @@ fn _link_executable(options : BuildOptions, name : string, names : array<string>
     if blocks.len() > 0 {
         linker.metadata = kqtc.linker.library.merge_metadata(blocks, false, "", "", "")
     }
+    if options.bus_actors.len() > 0 {
+        var with_bus : array<uint8> = kqtc.driver._with_bus_data(options, linker.metadata, result)
+        if result.errors.len() > 0 {
+            return false
+        }
+        linker.metadata = with_bus
+    }
     var link : kqtc.linker.link.LinkResult = linker.link(options.entry, options.heap_size, options.stack_size, kqtc.driver.KQC_ABI)
     if not link.ok or link.errors.len() > 0 {
         result.errors.extend(link.errors)
@@ -450,6 +460,183 @@ fn _link_executable(options : BuildOptions, name : string, names : array<string>
     io.file.write_bytes(target, link.bytes)
     result.output = target
     return true
+}
+
+/# The classes a metadata section declares, with what they extend and implement: what the contracts of a name are read from. #/
+class _BusClasses {
+    /# Each class, `<module>.<Class>`, and its parents, qualified. #/
+    var parents : map<string, array<string>>
+    var actors : map<string, bool>
+    var interfaces : map<string, bool>
+    /# The libraries read, by stem. #/
+    var read : array<string>
+
+    fn init() var {
+        self.parents = {}
+        self.actors = {}
+        self.interfaces = {}
+        self.read = []
+    }
+
+    /# Reads the classes of `md`, each block under its modules; a block without one is the program's, whose module is its package. #/
+    fn add(md : kqtc.format.metadata.Metadata) var {
+        var index : kqtc.format.metadata.ApiIndex = kqtc.format.metadata.ApiIndex()
+        var indexed : bool = false
+        var at : int32 = 0
+        var block : int32 = 0
+        while block < md.block_ends.len() {
+            var module_name : string = ""
+            while at < md.block_ends[block] {
+                val r : int32 = md.roots[at]
+                at = at + 1
+                val tag : uint16 = md.rec_tags[r]
+                if tag == kqtc.format.metadata.TAG_MODULE {
+                    module_name = md.rec_names[r]
+                } else if tag == kqtc.format.metadata.TAG_PACKAGE and module_name.len() == 0 {
+                    module_name = md.rec_names[r]
+                } else if tag == kqtc.format.metadata.TAG_CLASS {
+                    val name : string = kqtc.driver._bus_qualified(module_name, md.rec_names[r])
+                    if name in self.parents {
+                        continue
+                    }
+                    if not indexed {
+                        index = kqtc.format.metadata.api_index(md)
+                        indexed = true
+                    }
+                    var parents : array<string> = []
+                    for var p in kqtc.format.metadata.class_parents(md, index, r) {
+                        parents.append(kqtc.driver._bus_qualified(module_name, p))
+                    }
+                    self.parents[name] = parents
+                    self.actors[name] = (md.rec_flags[r] & kqtc.format.metadata.FLAG_ACTOR) != 0
+                    self.interfaces[name] = (md.rec_flags[r] & kqtc.format.metadata.FLAG_INTERFACE) != 0
+                }
+            }
+            block = block + 1
+        }
+    }
+
+    /# The class `name`, read from the library its module's first segment names when the program does not declare it. #/
+    fn knows(options : BuildOptions, name : string) var -> bool {
+        if name in self.parents {
+            return true
+        }
+        var stem : string = name
+        val dot : int32 = name.find(".")
+        if dot > 0 {
+            stem = name.substring(0, dot)
+        }
+        if not self.read.contains(stem) {
+            self.read.append(stem)
+            self.add(kqtc.driver._library_metadata(options, stem))
+        }
+        return name in self.parents
+    }
+
+    /# The actor interfaces `name` implements, through every class it extends, sorted. #/
+    fn contracts(options : BuildOptions, name : string) var -> array<string> {
+        var seen : array<string> = [name]
+        var out : array<string> = []
+        var at : int32 = 0
+        while at < seen.len() {
+            val c : string = seen[at]
+            at = at + 1
+            if not self.knows(options, c) {
+                continue
+            }
+            if c != name and self.actors[c] and self.interfaces[c] {
+                out.append(c)
+            }
+            for var p in self.parents[c] {
+                if not seen.contains(p) {
+                    seen.append(p)
+                }
+            }
+        }
+        out.sort()
+        return out
+    }
+}
+
+/# `name` qualified by `module_name` when it is not already. #/
+fn _bus_qualified(module_name : string, name : string) -> string {
+    if name.contains(".") or module_name.len() == 0 {
+        return name
+    }
+    return module_name + "." + name
+}
+
+/#
+The program's metadata section `section` with its `bus_data` record (`doc/format/kqo.md` §5): the
+names `--bus-actor` gives, sorted, each with its kind and the actor interfaces its class
+implements, after the `package_data` record of the first block. The class is named relative to
+the package's module (`web.Gateway`), or qualified. A class the program does not declare, or
+that is no actor, is an error, added to `result`.
+#/
+fn _with_bus_data(options : BuildOptions, section : array<uint8>, var result : BuildResult) -> array<uint8> {
+    var md : kqtc.format.metadata.Metadata = kqtc.format.metadata.Metadata()
+    if section.len() > 0 {
+        md = kqtc.format.metadata.decode_section(section)
+    }
+    var classes : _BusClasses = _BusClasses()
+    classes.add(md)
+    var names : array<string> = []
+    var kinds : map<string, string> = {}
+    var contracts : map<string, string> = {}
+    for var given in options.bus_actors {
+        val parts : array<string> = given.split(":")
+        if parts.len() != 3 or parts[0].len() == 0 or parts[1].len() == 0 or parts[2].len() == 0 {
+            result.errors.append("--bus-actor " + given + ": expected NAME:KIND:CLASS")
+            continue
+        }
+        if parts[0] in kinds {
+            result.errors.append("--bus-actor " + given + ": the name " + parts[0] + " is already declared")
+            continue
+        }
+        var cls : string = parts[2]
+        if options.package.name.len() > 0 and classes.knows(options, options.package.name + "." + cls) {
+            cls = options.package.name + "." + cls
+        }
+        if not classes.knows(options, cls) {
+            result.errors.append("--bus-actor " + given + ": the program has no class " + cls)
+            continue
+        }
+        if not classes.actors[cls] or classes.interfaces[cls] {
+            result.errors.append("--bus-actor " + given + ": " + cls + " is not an actor class")
+            continue
+        }
+        names.append(parts[0])
+        kinds[parts[0]] = parts[1]
+        contracts[parts[0]] = classes.contracts(options, cls).join(",")
+    }
+    if result.errors.len() > 0 {
+        return []
+    }
+    names.sort()
+    var r : int32 = md.add_record(kqtc.format.metadata.TAG_BUS)
+    var kind_list : array<string> = []
+    var contract_lines : array<string> = []
+    for var n in names {
+        md.add_item(r, n, -1, -1)
+        kind_list.append(kinds[n])
+        contract_lines.append(contracts[n])
+    }
+    md.rec_keys[r] = kind_list.join(",")
+    md.rec_texts[r] = contract_lines.join("\n")
+    if md.block_ends.len() == 0 {
+        md.block_ends.append(0)
+    }
+    var at : int32 = 0
+    if md.roots.len() > 0 and md.block_ends[0] > 0 and md.rec_tags[md.roots[0]] == kqtc.format.metadata.TAG_PACKAGE {
+        at = 1
+    }
+    md.roots.insert(at, r)
+    var b : int32 = 0
+    while b < md.block_ends.len() {
+        md.block_ends[b] = md.block_ends[b] + 1
+        b = b + 1
+    }
+    return kqtc.format.metadata.encode_section(md)
 }
 
 /# The stem of a library named by its file or path (`io.kqs`, `lib/plugin.kqd`): `io`, `plugin`. #/

@@ -16,6 +16,11 @@ What the next published build brings, gathered here until it is cut.
   itself any node. A node whose own certificate names no node links to no other over TLS: the
   certificates of a mesh carry that name (guide chapter 141.1). Links between two nodes of one
   machine, over local sockets, are unchanged.
+- **A program knows its package and the names it declares on the bus**: `lang.vm`'s
+  `package_name()`, `package_version()` and `bus_names()` read what `koloq build` writes into
+  the program -- its package, and each `[[bus.actor]]` of its manifest with its kind and the
+  actor interfaces its class implements, in a new `bus_data` record of the `.kqx` metadata
+  (`kqc --bus-actor`). A program built without them reads `""` and no names.
 - **`lang.actor.remaining_ms()`**: the milliseconds left before the deadline of the call the
   current message belongs to, next to `cancelled()`: `0` once it has passed, `-1` without a
   deadline. A call from another node brings its deadline (the time limit of its `await`), and

@@ -612,7 +612,11 @@ they mean, and the VS Code extension reads the same file to complete and documen
      that writes only some of its `alone` tables gets those tables checked, and no other.
      `published-as = { table = "bus.actor", class = "class", kind = "kind" }` names
      the manifest's table that publishes a class under a kind, for `for` (rule 8); an array
-     table is read element by element.
+     table is read element by element. A program built from such a manifest carries its names:
+     `koloq build` gives kqc each element as `--bus-actor <name>:<kind>:<class>` (the name
+     being the key the table keeps `unique`), and kqc writes them into the program's `bus_data`
+     record, each with the actor interfaces its class implements (`doc/format/kqo.md` §5), which
+     `lang.vm.bus_names()` reads back.
      `codes = { unknown-table = "KAM-E001", unknown-key = "KAM-E002", common = "KAM-E121" }`
      gives the codes of the errors no table names: an unknown table, an unknown key, a
      common rule (`unique`). Without `codes`, those errors have none. A schema that gives

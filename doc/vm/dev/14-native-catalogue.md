@@ -1227,13 +1227,15 @@ executable (`kqvm_bind_libraries`).
 
 ## 14.30 `lang.vm`
 
-Range `0x1F01`–`0x1F02`, `src/native/vm_natives.c`. Reads only; class `process` of the mask
+Range `0x1F01`–`0x1F04`, `src/native/vm_natives.c`. Reads only; class `process` of the mask
 (`kqvm.md` 7.1), as the administration of the actors.
 
 | id | name | role |
 |---|---|---|
 | `0x1F01` | `VM_METRICS` | the program's heaps, collections, actors and mailboxes: 9 fields joined by `\|` |
 | `0x1F02` | `VM_OWN` | the same 9 fields for the calling actor alone (`kqvm_vm_metrics_own`) |
+| `0x1F03` | `VM_PACKAGE` | the program's package, `name\nversion` of its first `package_data` record; `""` without one |
+| `0x1F04` | `VM_BUS_NAMES` | the names the program declares on the bus, a line `name\tkind\tcontract,...` each, joined by `\n`, from its `bus_data` record; `""` without one |
 
 - `VM_METRICS`: `heap_size | heap_used | gc_count | gc_time_total | gc_pause_max | actors |
   heaps_held | mailbox_total | mailbox_max`, the order `vm.kq` reads back; the two durations
@@ -1244,6 +1246,9 @@ Range `0x1F01`–`0x1F02`, `src/native/vm_natives.c`. Reads only; class `process
   collection that goes on into the mature and old generations counts once, timed from its
   start to its end. An actor whose heap is given back keeps its statistics
   (`released_stats`): `gc_count` and `gc_time_total` never go down.
+- `VM_PACKAGE` and `VM_BUS_NAMES` read what the loader kept of the program's metadata section
+  (`kqvm_program_t.package_text`, `bus_text`, `src/core/program.c`; `kqx.md` §10), from the
+  program, module 0, whatever module calls them.
 ## 14.31 `metrics`
 
 Range `0x2001`–`0x200A`, `src/native/metrics_natives.c`. Class `service` of the mask
