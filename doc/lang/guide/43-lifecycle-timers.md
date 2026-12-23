@@ -284,7 +284,8 @@ milliseconds: `time.span("5day 20s")`, `time.span("1h 30min")` ([76](76-time.md)
 Europe/Paris"`, `"tomorrow 09:00"`, `"+3h"`), and a `datetime.CalendarEvent` gives the next
 instant of an event (`"Mon..Fri 08:00"`, `"*-*-01 00:00:00"`, `"daily"`) after another
 ([77](77-datetime.md)). The instant becomes a delay when the timer is armed: a later change
-of the wall clock does not move it, and an instant already past fires at once.
+of the wall clock does not move it, and an instant already past fires at once. Instants
+already past fire in their own order, the oldest first, whatever order they were armed in.
 
 A recurring event is armed again in `onTimer`, one line; the VM keeps no calendar. This
 actor reports every working day at 08:00 (it waits for the clock, so it is not run here):

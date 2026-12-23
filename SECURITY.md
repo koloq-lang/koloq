@@ -54,6 +54,8 @@ What is not in scope:
   actors, and a defect of a native is a possible way out: code of unknown origin belongs in
   an isolated process: `kqvm-confine` starts `kqvm` confined by the system's mechanisms --
   the files it may use, no network but a socket its caller gives, no child process
-  (`doc/tools/spec/kqvm-confine.md`).
+  (`doc/tools/spec/kqvm-confine.md`). On Windows, a directory it reads is granted through
+  an ACE it sets on the user's own files and keeps until `kqvm-confine --revoke <dir>`: the
+  user's ACLs stay changed between launches (spec §4).
   Without it, run only programs you trust, limited or not.
 - **Side channels** -- timing, load, memory observed -- at any level.
