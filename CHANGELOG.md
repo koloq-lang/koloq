@@ -9,6 +9,28 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`fs.is_private(path)`: a file or a directory for its user alone**. Under POSIX the effective
+  user owns it and `mode & 0o077` is 0 (macOS extended ACLs, `chmod +a`, are not read); under
+  Windows the user, SYSTEM or the Administrators group owns it, and its access list allows only
+  them, CREATOR OWNER and OWNER RIGHTS. A path whose permissions cannot be read throws
+  `FsException`: under Windows, another user's private file. And under Windows, `fs.mkdir` and
+  `fs.mkdir_all` with a mode that gives nothing to the group and the others (0o700) now create each
+  directory with a protected access list for the user and SYSTEM alone, as POSIX does; before, the
+  mode was ignored and the directory took what its parent passed on. Guide chapters 69.2 and 69.3.
+- **koloq: a dependency built in the store is keyed on its own dependencies**. Its build entry
+  is `<profile>-<toolchain>-std<s>-d<d>/`, `<d>` the SHA-256 of what it depends on, directly or
+  not (name, version, checksum): the key follows the source checksums of the dependency
+  closure, not their API. When a path dependency's sources change, the packages that depend on
+  it are compiled again instead of being reused and refused by the linker
+  (`KQL-E004: ... was compiled against another API`). What earlier builds put in the build
+  cache is compiled again once. `koloq gc` removes the flavours built against dependencies no
+  lock has any more, once every project's ref was written by this build.
+- **The call context crosses nodes**: a call to an actor of another node carries the values of
+  `lang.actor.context_set` its sender's handling runs under, which the handling there reads with
+  `context_get` and carries on in its own calls, and whether that handling was cancelled; a
+  cancelled call does not run. They were written empty, so `context_get` found nothing on the
+  other node.
+
 - **An exception from another node keeps its fields**: a class of the program thrown by an actor
   of another node is raised with every field its node gave it (a `retry_after_ms`, a `reason`),
   where they came back at 0 or empty. Its `cause` and its stack trace stay on its node and come
