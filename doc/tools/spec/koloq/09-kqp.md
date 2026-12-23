@@ -181,6 +181,13 @@ sha256 = "…"
 4 quater. `[needs]`: what the package's descriptors (7.3 rule 5) need from where it is deployed:
    `services`, the `kam:` targets, and `external`, the `ext:` targets, each sorted, without
    repeats; absent when they name none. A deployment compares them with what it offers.
+4 quinquies. `[[bus.actor]]`: reserved, beside `[needs]`, for a merged list of the names the
+   package publishes on the bus, should the `#bus` annotation be adopted; its form is not set.
+   `pack` never writes it. A reader accepts a top-level `bus` table that holds only `actor`,
+   an array of tables, and ignores it: it reads none of its keys. Another key of `bus` makes
+   the archive `not a valid .kqp: unknown key '<key>' in [bus] of kqp.toml`. An `actor` that
+   is not an array of tables makes it `not a valid .kqp: [[bus.actor]] in kqp.toml is not an
+   array of tables`.
 5. `[native]`: the C libraries the programs of `bin/`, or whoever uses the library part (a
    provider of a service), need through `lang.ffi`, the union of the `[native]` tables
    (2.10) of the package's graph: each library with `version` (the requirement, `""` for presence only) and
