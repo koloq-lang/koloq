@@ -62,6 +62,17 @@ int kqvm_dap_cur_offset(const kqvm_cpu_t* cpu, uint32_t* out) {
 
 static void kqvm_dap_park(kqvm_cpu_t* cpu);
 
+/* Whether a CPU other than `self` still runs Koloq code: a thread runs it (kqvm_dap_on_exec) and
+ * it has not parked. mx taken. */
+static int kqvm_dap_others_run(const kqvm_cpu_t* self) {
+    for (size_t i = 0; i < g_dap.exec_len; i++) {
+        if (g_dap.exec[i].cpu != self && g_dap.exec[i].depth > 0 && !kqvm_dap_cpu_readable(g_dap.exec[i].cpu)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Reports the stop of `cpu` (`text` for an exception), then parks the VM
  * thread until a resume request. */
 static void kqvm_dap_stop_ex(kqvm_cpu_t* cpu, const char* reason, const char* text,
@@ -94,6 +105,14 @@ static void kqvm_dap_stop_ex(kqvm_cpu_t* cpu, const char* reason, const char* te
     g_dap.stop_reported = 0;
     KQVM_DBG_STORE(&g_dap.stop_cpu, cpu);
     pal_cond_broadcast(g_dap.cv); /* a pause waiting for its stop */
+    /* An all-threads stop is reported once the other CPUs that run Koloq code have parked at
+     * their next instruction: a request that follows the event reads a program at rest (a thread
+     * named PAUSED, not RUNNING). One in a long native call parks only when it returns: the wait
+     * is bounded, as a pause's, and that CPU is then shown running. */
+    uint64_t deadline = pal_time_monotonic_ns() + 200ull * 1000000ull;
+    while (kqvm_dap_others_run(cpu) && pal_time_monotonic_ns() < deadline) {
+        pal_cond_timedwait(g_dap.cv, g_dap.mx, deadline);
+    }
     pal_mutex_unlock(g_dap.mx);
 
     /* The bodies clients expect: `entry` and `pause` without
@@ -359,6 +378,7 @@ static void kqvm_dap_park(kqvm_cpu_t* cpu) {
     pal_mutex_lock(g_dap.mx);
     int slot = g_dap.parked_len < sizeof(g_dap.parked) / sizeof(g_dap.parked[0]);
     if (slot) g_dap.parked[g_dap.parked_len++] = cpu;
+    pal_cond_broadcast(g_dap.cv); /* a stop waiting for the others to park */
     while (KQVM_DBG_LOAD(&g_dap.stopped) && cpu != KQVM_DBG_LOAD(&g_dap.stop_cpu)) {
         pal_cond_wait(g_dap.resume_cv, g_dap.mx);
     }
