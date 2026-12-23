@@ -9,6 +9,12 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **The call context crosses nodes**: a call to an actor of another node carries the values of
+  `lang.actor.context_set` its sender's handling runs under, which the handling there reads with
+  `context_get` and carries on in its own calls, and whether that handling was cancelled; a
+  cancelled call does not run. They were written empty, so `context_get` found nothing on the
+  other node.
+
 - **An exception from another node keeps its fields**: a class of the program thrown by an actor
   of another node is raised with every field its node gave it (a `retry_after_ms`, a `reason`),
   where they came back at 0 or empty. Its `cause` and its stack trace stay on its node and come
