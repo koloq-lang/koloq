@@ -1859,6 +1859,98 @@ int pal_fs_mode(const char* path) {
     return mode;
 }
 
+/* A trustee a private path may name: the user, SYSTEM, the Administrators group, or
+ * OWNER RIGHTS and CREATOR OWNER, which stand for the owner. */
+static int pal_win32_private_trustee(PSID sid, PSID user) {
+    if (EqualSid(sid, user) || IsWellKnownSid(sid, WinLocalSystemSid) || IsWellKnownSid(sid, WinBuiltinAdministratorsSid)
+        || IsWellKnownSid(sid, WinCreatorOwnerSid)) {
+        return 1;
+    }
+    static SID_IDENTIFIER_AUTHORITY creator = SECURITY_CREATOR_SID_AUTHORITY;
+    PSID owner_rights = NULL;
+    int same = 0;
+    if (AllocateAndInitializeSid(&creator, 1, SECURITY_CREATOR_OWNER_RIGHTS_RID, 0, 0, 0, 0, 0, 0, 0, &owner_rights)) {
+        same = EqualSid(sid, owner_rights);
+        FreeSid(owner_rights);
+    }
+    return same;
+}
+
+int pal_fs_is_private(const char* path) {
+    /* No permission bits: private when the owner is the user (or SYSTEM, or the
+     * Administrators group, which an elevated token gives as owner) and every ACE that
+     * allows names one of them. Inherit-only ACEs count: they are what a file created
+     * inside will get, and Windows lets anyone traverse a directory by default. */
+    wchar_t* wpath = pal_win32_widen(path);
+    if (wpath == NULL) {
+        SetLastError(ERROR_INVALID_NAME);
+        return -1;
+    }
+    const SECURITY_INFORMATION what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    DWORD sd_size = 0;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (!GetFileSecurityW(wpath, what, NULL, 0, &sd_size) && GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+        sd = (PSECURITY_DESCRIPTOR)malloc(sd_size);
+        if (sd != NULL && !GetFileSecurityW(wpath, what, sd, sd_size, &sd_size)) {
+            free(sd);
+            sd = NULL;
+        }
+    }
+    free(wpath);
+    PSID owner = NULL;
+    PACL dacl = NULL;
+    BOOL defaulted = FALSE;
+    BOOL has_dacl = FALSE;
+    if (sd == NULL || !GetSecurityDescriptorOwner(sd, &owner, &defaulted)
+        || !GetSecurityDescriptorDacl(sd, &has_dacl, &dacl, &defaulted)) {
+        free(sd);
+        return -1;
+    }
+    if (!has_dacl) {
+        dacl = NULL;
+    }
+    HANDLE token = NULL;
+    TOKEN_USER* tu = NULL;
+    DWORD need = 0;
+    int result = -1;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        GetTokenInformation(token, TokenUser, NULL, 0, &need);
+        tu = need > 0 ? (TOKEN_USER*)malloc(need) : NULL;
+        if (tu != NULL && GetTokenInformation(token, TokenUser, tu, need, &need)) {
+            PSID user = tu->User.Sid;
+            /* A NULL DACL gives everyone full access. */
+            result = owner != NULL && dacl != NULL && pal_win32_private_trustee(owner, user);
+            for (DWORD i = 0; result == 1 && i < dacl->AceCount; i++) {
+                ACE_HEADER* ace = NULL;
+                if (!GetAce(dacl, i, (LPVOID*)&ace)) {
+                    result = -1;
+                    break;
+                }
+                switch (ace->AceType) {
+                    case ACCESS_DENIED_ACE_TYPE:
+                    case ACCESS_DENIED_CALLBACK_ACE_TYPE:
+                    case ACCESS_DENIED_OBJECT_ACE_TYPE:
+                    case ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE:
+                        break;
+                    case ACCESS_ALLOWED_ACE_TYPE:
+                    case ACCESS_ALLOWED_CALLBACK_ACE_TYPE:
+                        /* Both lay out their SID at the same place. */
+                        result = pal_win32_private_trustee((PSID)&((ACCESS_ALLOWED_ACE*)ace)->SidStart, user);
+                        break;
+                    default:
+                        /* Any other kind may allow someone: not private. */
+                        result = 0;
+                        break;
+                }
+            }
+        }
+        CloseHandle(token);
+    }
+    free(tu);
+    free(sd);
+    return result;
+}
+
 int pal_fs_set_mode(const char* path, int mode) {
     /* The mode on Windows: only the owner's write bit, as the read-only attribute. */
     wchar_t* wpath = pal_win32_widen(path);

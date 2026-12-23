@@ -9,6 +9,12 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`fs.is_private(path)`: a file or a directory for its user alone**. Under POSIX the effective
+  user owns it and `mode & 0o077` is 0; under Windows the user, SYSTEM or the Administrators group
+  owns it and its access list allows nobody else. And under Windows, `fs.mkdir` and `fs.mkdir_all`
+  with a mode that gives nothing to the group and the others (0o700) now create each directory with
+  a protected access list for the user and SYSTEM alone, as POSIX does; before, the mode was
+  ignored and the directory took what its parent passed on. Guide chapter 69.2.
 - **A message's call id and its trace: `lang.actor.message_id()`, `trace_id()` and
   `trace_begin(traceparent, tracestate)`**. Every call has an id of 128 bits, 32 lowercase
   hexadecimal digits, a call without a reply too, kept when it is sent again; a handling keys an
