@@ -178,5 +178,8 @@ int kqvm_actor_throw_uncrossable(struct kqvm_cpu* cpu, uint8_t opcode);
 /* "wait": the message of `token` taken back out of the target's overflow queue, its sender no
  * longer waiting -- 1, or 0 when it already entered the mailbox. */
 int kqvm_actor_withdraw_queued(struct kqvm_actor_registry* reg, uint64_t target_id, uint64_t token);
+/* "wait": the message of an `await` whose reply is `correlation`, still waiting for room in
+ * `target_id`'s mailbox, taken back -- 1, or 0 when it entered the mailbox (or no such actor). */
+int kqvm_actor_withdraw_queued_call(struct kqvm_actor_registry* reg, uint64_t target_id, uint64_t correlation);
 
 #endif /* KQVM_ACTOR_GLUE_H */

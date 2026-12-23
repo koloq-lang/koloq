@@ -397,7 +397,11 @@ policy:
   thread); the token takes part in the wait graph, hence the deadlock `A -> B -> A`.
   `kqvm_actor_mailbox_pop` admits the waiting messages as room frees up, and
   resolves their tokens. Past the call timeout, the message is taken back from the queue
-  (`kqvm_actor_withdraw_queued`).
+  (`kqvm_actor_withdraw_queued`). An `await` has no admission token: it waits for its reply
+  only, under the same limit (its `within`, else the call timeout); when that passes while its
+  message is still in the overflow queue, the message is taken back by its reply's correlation
+  (`kqvm_actor_withdraw_queued_call`) and the `await` raises `MailboxFullException`, not
+  `ActorTimeoutException`.
 
 The scheduler's `pending` count follows an overflowing message from its entry, and a
 `drop-oldest` replacement in place of the one it removes.
