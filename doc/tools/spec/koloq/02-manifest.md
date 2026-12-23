@@ -258,8 +258,9 @@ root's `[patch]` (in a workspace, the workspace root's) applies.
    lowercase ASCII letter then lowercase letters, digits, `_` and `-`
    (`[application].name is one segment of a published name: …, got "Forge.x"`); another
    key is refused (`unknown key `title` in [application]; allowed: name`). The table in a
-   package that is not the root of a workspace is an error: `[application] is not allowed
-   in a package that is not the root of a workspace`.
+   package that is not the root of a workspace is an error, with the code of the mesh:
+   `error[KAM-E101]: [application] is not allowed in a package that is not the root of a
+   workspace`.
 
 *(tested by `T/workspace_completion`, `NT/workspace_test.kq`)*
 
@@ -629,7 +630,12 @@ they mean, and the VS Code extension reads the same file to complete and documen
      in the element, or an inline value`; an array table is never written as one table
      (`[call]`: `[[call]] is an array table: write each element under its own [[call]]
      header`). A header is told by its line, whatever spaces come before it or comment after
-     it.
+     it. These forms are read on the text, before the tables are judged: a header whose first
+     table the schema describes is refused for its form even when no schema describes the
+     table it makes (`[bus.actors.cart]: a header has two levels at most: write the rest as
+     dotted keys of [bus.actors]`, `[access.name."kam:cart"]: an element of [[access.name]]
+     has no sub-table: …`), and the tables it alone made are not reported again as unknown; a
+     header whose first table is koloq's own keeps TOML's forms.
      `files = ["<kind>"]`: the presence of that `[[file]]` applies the schema to that file
      alone (a `security.toml` in a package without `[mesh]`); a kind no `[[file]]`
      declares is an error.
@@ -742,7 +748,10 @@ they mean, and the VS Code extension reads the same file to complete and documen
    follows 10`; `error[KAM-E121]: koloq.toml:14: the name `cart` is already declared at
    line 9`; `error[KAM-E104]: koloq.toml:14: route GET /one/{key}: {key} is refused: the URL
    of this name carries no actor's key`; `warning: koloq.toml:12: [bus] has no effect: the
-   package declares none of [mesh]`. A key's `message` is added after `: `.
+   package declares none of [mesh]`; `default in [[config]] is not allowed with required =
+   true` (a condition `is_not` that fails). A key's `message` is added after `: ` to the
+   failure of its pattern, of its conditions and of the keys it goes with, never to a value of
+   the wrong type or out of range.
 6. **What the built package keeps**: `[schemas]` of `kqp.toml` (9.3 rule 4 ter), one key per
    schema applied, its `sha256:`, and the base of an extension applied: `runtime` alone for a
    package with a runtime directory, `runtime` and `mesh` under Actor Mesh. `verify-build` refuses a schema of this toolchain that
