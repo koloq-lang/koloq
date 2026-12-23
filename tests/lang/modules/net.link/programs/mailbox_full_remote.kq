@@ -1,0 +1,186 @@
+/*
+A bounded mailbox and the calls of another node. node-b's Busy holds two messages at most
+(`[mailbox] limit = 2`, `when_full = "wait"`): node-a keeps it on a slow call and fills its
+mailbox, then
+- "refused": a call that waits for a reply is refused as it arrives, without waiting for room,
+  and node-a's MailboxFullException says how long to wait (retry_after_ms, from 100 to 30000);
+  a call without a reply is dropped and counted on node-b, nothing comes back;
+- "bound": the calls from the link count under the bound as local ones do: a call without a
+  reply from node-b's own Prober waits for room, which never comes before its limit
+  (`call_wait_timeout`), and gets MailboxFullException;
+- "oldest": node-b's Keeper (`when_full = "drop-oldest"`) never drops a call of the link to make
+  room: its mailbox full of the link's calls, node-b's own call is dropped and counted instead,
+  and the mailbox never goes past its bound.
+*/
+
+program mailbox_full_remote
+
+import io
+import os
+import fs
+import fs.temp
+import sys
+import time
+import process
+import net.socket
+import net.link
+import lang.actor
+
+actor interface BusyApi {
+    fn slow(ms : int64) -> int64
+    fn ping() -> int64
+    fn note()
+    fn counts() -> string
+}
+
+actor interface ProberApi {
+    fn probe(b : BusyApi) -> string
+}
+
+actor class Busy extends Actor implements BusyApi {
+    var pings : int64 = 0
+    var notes : int64 = 0
+
+    fn slow(ms : int64) -> int64 {
+        time.sleep(time.Duration.from_millis(ms))
+        return ms
+    }
+
+    fn ping() var -> int64 {
+        self.pings = self.pings + 1
+        return self.pings
+    }
+
+    fn note() var {
+        self.notes = self.notes + 1
+    }
+
+    fn counts() -> string {
+        return "{self.pings} ping(s), {self.notes} note(s), dropped {lang.actor.info_of(self()).dropped()}"
+    }
+}
+
+// Busy's twin under "drop-oldest"
+actor class Keeper extends Actor implements BusyApi {
+    var pings : int64 = 0
+    var notes : int64 = 0
+
+    fn slow(ms : int64) -> int64 {
+        time.sleep(time.Duration.from_millis(ms))
+        return ms
+    }
+
+    fn ping() var -> int64 {
+        self.pings = self.pings + 1
+        return self.pings
+    }
+
+    fn note() var {
+        self.notes = self.notes + 1
+    }
+
+    fn counts() -> string {
+        return "{self.pings} ping(s), {self.notes} note(s), dropped {lang.actor.info_of(self()).dropped()}"
+    }
+}
+
+// On node-b: a local call to Busy while the link's calls fill its mailbox.
+actor class Prober extends Actor implements ProberApi {
+    fn probe(b : BusyApi) -> string {
+        try {
+            b.note()
+            return "sent, no exception"
+        } catch (e : MailboxFullException) {
+            return "MailboxFullException, retry_after_ms {e.retry_after_ms}"
+        }
+    }
+}
+
+fn local_socket() -> net.socket.Socket {
+    return net.socket.Socket.create(net.socket.AddressFamily.LOCAL, net.socket.SocketType.STREAM)
+}
+
+fn main() -> int32 {
+    var args : array<string, 0> = os.args()
+    if args.len() > 2 and args[1] == "peer" {
+        return peer(args[2])
+    }
+    val mode : string = args.len() > 1 ? args[1] : "refused"
+    var path : string = fs.temp.temp_dir() + "/kq_mbx_{sys.process_id()}.sock"
+    if fs.exists(path) {
+        fs.remove(path)
+    }
+    var server : net.socket.Socket = local_socket()
+    server.bind_path(path)
+    server.listen(4)
+    var cmd : process.Command = process.Command.create(os.get_env_or("KOLOQ_CHECK_VM", "kqvm"))
+    _ = cmd.arg("--host")
+    _ = cmd.arg("--node")
+    _ = cmd.arg("node-b")
+    _ = cmd.arg(args[0])
+    _ = cmd.arg("peer")
+    _ = cmd.arg(path)
+    var c : process.Child = cmd.start()
+    var control : net.socket.Socket = server.accept()
+    var data : net.socket.Socket = server.accept()
+    val l : net.link.Link = net.link.adopt_local("node-b", control.raw(), data.raw())
+    var ready : net.socket.Socket = server.accept()
+    ready.close()
+    val target : string = mode == "oldest" ? "kam://test/shop/keeper/1" : "kam://test/shop/busy/1"
+    val busy : BusyApi = net.link.remote<BusyApi>(l, target, 1)
+    val prober : ProberApi = net.link.remote<ProberApi>(l, "kam://test/shop/prober/1", 1)
+
+    // Busy on a slow call, then its mailbox full of two calls from the link
+    var held : future<int64> = async busy.slow(800)
+    time.sleep(time.Duration.from_millis(150))
+    var first : future<int64> = async busy.ping()
+    var second : future<int64> = async busy.ping()
+    time.sleep(time.Duration.from_millis(100))
+    if mode == "bound" or mode == "oldest" {
+        var said : string = await prober.probe(busy)
+        io.println("node-b's own call, the mailbox full of the link's: {said}")
+    } else {
+        try {
+            _ = await busy.ping()
+            io.println("never: the third call came in")
+        } catch (e : MailboxFullException) {
+            val advised : bool = e.retry_after_ms >= 100 and e.retry_after_ms <= 30000
+            io.println("refused as it arrived: MailboxFullException, a delay advised {advised}")
+        }
+        busy.note()
+    }
+    _ = await held
+    var a : int64 = await first
+    var b : int64 = await second
+    io.println("the two calls in the mailbox ran: {a}, {b}")
+    var counts : string = await busy.counts()
+    io.println("node-b: {counts}")
+    await l.close()
+    io.println("node-b ended: {c.wait().code()}")
+    server.close()
+    fs.remove(path)
+    return 0
+}
+
+fn peer(path : string) -> int32 {
+    var control : net.socket.Socket = local_socket()
+    control.connect_path(path)
+    var data : net.socket.Socket = local_socket()
+    data.connect_path(path)
+    val l : net.link.Link = net.link.adopt_local("node-a", control.raw(), data.raw())
+    val busy : Busy = spawn<Busy>()
+    net.link.bind(busy, "kam://test/shop/busy/1", 1, 1)
+    val keeper : Keeper = spawn<Keeper>()
+    net.link.bind(keeper, "kam://test/shop/keeper/1", 1, 1)
+    val prober : Prober = spawn<Prober>()
+    net.link.bind(prober, "kam://test/shop/prober/1", 1, 1)
+    var ready : net.socket.Socket = local_socket()
+    ready.connect_path(path)
+    ready.close()
+    var open : bool = await l.is_open()
+    while open {
+        time.sleep(time.Duration.from_millis(20))
+        open = await l.is_open()
+    }
+    return 0
+}

@@ -1512,12 +1512,15 @@ FILE* pal_fopen_read_write(const char* path) {
     return f;
 }
 
-static int pal_win32_mkdir_one(const char* path, int tolerate_existing) {
+static PSECURITY_DESCRIPTOR pal_win32_owner_only_sd(int inherit);
+
+/* `sa` NULL: the directory takes what its parent passes on. */
+static int pal_win32_mkdir_one(const char* path, int tolerate_existing, SECURITY_ATTRIBUTES* sa) {
     wchar_t* wpath = pal_win32_widen(path);
     if (wpath == NULL) {
         return 0;
     }
-    int ok = CreateDirectoryW(wpath, NULL) != 0;
+    int ok = CreateDirectoryW(wpath, sa) != 0;
     if (!ok && tolerate_existing && GetLastError() == ERROR_ALREADY_EXISTS) {
         /* os.makedirs(exist_ok=True) still fails when the path is a FILE */
         DWORD attrs = GetFileAttributesW(wpath);
@@ -1527,9 +1530,9 @@ static int pal_win32_mkdir_one(const char* path, int tolerate_existing) {
     return ok;
 }
 
-int pal_fs_mkdir(const char* path, int parents) {
+static int pal_win32_mkdir_path(const char* path, int parents, SECURITY_ATTRIBUTES* sa) {
     if (!parents) {
-        return pal_win32_mkdir_one(path, 0);
+        return pal_win32_mkdir_one(path, 0, sa);
     }
     char buf[4096];
     size_t len = strlen(path);
@@ -1553,12 +1556,16 @@ int pal_fs_mkdir(const char* path, int parents) {
         }
         char saved = buf[i];
         buf[i] = '\0';
-        if (!pal_win32_mkdir_one(buf, 1)) {
+        if (!pal_win32_mkdir_one(buf, 1, sa)) {
             return 0;
         }
         buf[i] = saved;
     }
-    return pal_win32_mkdir_one(buf, 1);
+    return pal_win32_mkdir_one(buf, 1, sa);
+}
+
+int pal_fs_mkdir(const char* path, int parents) {
+    return pal_win32_mkdir_path(path, parents, NULL);
 }
 
 /* shutil.rmtree, which on Windows (3.8+) removes a junction or a directory
@@ -1852,6 +1859,98 @@ int pal_fs_mode(const char* path) {
     return mode;
 }
 
+/* A trustee a private path may name: the user, SYSTEM, the Administrators group, or
+ * OWNER RIGHTS and CREATOR OWNER, which stand for the owner. */
+static int pal_win32_private_trustee(PSID sid, PSID user) {
+    if (EqualSid(sid, user) || IsWellKnownSid(sid, WinLocalSystemSid) || IsWellKnownSid(sid, WinBuiltinAdministratorsSid)
+        || IsWellKnownSid(sid, WinCreatorOwnerSid)) {
+        return 1;
+    }
+    static SID_IDENTIFIER_AUTHORITY creator = SECURITY_CREATOR_SID_AUTHORITY;
+    PSID owner_rights = NULL;
+    int same = 0;
+    if (AllocateAndInitializeSid(&creator, 1, SECURITY_CREATOR_OWNER_RIGHTS_RID, 0, 0, 0, 0, 0, 0, 0, &owner_rights)) {
+        same = EqualSid(sid, owner_rights);
+        FreeSid(owner_rights);
+    }
+    return same;
+}
+
+int pal_fs_is_private(const char* path) {
+    /* No permission bits: private when the owner is the user (or SYSTEM, or the
+     * Administrators group, which an elevated token gives as owner) and every ACE that
+     * allows names one of them. Inherit-only ACEs count: they are what a file created
+     * inside will get, and Windows lets anyone traverse a directory by default. */
+    wchar_t* wpath = pal_win32_widen(path);
+    if (wpath == NULL) {
+        SetLastError(ERROR_INVALID_NAME);
+        return -1;
+    }
+    const SECURITY_INFORMATION what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    DWORD sd_size = 0;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (!GetFileSecurityW(wpath, what, NULL, 0, &sd_size) && GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+        sd = (PSECURITY_DESCRIPTOR)malloc(sd_size);
+        if (sd != NULL && !GetFileSecurityW(wpath, what, sd, sd_size, &sd_size)) {
+            free(sd);
+            sd = NULL;
+        }
+    }
+    free(wpath);
+    PSID owner = NULL;
+    PACL dacl = NULL;
+    BOOL defaulted = FALSE;
+    BOOL has_dacl = FALSE;
+    if (sd == NULL || !GetSecurityDescriptorOwner(sd, &owner, &defaulted)
+        || !GetSecurityDescriptorDacl(sd, &has_dacl, &dacl, &defaulted)) {
+        free(sd);
+        return -1;
+    }
+    if (!has_dacl) {
+        dacl = NULL;
+    }
+    HANDLE token = NULL;
+    TOKEN_USER* tu = NULL;
+    DWORD need = 0;
+    int result = -1;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        GetTokenInformation(token, TokenUser, NULL, 0, &need);
+        tu = need > 0 ? (TOKEN_USER*)malloc(need) : NULL;
+        if (tu != NULL && GetTokenInformation(token, TokenUser, tu, need, &need)) {
+            PSID user = tu->User.Sid;
+            /* A NULL DACL gives everyone full access. */
+            result = owner != NULL && dacl != NULL && pal_win32_private_trustee(owner, user);
+            for (DWORD i = 0; result == 1 && i < dacl->AceCount; i++) {
+                ACE_HEADER* ace = NULL;
+                if (!GetAce(dacl, i, (LPVOID*)&ace)) {
+                    result = -1;
+                    break;
+                }
+                switch (ace->AceType) {
+                    case ACCESS_DENIED_ACE_TYPE:
+                    case ACCESS_DENIED_CALLBACK_ACE_TYPE:
+                    case ACCESS_DENIED_OBJECT_ACE_TYPE:
+                    case ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE:
+                        break;
+                    case ACCESS_ALLOWED_ACE_TYPE:
+                    case ACCESS_ALLOWED_CALLBACK_ACE_TYPE:
+                        /* Both lay out their SID at the same place. */
+                        result = pal_win32_private_trustee((PSID)&((ACCESS_ALLOWED_ACE*)ace)->SidStart, user);
+                        break;
+                    default:
+                        /* Any other kind may allow someone: not private. */
+                        result = 0;
+                        break;
+                }
+            }
+        }
+        CloseHandle(token);
+    }
+    free(tu);
+    free(sd);
+    return result;
+}
+
 int pal_fs_set_mode(const char* path, int mode) {
     /* The mode on Windows: only the owner's write bit, as the read-only attribute. */
     wchar_t* wpath = pal_win32_widen(path);
@@ -1873,10 +1972,23 @@ int pal_fs_set_mode(const char* path, int mode) {
 }
 
 int pal_fs_mkdir_mode(const char* path, int parents, int mode) {
-    /* The mode is ignored: the profile directories (%APPDATA%, %LOCALAPPDATA%)
-     * are private to the user already. */
-    (void)mode;
-    if (!pal_fs_mkdir(path, parents)) {
+    /* Windows has no mode bits. A mode that gives nothing to the group and the others
+     * (0700) makes each directory created private, as mkdtemp does: its user and SYSTEM
+     * alone, nothing inherited from the directory above, and what is created inside
+     * inherits that. Any other mode: what the parent passes on. A directory that existed
+     * already is left as it is, as POSIX leaves it. */
+    PSECURITY_DESCRIPTOR sd = NULL;
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, FALSE };
+    if ((mode & 077) == 0) {
+        sd = pal_win32_owner_only_sd(1);
+        if (sd == NULL) {
+            return 0;   /* never a directory that looks private and is not */
+        }
+        sa.lpSecurityDescriptor = sd;
+    }
+    int made = pal_win32_mkdir_path(path, parents, sd != NULL ? &sa : NULL);
+    LocalFree(sd);
+    if (!made) {
         return 0;
     }
     wchar_t* wpath = pal_win32_widen(path);

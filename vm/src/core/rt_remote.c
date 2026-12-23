@@ -591,17 +591,30 @@ static void frozen_full_text(char* text, size_t cap, int frozen, const char* kin
 
 /* An exception of `type_name` (root), in transit as a callee's failure is (a transfer's address in
  * a UINT64), for the call that waits; NONE when it cannot be made. */
-static kqvm_val_t failure_in_transit(const char* type_name_, const char* message, const char* target,
-                                    const char* detail) {
+static kqvm_val_t failure_in_transit_after(const char* type_name_, const char* message, const char* target,
+                                          const char* detail, uint64_t retry_after_ms) {
     kqvm_value_transfer_t* t = kqvm_value_transfer_blank(g_rtti, g_globals, (size_t)1 << 16);
     if (t == NULL) return kqvm_val_none();
-    uint64_t exc = kqvm_actor_new_remote_exception(kqvm_value_transfer_cpu(t), type_name_, message, target, detail);
+    kqvm_cpu_t* tc = kqvm_value_transfer_cpu(t);
+    uint64_t exc = kqvm_actor_new_remote_exception(tc, type_name_, message, target, detail);
     if (exc == 0) {
         kqvm_value_transfer_free(t);
         return kqvm_val_none();
     }
+    kqvm_type_id_t etype = 0;
+    int64_t off = -1;
+    if (retry_after_ms != 0 && kqvm_heap_object_type_at(tc->mem, exc, &etype) &&
+        kqvm_rtti_field_offset_by_name(tc->rtti, etype, "retry_after_ms", &off)) {
+        int64_t ms = retry_after_ms > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)retry_after_ms;
+        memcpy(kqvm_mem_ptr(tc->mem, exc + (uint64_t)off), &ms, sizeof ms);
+    }
     kqvm_val_t v = kqvm_value_transfer_finish(t, kqvm_val_address(KQVM_TYPE_ADDRESS, exc));
     return kqvm_val_u64(KQVM_TYPE_UINT64, v.as.u64);
+}
+
+static kqvm_val_t failure_in_transit(const char* type_name_, const char* message, const char* target,
+                                    const char* detail) {
+    return failure_in_transit_after(type_name_, message, target, detail, 0);
 }
 
 /* ---- The calls waiting ----------------------------------------------------------------------- */
@@ -622,6 +635,19 @@ static void call_free(kqvm_remote_call_t* c) {
     free(c->target);
     free(c->bytes);
     free(c);
+}
+
+/* The call failed with `type`, its field `retry_after_ms` set to `retry_after_ms` when the class has
+ * one (MailboxFullException). */
+static void call_fail_after(kqvm_remote_call_t* c, const char* type, const char* message, const char* detail,
+                            uint64_t retry_after_ms) {
+    kqvm_val_t failure = failure_in_transit_after(type, message, c->target, detail, retry_after_ms);
+    if (failure.tag == KQVM_TYPE_UINT64) {
+        kqvm_actor_registry_fail_reply_with(g_reg, c->correlation, failure);
+    } else {
+        kqvm_actor_registry_fail_reply(g_reg, c->correlation);
+    }
+    call_free(c);
 }
 
 static void call_fail(kqvm_remote_call_t* c, const char* type, const char* message, const char* detail) {
@@ -1228,6 +1254,18 @@ int kqvm_remote_post(kqvm_cpu_t* cpu, uint64_t proxy, uint64_t link, const char*
     m.caller.node.len = (uint32_t)strlen(node);
     m.caller.actor.bytes = sender_url;
     m.caller.actor.len = (uint32_t)strlen(sender_url);
+    /* the call context of Koloq (2.4 r. 13 ter): the values the sender's handling inherited or set, and
+     * its cancellation, which a call without a reply does not carry -- nobody waits for it */
+    const kqvm_call_context_t* ctx = cpu->call_ctx;
+    m.value_count = 0;
+    for (uint8_t i = 0; ctx != NULL && i < ctx->count && i < KQVM_FRAME_MAX_VALUES; i++) {
+        m.keys[i].bytes = ctx->values[i].key;
+        m.keys[i].len = ctx->values[i].key_len;
+        m.values[i].bytes = ctx->values[i].value;
+        m.values[i].len = ctx->values[i].value_len;
+        m.value_count++;
+    }
+    m.cancelled = kind != KQVM_ACTOR_MSG_CALL && kqvm_cancel_token_cancelled(cpu->call_token) ? 1u : 0u;
     m.arg_count = n;
     m.args = args;
     m.args_len = args_len;
@@ -1314,11 +1352,16 @@ static void write_control(uint64_t link, kqvm_frame_buf_t* b) {
     kqvm_frame_buf_free(b);
 }
 
-static void send_refusal(uint64_t link, uint64_t frame, uint8_t reason, const char* text) {
+/* A REFUSAL advising `retry_after_ms` before calling again (0 for none). */
+static void send_refusal_after(uint64_t link, uint64_t frame, uint8_t reason, const char* text, uint64_t retry_after_ms) {
     kqvm_frame_buf_t b;
     kqvm_frame_buf_init(&b);
-    kqvm_frame_write_refusal(&b, frame, reason, text, strlen(text));
+    kqvm_frame_write_refusal(&b, frame, reason, text, strlen(text), retry_after_ms);
     write_control(link, &b);
+}
+
+static void send_refusal(uint64_t link, uint64_t frame, uint8_t reason, const char* text) {
+    send_refusal_after(link, frame, reason, text, 0);
 }
 
 /* Under g_mutex: whether the message `sequence` of `sender` at `epoch` to `actor` by `link` comes
@@ -1420,6 +1463,21 @@ char* kqvm_remote_caller_of(kqvm_actor_registry_t* reg, int in_message, uint64_t
         caller_part(code ? kqvm_link_namespace() : ""), caller_part(kqvm_link_node()), caller_part(url),
         caller_part(""), caller_part(""), caller_part("")};
     return caller_compose(kind, parts);
+}
+
+/* The sender of the MESSAGE `m` come by `link`, as `self.sender()` gives it: the proxy of the actor
+ * that sent it, by its identity and epoch, going by `link` -- one proxy for an identity and an
+ * epoch, the one a reference by identity gives too (net.link.remote); KQVM_ACTOR_NO_SENDER for a
+ * sender without an identity (the program, an actor not bound). The identity is what the other node
+ * wrote: never an actor of this node, whose identity a message from another cannot claim. */
+static uint64_t remote_sender(uint64_t link, const kqvm_frame_message_t* m) {
+    char url[KQVM_REMOTE_URL_MAX];
+    if (m->sender.len == 0 || m->sender.len >= sizeof url) return KQVM_ACTOR_NO_SENDER;
+    memcpy(url, m->sender.bytes, m->sender.len);
+    url[m->sender.len] = '\0';
+    if (kqvm_remote_bound(url) != KQVM_ACTOR_NIL) return KQVM_ACTOR_NO_SENDER;
+    uint64_t proxy = kqvm_remote_reference(g_reg, link, url, m->sender_epoch, "");
+    return proxy != KQVM_ACTOR_NIL ? proxy : KQVM_ACTOR_NO_SENDER;
 }
 
 static void on_message(uint64_t link, const uint8_t* body, size_t len) {
@@ -1597,13 +1655,68 @@ static void on_message(uint64_t link, const uint8_t* body, size_t len) {
             }
         }
     }
+    /* the values of its call context, which its handling inherits and its own calls carry on; a
+     * cancelled call runs as a call cancelled here: its handling sees it at its next await */
+    const char* unready = NULL;   /* why the message is refused before it is posted, NULL: it is not */
+    uint8_t reason = KQVM_REFUSED_UNREADABLE;
+    /* defensive past the frame's reader, which refuses a text past 256 bytes already: an empty key
+     * is the one it lets through */
+    for (uint8_t i = 0; i < m->value_count && unready == NULL; i++) {
+        if (m->keys[i].len == 0 || m->keys[i].len > KQVM_CALL_CONTEXT_BYTES || m->values[i].len > KQVM_CALL_CONTEXT_BYTES) {
+            unready = "a value of the call context cannot be read";
+        }
+    }
+    kqvm_call_context_t* ctx = NULL;
+    for (uint8_t i = 0; i < m->value_count && unready == NULL; i++) {
+        kqvm_call_context_t* next = kqvm_call_context_with(ctx, m->keys[i].bytes, m->keys[i].len, m->values[i].bytes,
+                                                           m->values[i].len);
+        kqvm_call_context_release(ctx);
+        ctx = next;
+        if (ctx == NULL) {
+            unready = "out of memory";   /* every value was checked above: only memory is missing */
+            reason = KQVM_REFUSED_MAILBOX_FULL;
+        }
+    }
+    /* a call that comes cancelled never runs: without its token, it is refused (a call without a
+     * reply carries no cancellation: its flag is not read) */
+    int cancelled = kind != KQVM_ACTOR_MSG_CALL && m->cancelled;
+    if (unready == NULL && cancelled && token == NULL) {
+        unready = "out of memory";
+        reason = KQVM_REFUSED_MAILBOX_FULL;
+    }
+    if (unready != NULL) {
+        send_refusal_after(link, m->frame, reason, unready,
+                           reason == KQVM_REFUSED_MAILBOX_FULL ? KQVM_ADVISED_DELAY_UNMEASURED_MS : 0);
+        for (uint32_t i = 0; i < m->arg_count; i++) kqvm_value_transfer_drop(vals[i]);
+        kqvm_call_context_release(ctx);
+        kqvm_cancel_token_release(token);
+        free(chain);
+        free(caller);
+        free(m);
+        return;
+    }
+    if (cancelled) kqvm_cancel_token_cancel(token);
     /* its trace, kept for its handling; one that cannot be read is none, never a refusal (frames.md, "The trace") */
     char* trace = kqvm_trace_make(m->traceparent.bytes, m->traceparent.len, m->tracestate.bytes, m->tracestate.len);
-    if (!kqvm_actor_mailbox_post_remote(kqvm_actor_dispatch_scheduler(g_reg, actor), actor, method, vals, m->arg_count,
-                                       kind, link, kind == KQVM_ACTOR_MSG_CALL ? 0 : m->correlation, deadline,
-                                       token, chain, caller, call_id, trace)) {
+    uint32_t retry_ms = 0;
+    uint64_t sender = remote_sender(link, m);
+    int posted = kqvm_actor_mailbox_post_remote(kqvm_actor_dispatch_scheduler(g_reg, actor), actor, method, vals,
+                                               m->arg_count, kind, link, kind == KQVM_ACTOR_MSG_CALL ? 0 : m->correlation,
+                                               deadline, token, ctx, chain, caller, call_id, trace, sender, &retry_ms);
+    if (posted != 1) {
         for (uint32_t i = 0; i < m->arg_count; i++) kqvm_value_transfer_drop(vals[i]);
-        send_refusal(link, m->frame, KQVM_REFUSED_MAILBOX_FULL, "out of memory");
+        if (posted == KQVM_REMOTE_POST_FULL) {
+            /* refused before it entered (frames.md, "A full mailbox"): its caller, when it waits for a
+             * reply, is told how long to wait; a call without a reply is dropped, nothing goes back */
+            if (kind != KQVM_ACTOR_MSG_CALL) {
+                send_refusal_after(link, m->frame, KQVM_REFUSED_MAILBOX_FULL, "the mailbox is full", retry_ms);
+            }
+        } else {
+            /* no room in this node's memory: refused as a full mailbox, with the delay advised
+             * while nothing is measured */
+            send_refusal_after(link, m->frame, KQVM_REFUSED_MAILBOX_FULL, "out of memory",
+                               KQVM_ADVISED_DELAY_UNMEASURED_MS);
+        }
     }
     free(m);
 }
@@ -1648,8 +1761,8 @@ static void on_reply(uint64_t link, const uint8_t* body, size_t len) {
     char cls[KQVM_REMOTE_NAME_MAX], text[KQVM_REMOTE_NAME_MAX];
     snprintf(cls, sizeof cls, "%.*s", (int)r.class_name.len, r.class_name.bytes);
     snprintf(text, sizeof text, "%.*s", (int)r.text.len, r.text.bytes);
-    /* an exception whose object has no writing (a field of a pointer: a VM's own, as ActorException's
-     * `cause`) comes back by its class and its text when this program has that class */
+    /* an exception whose object has no writing (a field that cannot be written: a pointer of the
+     * program's own) comes back by its class and its text when this program has that class */
     kqvm_type_id_t known = cls[0] != '\0' ? kqvm_rtti_find_type_by_name(g_rtti, cls) : 0;
     kqvm_type_id_t root = known != 0 ? kqvm_rtti_find_type_by_name(g_rtti, "koloq_exception") : 0;
     if (root != 0 && kqvm_rtti_is_from(g_rtti, known, root)) {
@@ -1663,7 +1776,8 @@ static void on_refusal(uint64_t link, const uint8_t* body, size_t len) {
     uint64_t frame = 0;
     uint8_t reason = 0;
     kqvm_frame_str_t text;
-    if (kqvm_frame_read_refusal(body, len, &frame, &reason, &text) != KQVM_FRAME_OK) return;
+    uint64_t retry_after_ms = 0;
+    if (kqvm_frame_read_refusal(body, len, &frame, &reason, &text, &retry_after_ms) != KQVM_FRAME_OK) return;
     pal_mutex_lock(g_mutex);
     kqvm_remote_call_t* c = call_take_locked(0, link, frame);
     pal_mutex_unlock(g_mutex);
@@ -1686,9 +1800,9 @@ static void on_refusal(uint64_t link, const uint8_t* body, size_t len) {
         message = "the reference names no actor any more";
         break;
     case KQVM_REFUSED_MAILBOX_FULL:
-        type = "koloq_mailbox_full_exception";
-        message = "the mailbox is full";
-        break;
+        /* its node advises how long to wait: MailboxFullException.retry_after_ms */
+        call_fail_after(c, "koloq_mailbox_full_exception", "the mailbox is full", detail, retry_after_ms);
+        return;
     case KQVM_REFUSED_FROZEN_FULL:
         /* the actor's node says what lacked room, where, for which actor: its text is the message */
         type = "koloq_frozen_exception";

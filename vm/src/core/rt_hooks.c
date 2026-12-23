@@ -104,78 +104,136 @@ uint64_t kqvm_actor_before_await_target(kqvm_actor_t* actor) {
     return actor->hook_before_await;
 }
 
-/* Runs lifecycle hook `target` synchronously on the actor's own CPU with
- * `args`, as onError runs (kqvm_actor_invoke_on_error): the in-flight message's
- * state is saved around it and restored after, whatever the hook did. Returns
- * 1 when the hook completed, 0 when it raised or faulted, with its uncaught
- * exception (0 if none) in *out_exc. */
-static int kqvm_actor_run_hook_sync(kqvm_actor_registry_t* reg, kqvm_actor_t* actor, uint64_t target,
-                                   kqvm_val_t* args, uint32_t arg_count, uint64_t* out_exc) {
+/* Saves into actor->hook_wait the in-flight message's state a hook's frame stands in for. */
+static void kqvm_actor_hook_save(kqvm_actor_t* actor) {
     kqvm_cpu_t* cpu = &actor->cpu;
-    kqvm_status_t saved_status = cpu->status;
-    uint8_t saved_fault_opcode = cpu->fault_opcode;
-    uint64_t saved_sender = cpu->current_sender;
-    uint64_t saved_exc = cpu->last_uncaught_exc_addr;
-    int saved_expects_reply = actor->msg_expects_reply;
-    int saved_is_signal = actor->msg_is_signal;
-    kqvm_type_id_t saved_signal_type = actor->msg_signal_type;
-    uint32_t saved_signal_rank = actor->msg_signal_rank;
-    kqvm_type_id_t saved_return_type = actor->msg_return_type;
-    size_t saved_reply_slot_addr = actor->msg_reply_slot_addr;
-    uint64_t saved_correlation_id = actor->msg_correlation_id;
-    uint64_t saved_remote_link = actor->msg_remote_link;
-    uint64_t saved_remote_correlation = actor->msg_remote_correlation;
-    int saved_is_lifecycle = actor->msg_is_lifecycle;
-    uint32_t saved_fn_name_idx = actor->msg_fn_name_idx;
-    const kqvm_rtti_table_t* saved_fn_names = actor->msg_fn_names;
+    actor->hook_wait.status = cpu->status;
+    actor->hook_wait.fault_opcode = cpu->fault_opcode;
+    actor->hook_wait.sender = cpu->current_sender;
+    actor->hook_wait.exc = cpu->last_uncaught_exc_addr;
+    actor->hook_wait.expects_reply = actor->msg_expects_reply;
+    actor->hook_wait.is_signal = actor->msg_is_signal;
+    actor->hook_wait.signal_type = actor->msg_signal_type;
+    actor->hook_wait.signal_rank = actor->msg_signal_rank;
+    actor->hook_wait.return_type = actor->msg_return_type;
+    actor->hook_wait.reply_slot_addr = actor->msg_reply_slot_addr;
+    actor->hook_wait.correlation_id = actor->msg_correlation_id;
+    actor->hook_wait.remote_link = actor->msg_remote_link;
+    actor->hook_wait.remote_correlation = actor->msg_remote_correlation;
+    actor->hook_wait.is_lifecycle = actor->msg_is_lifecycle;
+    actor->hook_wait.fn_name_idx = actor->msg_fn_name_idx;
+    actor->hook_wait.fn_names = actor->msg_fn_names;
+}
 
-    kqvm_actor_message_t msg;
-    memset(&msg, 0, sizeof msg);   /* every field the hook's message does not use: zero */
-    msg.method_id = target;
-    msg.chain = actor->msg_chain;   /* its message's wait chain, which the hook runs within (copied, not taken) */
-    msg.deadline_ns = actor->cpu.call_deadline_ns;
-    msg.args = args;
-    msg.arg_count = arg_count;
-    msg.sender_id = KQVM_ACTOR_NO_SENDER;
-    msg.kind = KQVM_ACTOR_MSG_CALL;
-    msg.correlation_id = 0;
-    msg.timer_name_idx = 0;
-    msg.is_lifecycle = 1;
-    msg.is_hook = 1;   /* its caller stays the one of the message it runs within */
-    msg.is_signal = 0;
-    msg.signal_type = 0;
-    msg.signal_rank = 0;
-    msg.next = NULL;
-
-    /* The message's own exception, if any, outlives the hook: rooted meanwhile. */
-    int exc_slot = saved_exc != 0 ? kqvm_cpu_root_push(cpu, saved_exc) : -1;
-    cpu->status = KQVM_STATUS_RUNNING;
-    kqvm_actor_setup_message_frame(reg, actor, &msg);
-    kqvm_actor_vm_hooks.run(actor);
+/* Ends the hook that ran or waited (kqvm_actor_run_hook_sync): the message's state given back,
+ * the hook's roots let go (its `method` argument's, `name_slot`, then the message's exception's).
+ * Returns 1 when the hook completed, 0 when it raised or faulted, with its uncaught exception
+ * (0 if none) in *out_exc. */
+int kqvm_actor_hook_end(kqvm_actor_t* actor, uint64_t* out_exc) {
+    kqvm_cpu_t* cpu = &actor->cpu;
     int ok = cpu->status == KQVM_STATUS_RUNNING;
+    /* lang.actor.stop reached the hook: its message ends where it stood, whatever state it had */
+    int terminated = cpu->status == KQVM_STATUS_TERMINATED;
     *out_exc = ok ? 0 : cpu->last_uncaught_exc_addr;
-    if (exc_slot >= 0) {
-        saved_exc = kqvm_cpu_root_get(cpu, exc_slot);
+    uint64_t exc = actor->hook_wait.exc;
+    if (actor->hook_wait.exc_slot >= 0) {
+        exc = kqvm_cpu_root_get(cpu, actor->hook_wait.exc_slot);   /* where a compaction moved it */
         kqvm_cpu_root_pop(cpu, 1);
     }
-
-    cpu->status = saved_status;
-    cpu->fault_opcode = saved_fault_opcode;
-    cpu->current_sender = saved_sender;
-    cpu->last_uncaught_exc_addr = saved_exc;
-    actor->msg_expects_reply = saved_expects_reply;
-    actor->msg_is_signal = saved_is_signal;
-    actor->msg_signal_type = saved_signal_type;
-    actor->msg_signal_rank = saved_signal_rank;
-    actor->msg_return_type = saved_return_type;
-    actor->msg_reply_slot_addr = saved_reply_slot_addr;
-    actor->msg_correlation_id = saved_correlation_id;
-    actor->msg_remote_link = saved_remote_link;
-    actor->msg_remote_correlation = saved_remote_correlation;
-    actor->msg_is_lifecycle = saved_is_lifecycle;
-    actor->msg_fn_name_idx = saved_fn_name_idx;
-    actor->msg_fn_names = saved_fn_names;
+    if (actor->hook_wait.name_slot >= 0) {
+        kqvm_cpu_root_pop(cpu, 1);
+    }
+    actor->hook_wait.step = 0;
+    cpu->status = actor->hook_wait.status;
+    cpu->fault_opcode = actor->hook_wait.fault_opcode;
+    cpu->current_sender = actor->hook_wait.sender;
+    cpu->last_uncaught_exc_addr = exc;
+    actor->msg_expects_reply = actor->hook_wait.expects_reply;
+    actor->msg_is_signal = actor->hook_wait.is_signal;
+    actor->msg_signal_type = actor->hook_wait.signal_type;
+    actor->msg_signal_rank = actor->hook_wait.signal_rank;
+    actor->msg_return_type = actor->hook_wait.return_type;
+    actor->msg_reply_slot_addr = actor->hook_wait.reply_slot_addr;
+    actor->msg_correlation_id = actor->hook_wait.correlation_id;
+    actor->msg_remote_link = actor->hook_wait.remote_link;
+    actor->msg_remote_correlation = actor->hook_wait.remote_correlation;
+    actor->msg_is_lifecycle = actor->hook_wait.is_lifecycle;
+    actor->msg_fn_name_idx = actor->hook_wait.fn_name_idx;
+    actor->msg_fn_names = actor->hook_wait.fn_names;
+    if (terminated) {
+        cpu->status = KQVM_STATUS_TERMINATED;
+    }
     return ok;
+}
+
+/* Runs hook `target` on the actor's own CPU with `args`, inside the in-flight message: the
+ * message's state is saved and given back once the hook ends, whatever the hook did. Its frame
+ * is a fresh one, the message's being done with -- or, with `above`, laid above the handler's
+ * frame the message set up, which the hook leaves as it found it (onBeforeMessage, before the
+ * handler runs). `name_slot` is the root holding the hook's `method` argument (-1 for none),
+ * let go when the hook ends.
+ *
+ * A hook is part of its message: an `await` in it suspends the message, not the hook alone.
+ * With a `step` (KQVM_HOOK_STEP_*), a hook that waits returns KQVM_HOOK_WAITS, the message's
+ * state kept in actor->hook_wait, and the actor runs nothing else until the hook ends: the
+ * message's resumption (kqvm_actor_drive_message) ends the hook, then goes on at `step`.
+ * Otherwise returns 1 when the hook completed, 0 when it raised or faulted, with its uncaught
+ * exception (0 if none) in *out_exc.
+ *
+ * With `of_message`, the hook is one of its message's (onBeforeMessage, onAfterMessage, onError,
+ * onFailure): `sender()` in it gives the message's sender, as in the handler. Otherwise (onPassivate,
+ * between messages) it has none. */
+#define KQVM_HOOK_WAITS (-1)
+static int kqvm_actor_run_hook_sync(kqvm_actor_registry_t* reg, kqvm_actor_t* actor, uint64_t target,
+                                   kqvm_val_t* args, uint32_t arg_count, uint64_t* out_exc, uint8_t step,
+                                   int above, int name_slot, int of_message) {
+    kqvm_cpu_t* cpu = &actor->cpu;
+    uint64_t sender = of_message ? cpu->current_sender : KQVM_ACTOR_NO_SENDER;
+    *out_exc = 0;
+    kqvm_actor_hook_save(actor);
+    actor->hook_wait.name_slot = name_slot;
+    /* The message's own exception, if any, outlives the hook: rooted meanwhile. */
+    actor->hook_wait.exc_slot = actor->hook_wait.exc != 0 ? kqvm_cpu_root_push(cpu, actor->hook_wait.exc) : -1;
+
+    if (above) {
+        /* the hook's message state, as a lifecycle message's frame setup gives it */
+        actor->msg_expects_reply = 0;
+        actor->msg_is_signal = 0;
+        actor->msg_signal_type = 0;
+        actor->msg_signal_rank = 0;
+        actor->msg_return_type = KQVM_TYPE_NONE;
+        actor->msg_reply_slot_addr = 0;
+        actor->msg_correlation_id = 0;
+        actor->msg_remote_link = 0;
+        actor->msg_remote_correlation = 0;
+        actor->msg_is_lifecycle = 1;
+        cpu->current_sender = sender;
+        cpu->last_uncaught_exc_addr = 0;
+        cpu->status = kqvm_vm_actor_push_hook(actor, target, args, arg_count) ? KQVM_STATUS_RUNNING
+                                                                             : KQVM_STATUS_FAULTED;
+    } else {
+        kqvm_actor_message_t msg;
+        memset(&msg, 0, sizeof msg);   /* every field the hook's message does not use: zero */
+        msg.method_id = target;
+        msg.chain = actor->msg_chain;   /* its message's wait chain, which the hook runs within (copied, not taken) */
+        msg.deadline_ns = actor->cpu.call_deadline_ns;
+        msg.args = args;
+        msg.arg_count = arg_count;
+        msg.sender_id = sender;
+        msg.kind = KQVM_ACTOR_MSG_CALL;
+        msg.is_lifecycle = 1;
+        msg.is_hook = 1;   /* its caller, call id and trace stay the ones of the message it runs within */
+        cpu->status = KQVM_STATUS_RUNNING;
+        kqvm_actor_setup_message_frame(reg, actor, &msg);
+    }
+    if (cpu->status == KQVM_STATUS_RUNNING) {
+        kqvm_actor_vm_hooks.run(actor);
+    }
+    if (cpu->status == KQVM_STATUS_YIELDED && step != 0) {
+        actor->hook_wait.step = step;
+        return KQVM_HOOK_WAITS;
+    }
+    return kqvm_actor_hook_end(actor, out_exc);
 }
 
 /* The length of `name` without its compiler-appended mangling suffix, if it
@@ -219,25 +277,37 @@ static kqvm_val_t kqvm_actor_hook_method_name(kqvm_actor_t* actor, int* out_slot
 }
 
 /* onAfterMessage(method, ok) for the message that just ended, when the class
- * overrides it; a hook that raises is swallowed (the message's outcome stands). */
-void kqvm_actor_run_after_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor, int ok) {
+ * overrides it; a hook that raises is swallowed (the message's outcome stands).
+ * Returns 1 when the hook waits (KQVM_HOOK_STEP_END: the message's end goes on
+ * once it ends), 0 otherwise. */
+int kqvm_actor_run_after_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor, int ok) {
     if (actor->msg_is_lifecycle) {
-        return;
+        return 0;
     }
     if (!actor->hooks_resolved) {
         kqvm_actor_resolve_message_hooks(actor);
     }
     if (actor->hook_after == KQVM_ACTOR_NO_HOOK) {
-        return;
+        return 0;
     }
     int name_slot;
     kqvm_val_t args[2];
     args[0] = kqvm_actor_hook_method_name(actor, &name_slot);
     args[1] = kqvm_val_bool(ok);
     uint64_t exc;
-    (void)kqvm_actor_run_hook_sync(reg, actor, actor->hook_after, args, 2, &exc);
-    if (name_slot >= 0) {
-        kqvm_cpu_root_pop(&actor->cpu, 1);
+    return kqvm_actor_run_hook_sync(reg, actor, actor->hook_after, args, 2, &exc, KQVM_HOOK_STEP_END, 0, name_slot, 1) ==
+           KQVM_HOOK_WAITS;
+}
+
+void kqvm_actor_det_fault_kill(kqvm_actor_t* actor) {
+    if (kqvm_det_faults_any() && actor->cpu.status == KQVM_STATUS_RUNNING && kqvm_det_fault(KQVM_DET_FAULT_KILL)) {
+        static const char why[] = "killed by an injected fault";
+        uint64_t exc = kqvm_cpu_new_exception(&actor->cpu, "koloq_actor_exception", why, sizeof why - 1);
+        if (exc != 0) {
+            if (g_kqvm_det_logging) kqvm_det_log("fault kill actor %llu", (unsigned long long)actor->id);
+            actor->cpu.status = KQVM_STATUS_FAULTED;
+            actor->cpu.last_uncaught_exc_addr = exc;
+        }
     }
 }
 
@@ -249,35 +319,26 @@ static void kqvm_actor_begin_message(kqvm_actor_registry_t* reg, kqvm_actor_t* a
             kqvm_actor_resolve_message_hooks(actor);
         }
         if (actor->hook_before != KQVM_ACTOR_NO_HOOK) {
-            /* onBeforeMessage(method), then the handler's frame laid out again (the
-             * hook used it). A hook that raises fails the message as the handler
-             * would have: no handler, onError, onAfterMessage(ok = false), the
-             * caller's exception or supervision. */
+            /* onBeforeMessage(method), its frame above the handler's, then the handler. A hook
+             * that raises fails the message as the handler would have: no handler, onError,
+             * onAfterMessage(ok = false), the caller's exception or supervision. */
             int name_slot;
             kqvm_val_t arg = kqvm_actor_hook_method_name(actor, &name_slot);
             uint64_t exc = 0;
-            int ok = kqvm_actor_run_hook_sync(reg, actor, actor->hook_before, &arg, 1, &exc);
-            if (name_slot >= 0) {
-                kqvm_cpu_root_pop(&actor->cpu, 1);
+            actor->hook_wait.handler_done = (uint8_t)kqvm_vm_actor_handler_done(actor);
+            int ok = kqvm_actor_run_hook_sync(reg, actor, actor->hook_before, &arg, 1, &exc, KQVM_HOOK_STEP_HANDLER, 1,
+                                              name_slot, 1);
+            if (ok == KQVM_HOOK_WAITS) {
+                return;   /* the message waits with its hook: kqvm_actor_drive_message goes on */
             }
             if (ok) {
-                kqvm_actor_setup_message_frame(reg, actor, msg);
-            } else {
+                kqvm_vm_actor_enter_handler(actor, actor->hook_wait.handler_done);
+            } else if (actor->cpu.status != KQVM_STATUS_TERMINATED) {   /* stopped: abandoned as it runs */
                 actor->cpu.status = KQVM_STATUS_FAULTED;
                 actor->cpu.last_uncaught_exc_addr = exc;
             }
         }
-        /* the deterministic mode's fault `kill` (determinism.h): the message fails as it starts,
-         * as if its handler had raised -- onError, the caller's exception or supervision */
-        if (kqvm_det_faults_any() && actor->cpu.status != KQVM_STATUS_FAULTED && kqvm_det_fault(KQVM_DET_FAULT_KILL)) {
-            static const char why[] = "killed by an injected fault";
-            uint64_t exc = kqvm_cpu_new_exception(&actor->cpu, "koloq_actor_exception", why, sizeof why - 1);
-            if (exc != 0) {
-                if (g_kqvm_det_logging) kqvm_det_log("fault kill actor %llu", (unsigned long long)actor->id);
-                actor->cpu.status = KQVM_STATUS_FAULTED;
-                actor->cpu.last_uncaught_exc_addr = exc;
-            }
-        }
+        kqvm_actor_det_fault_kill(actor);
     }
     kqvm_actor_drive(reg, actor);
 }
@@ -288,7 +349,7 @@ int kqvm_actor_passivate(kqvm_actor_registry_t* reg, kqvm_actor_t* actor) {
         return 1;
     }
     uint64_t exc = 0;
-    return kqvm_actor_run_hook_sync(reg, actor, target, NULL, 0, &exc);
+    return kqvm_actor_run_hook_sync(reg, actor, target, NULL, 0, &exc, 0, 0, -1, 0);
 }
 
 int kqvm_actor_post_activate(kqvm_actor_registry_t* reg, kqvm_actor_t* actor, int front) {
@@ -426,17 +487,17 @@ void kqvm_actor_run_one_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor,
  * nothing downstream may be able to tell whether onError succeeded,
  * crashed itself, or doesn't exist on this class at all.
  */
-void kqvm_actor_invoke_on_error(kqvm_actor_registry_t* reg, kqvm_actor_t* actor) {
+int kqvm_actor_invoke_on_error(kqvm_actor_registry_t* reg, kqvm_actor_t* actor) {
     kqvm_cpu_t* cpu = &actor->cpu;
     uint64_t exc_addr = cpu->last_uncaught_exc_addr;
     if (exc_addr == 0) {
-        return;
+        return 0;
     }
     uint64_t vtable_addr = kqvm_actor_hook_vtable(actor);
     uint64_t target;
     if (!kqvm_actor_hook_target(actor, vtable_addr, "onError",
                                      &target)) {
-        return;
+        return 0;
     }
 
     /* The exception handed to onError, tagged with its class. */
@@ -456,7 +517,8 @@ void kqvm_actor_invoke_on_error(kqvm_actor_registry_t* reg, kqvm_actor_t* actor)
      * allocate, and a compaction move it) and restores the message's state
      * after, a crash inside onError swallowed. */
     uint64_t hook_exc;
-    (void)kqvm_actor_run_hook_sync(reg, actor, target, &exc_arg, 1, &hook_exc);
+    return kqvm_actor_run_hook_sync(reg, actor, target, &exc_arg, 1, &hook_exc, KQVM_HOOK_STEP_END, 0, -1, 1) ==
+           KQVM_HOOK_WAITS;
 }
 
 
@@ -465,14 +527,14 @@ void kqvm_actor_invoke_on_error(kqvm_actor_registry_t* reg, kqvm_actor_t* actor)
  * before its supervision decides: the method as `Class@method` (as onBeforeMessage receives
  * it), its sender (the nil actor for none), and whether a caller waits for its reply. What the hook
  * raises is swallowed, as onError's. A class that does not override the hook pays nothing. */
-void kqvm_actor_invoke_on_failure(kqvm_actor_registry_t* reg, kqvm_actor_t* actor) {
+int kqvm_actor_invoke_on_failure(kqvm_actor_registry_t* reg, kqvm_actor_t* actor) {
     kqvm_cpu_t* cpu = &actor->cpu;
     if (!actor->hooks_resolved) {
         kqvm_actor_resolve_message_hooks(actor);
     }
     uint64_t target = actor->hook_failure;
     if (target == KQVM_ACTOR_NO_HOOK) {
-        return;   /* only Actor's empty body: nothing to call */
+        return 0;   /* only Actor's empty body: nothing to call */
     }
     const char* compiled = actor->msg_fn_names != NULL ? kqvm_rtti_string(actor->msg_fn_names, actor->msg_fn_name_idx)
                                                        : NULL;
@@ -482,7 +544,7 @@ void kqvm_actor_invoke_on_failure(kqvm_actor_registry_t* reg, kqvm_actor_t* acto
     /* the name, on this actor's own heap: the frame setup below allocates nothing for it */
     size_t str_addr = kqvm_cpu_heap_alloc(cpu, KQVM_TYPE_STR_VALUE, 4 + name_len);
     if (str_addr == 0) {
-        return;   /* heap exhausted: the hook is skipped */
+        return 0;   /* heap exhausted: the hook is skipped */
     }
     memcpy(actor->mem.buf + str_addr, &name_len, sizeof(name_len));
     memcpy(actor->mem.buf + str_addr + 4, shown, name_len);
@@ -492,7 +554,8 @@ void kqvm_actor_invoke_on_failure(kqvm_actor_registry_t* reg, kqvm_actor_t* acto
     args[1] = kqvm_val_address(KQVM_TYPE_ACTOR_REF, sender);
     args[2] = kqvm_val_i64(KQVM_TYPE_BOOL, actor->msg_expects_reply ? 1 : 0);
     uint64_t hook_exc;
-    (void)kqvm_actor_run_hook_sync(reg, actor, target, args, 3, &hook_exc);
+    return kqvm_actor_run_hook_sync(reg, actor, target, args, 3, &hook_exc, KQVM_HOOK_STEP_END, 0, -1, 1) ==
+           KQVM_HOOK_WAITS;
 }
 /* Resumes a WORKER-DISPATCHED actor's own already-in-flight message
  * (vm/dev 15.9) from exactly where it yielded (ACTOR_CALL_WAIT/
@@ -742,6 +805,15 @@ static int kqvm_actor_throw_call_timeout(kqvm_cpu_t* cpu, uint32_t timeout_ms, u
         if (cpu->actor_registry == NULL || !kqvm_actor_withdraw_queued(cpu->actor_registry, target, correlation_id)) {
             return 1;
         }
+        char text[96];
+        int n = snprintf(text, sizeof(text), "the mailbox is full: no room within %u ms", (unsigned)timeout_ms);
+        return kqvm_cpu_throw_exception_with_message(cpu, opcode, "koloq_mailbox_full_exception", text, (size_t)n);
+    }
+    if ((opcode == KQVM_OP_ACALLW || opcode == KQVM_OP_ACALLWW) && cpu->actor_registry != NULL &&
+        kqvm_actor_withdraw_queued_call(cpu->actor_registry, cpu->pending_wait_target, correlation_id)) {
+        /* an `await` whose message still waits for room ("wait"): taken back, and the caller
+         * learns the mailbox was full, as a call without a reply does (spec 11.11 rule 2) */
+        kqvm_actor_registry_discard_reply(cpu->actor_registry, correlation_id);
         char text[96];
         int n = snprintf(text, sizeof(text), "the mailbox is full: no room within %u ms", (unsigned)timeout_ms);
         return kqvm_cpu_throw_exception_with_message(cpu, opcode, "koloq_mailbox_full_exception", text, (size_t)n);

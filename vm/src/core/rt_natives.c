@@ -791,8 +791,10 @@ static int kqvm_native_actor_schedule_timer_delayed(kqvm_cpu_t* cpu) {
 
 /* actor_schedule_at(name: string, atMs: int64): a one-shot timer of the current actor at
  * the wall-clock instant `atMs`, milliseconds since 1970 (UTC). The instant becomes a
- * delay when the timer is armed: a later change of the wall clock does not move it, and an
- * instant already past fires at once. */
+ * delay when the timer is armed: a later change of the wall clock does not move it. An
+ * instant already past fires at once, armed that far before now: timers due together fire
+ * in the order of their instants, not of their arming (an instant a few milliseconds ahead
+ * when computed can be past by the time the actor arms it). */
 static int kqvm_native_actor_schedule_at(kqvm_cpu_t* cpu) {
     size_t d0;
     size_t d1;
@@ -805,11 +807,17 @@ static int kqvm_native_actor_schedule_at(kqvm_cpu_t* cpu) {
     }
     int64_t now_ms = (int64_t)(kqvm_clock_wall_ns() / 1000000ULL);
     int64_t at_ms = (int64_t)at.as.u64;
-    uint64_t delay_ms = at_ms > now_ms ? (uint64_t)at_ms - (uint64_t)now_ms : 0u;
     uint32_t name_len;
     const uint8_t* name_bytes = kqvm_string_bytes(cpu->mem, name.as.u64, &name_len);
-    if (!kqvm_timer_manager_schedule(cpu->actor_registry->timers, cpu->actor_id, name_bytes, name_len,
-                                    delay_ms, 0)) {
+    int armed;
+    if (at_ms >= now_ms) {
+        armed = kqvm_timer_manager_schedule(cpu->actor_registry->timers, cpu->actor_id, name_bytes, name_len,
+                                            (uint64_t)at_ms - (uint64_t)now_ms, 0);
+    } else {
+        armed = kqvm_timer_manager_schedule_late(cpu->actor_registry->timers, cpu->actor_id, name_bytes,
+                                                 name_len, 0, 0, (uint64_t)now_ms - (uint64_t)at_ms);
+    }
+    if (!armed) {
         cpu->fault_opcode = KQVM_OP_CALLN;
         cpu->status = KQVM_STATUS_FAULTED;
         return 0;

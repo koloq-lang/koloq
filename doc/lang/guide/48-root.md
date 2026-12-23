@@ -209,6 +209,8 @@ built into the language:
   go through supervision (`onError`/`onRestart`), not this exception.
 - **`MailboxFullException`**, an `ActorException` — a message could not enter a bounded
   mailbox (`[mailbox]` in the class's descriptor, [chapter 44](44-supervision-pools.md#a-bounded-mailbox)).
+  Its `retry_after_ms` is the delay the actor's node advises before calling again, when the
+  call came from another node; 0 otherwise.
 - **`ActorStoppedException`**, an `ActorException` — the actor a call waited on stopped
   before it replied.
 - **`CancelledException`**, an `ActorException` — the call a future waited for was cancelled

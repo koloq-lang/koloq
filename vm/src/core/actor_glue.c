@@ -443,6 +443,54 @@ void kqvm_vm_actor_run(kqvm_actor_t* actor) {
     }
 }
 
+int kqvm_vm_actor_push_hook(kqvm_actor_t* actor, uint64_t target, const kqvm_val_t* args, uint32_t n) {
+    kqvm_vm_t* vm = actor->vm;
+    kqvm_cpu_t* cpu = &actor->cpu;
+    if (vm == NULL || vm->fn == NULL || vm->base == NULL) return 0;
+    const kqvm_fn_t* fn = kqvm_vm_actor_method_fn(actor, target);
+    if (fn == NULL) return 0;
+    kqvm_slot_t* top = vm->base + vm->fn->frame_size;
+    if (top + 1 + fn->frame_size > vm->stack + vm->stack_slots || vm->depth >= vm->call_cap) return 0;
+    /* a callinfo entry whose return lands on the sentinel, the handler's frame below it as the caller's */
+    kqvm_ci_t* ci = &vm->calls[vm->depth++];
+    ci->ret_pc = &vm->sentinel_word;
+    ci->base = vm->base;
+    ci->fn = vm->fn;
+    ci->ret_slot = (uint16_t)(top - vm->base);
+    top[0].tag = KQVM_SLOT_EMPTY; top[0].aux = 0; top[0].v.u = 0;
+    kqvm_slot_t* base = top + 1;
+    memset(base, 0, (size_t)fn->frame_size * sizeof(kqvm_slot_t));
+    base[0].tag = KQVM_TYPE_ADDRESS;
+    base[0].v.u = actor->instance_addr;
+    if (fn->params > 0 && fn->locals != NULL) {
+        base[0].v.u = kqvm_vm_self_view(vm, actor->instance_addr, kqvm_rtti_true_type_id(cpu->rtti, fn->locals[0].type_id));
+    }
+    (void)kqvm_vm_open_args(vm, fn, base, args, n, 1, NULL, NULL);   /* values of this heap: nothing to open */
+    vm->base = base;
+    vm->fn = fn;
+    vm->pc = fn->code;
+    vm->message_done = 0;
+    return 1;
+}
+
+int kqvm_vm_actor_handler_done(const kqvm_actor_t* actor) {
+    return actor->vm != NULL && actor->vm->message_done;
+}
+
+void kqvm_vm_actor_enter_handler(kqvm_actor_t* actor, int done) {
+    kqvm_vm_t* vm = actor->vm;
+    if (vm == NULL || vm->fn == NULL) return;
+    vm->message_done = done;
+    if (done) return;                    /* refused as it was laid out: still nothing of it runs */
+    vm->pc = vm->fn->code;
+    vm->uncaught = 0;
+    vm->parked_count = 0;
+    vm->finally_count = 0;
+    for (uint32_t k = 0; k < KQVM_REG_SLOTS; k++) {          /* EXC and the parked: none of the hook's */
+        vm->regs[k].tag = KQVM_SLOT_EMPTY; vm->regs[k].v.u = 0;
+    }
+}
+
 kqvm_val_t kqvm_vm_actor_reply(kqvm_actor_t* actor) {
     kqvm_vm_t* vm = actor->vm;
     kqvm_cpu_t* cpu = &actor->cpu;
@@ -944,16 +992,20 @@ static void kqvm_actor_fail_dropped(kqvm_cpu_t* cpu, kqvm_actor_t* target, kqvm_
     kqvm_actor_message_destroy(dropped);
 }
 
-int kqvm_actor_withdraw_queued(kqvm_actor_registry_t* reg, uint64_t target_id, uint64_t token) {
+/* The message waiting in `target_id`'s overflow queue that `token` names -- its admission token, or
+ * with `by_reply` the correlation of the reply its sender awaits -- taken out of it. As
+ * kqvm_actor_withdraw_queued. */
+static int kqvm_actor_withdraw_overflow(kqvm_actor_registry_t* reg, uint64_t target_id, uint64_t token, int by_reply) {
     kqvm_actor_t* target = kqvm_actor_lookup(reg, target_id);
     if (target == NULL) {
-        return 1;   /* nothing waits any more: the message went with its actor */
+        /* nothing waits any more: the message went with its actor -- no room was lacking for a reply */
+        return by_reply ? 0 : 1;
     }
     kqvm_actor_message_t* found = NULL;
     pal_mutex_lock(target->mailbox_mutex);
     kqvm_actor_message_t* prev = NULL;
     for (kqvm_actor_message_t* m = target->overflow_head; m != NULL; prev = m, m = m->next) {
-        if (m->admit_token == token) {
+        if (by_reply ? m->kind == KQVM_ACTOR_MSG_WAIT && m->correlation_id == token : m->admit_token == token) {
             if (prev != NULL) prev->next = m->next; else target->overflow_head = m->next;
             if (target->overflow_tail == m) target->overflow_tail = prev;
             target->overflow_count--;
@@ -974,6 +1026,14 @@ int kqvm_actor_withdraw_queued(kqvm_actor_registry_t* reg, uint64_t target_id, u
         kqvm_actor_message_destroy(found);
     }
     return found != NULL;
+}
+
+int kqvm_actor_withdraw_queued(kqvm_actor_registry_t* reg, uint64_t target_id, uint64_t token) {
+    return kqvm_actor_withdraw_overflow(reg, target_id, token, 0);
+}
+
+int kqvm_actor_withdraw_queued_call(kqvm_actor_registry_t* reg, uint64_t target_id, uint64_t correlation) {
+    return target_id != 0 && kqvm_actor_withdraw_overflow(reg, target_id, correlation, 1);
 }
 
 /* The `k`-th module of the VM's program whose receivers tables are read: its module list, or --

@@ -72,6 +72,18 @@ actor and the method that receives a system signal. They never wrap `onStart`, `
 the message as the handler would have: the handler does not run, `onError` and
 `onAfterMessage(method, false)` do, and the caller of an `await` gets the exception.
 
+These hooks are part of the message they serve, as `onError` and `onFailure` are: one of
+them may `await`, and the actor then waits with that message as it would in its handler.
+The next message starts only once `onAfterMessage` ended, and the caller of an `await` gets
+its reply after it.
+
+In each of these hooks, `self.sender()` is the sender of the message it serves, the one its
+handler sees: a hook can log who called, or refuse a caller before the handler runs. It is
+`nil` for a message no actor sent; for a message from another node, a reference to the actor
+that sent it when that actor is bound to an identity, `nil` otherwise; either way,
+`lang.actor.call_origin()` names the node it came from
+([88.8](88-lang.actor.md#888-who-a-message-comes-from)).
+
 `onFailure` runs for every message that fails -- an exception its handler does not catch,
 or a fault of the VM -- after `onError` and before the supervisor decides
 ([44.1](44-supervision-pools.md#when-a-message-handler-fails)). `method` names the message
@@ -279,7 +291,8 @@ milliseconds: `time.span("5day 20s")`, `time.span("1h 30min")` ([76](76-time.md)
 Europe/Paris"`, `"tomorrow 09:00"`, `"+3h"`), and a `datetime.CalendarEvent` gives the next
 instant of an event (`"Mon..Fri 08:00"`, `"*-*-01 00:00:00"`, `"daily"`) after another
 ([77](77-datetime.md)). The instant becomes a delay when the timer is armed: a later change
-of the wall clock does not move it, and an instant already past fires at once.
+of the wall clock does not move it, and an instant already past fires at once. Instants
+already past fire in their own order, the oldest first, whatever order they were armed in.
 
 A recurring event is armed again in `onTimer`, one line; the VM keeps no calendar. This
 actor reports every working day at 08:00 (it waits for the clock, so it is not run here):

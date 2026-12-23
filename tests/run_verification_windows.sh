@@ -107,7 +107,7 @@ grep -E "^\s+[0-9]+ - " "$WORK/ctest.log" | sed 's/^/  KO: /'
 if ! vm/tools/gen_native_ids.sh --check >/dev/null 2>&1; then
     failed=$((failed+1)); echo "  KO: the native ids table: run vm/tools/gen_native_ids.sh"
 fi
-echo "C tests ok=$(( ${total:-0} - failed )) ko=$failed            (expected: ok=36 ko=0 -- the 34 of make test + the trampoline test + kqvm-confine's)"
+echo "C tests ok=$(( ${total:-0} - failed )) ko=$failed            (expected: ok=41 ko=0 -- the 39 of make test CMake builds + the trampoline test + kqvm-confine's)"
 step_time "C tests"
 
 # The release-seams check (it builds in directories of its own) runs in the background

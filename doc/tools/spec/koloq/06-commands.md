@@ -632,8 +632,8 @@ a warning). With `-p`, or inside a member, only that member and what it needs ar
 
 **Tools** (2.14, 3.8). A tool is built from its own graph, as a dependency is (rule 5),
 **always with the `release` profile**, whatever the build's: once per version, checksum,
-toolchain version and standard library, in its build entry of the store,
-`build/<name>/<version>-<h>/release-<toolchain>-std<s>/` (5.2), which then holds its
+toolchain version, standard library and dependencies, in its build entry of the store,
+`build/<name>/<version>-<h>/release-<toolchain>-std<s>[-d<d>]/` (5.2), which then holds its
 program `<name>.kqx`, the `.kqd` of its dynamic dependencies, and its resources under
 `resources/<package>/` (2.10). A tool given by `path` is built there too, its checksum
 recomputed, as a path dependency. `Compiling` names it `<name> <version> (tool)`. When
@@ -896,7 +896,10 @@ the `PATH`).
    not.
 3. Each package is documented into `<target>/doc/<name>/`, with its `doc/` directory as
    extra pages; `--private` includes non-exported declarations. In HTML, the packages
-   link to one another.
+   link to one another. Each symbol's source is written relative to its package's
+   directory (`src/lib.kq:7`, koloq-doc `--source-root`): the documentation names no
+   directory of the machine that built it, and the same sources give the same bytes
+   wherever they are.
 4. Writes an index, `<target>/doc/index.html` or `index.md`, listing the packages,
    members and dependencies; a package without documented symbols is listed without a
    link. Under a package whose actor descriptors need services or external dependencies
@@ -904,7 +907,7 @@ the `PATH`).
    external ext:pgsql` (each list sorted, a part absent when empty).
 5. Prints one line per package on stderr, and the index's path on stdout. Status 0.
 
-**Tested by** `T/doc` (`test_the_index_shows_what_a_package_needs`, its needs).
+**Tested by** `T/doc` (`test_the_index_shows_what_a_package_needs`, its needs; `test_the_documentation_names_no_build_directory`, rule 3's paths).
 
 ## 6.15 `koloq release`
 
@@ -1141,18 +1144,21 @@ and the lock the ref records still exists; so does a built package of `kqp/`, it
 and its unpacked content (9.5 rule 5), for a package a lock names by `kqp`. A built
 package a build took from the index (9.5 rule 2) is in no lock: it is collected, its
 libraries staying in the build entry they seeded. A ref whose lock no longer exists is stale:
-it keeps nothing. A git or index clone stays while a ref names its URL; a ref of the
-older format keeps every clone.
+it keeps nothing. In a build entry kept, a flavour (`<profile>-<toolchain>-std<s>[-d<d>]/`,
+5.2) stays while a ref names its package with that `<d>` (none for a package without
+dependency): a flavour compiled against dependencies no lock has any more is collected. A git
+or index clone stays while a ref names its URL; a ref of the older format keeps every clone,
+and a ref written before refs named flavours keeps every flavour.
 
-**Steps.** Removes (with `--dry-run`, only lists): the source and build entries no ref keeps,
-the built packages no ref keeps (`  would remove kqp     <dir>`: the archive beside it
-goes with it), the clones no ref keeps, the API views of koloq-lsp (`tmp/kqlsp-api/<h>/`,
+**Steps.** Removes (with `--dry-run`, only lists): the source and build entries and the
+flavours no ref keeps, the built packages no ref keeps (`  would remove kqp     <dir>`:
+the archive beside it goes with it), the clones no ref keeps, the API views of koloq-lsp (`tmp/kqlsp-api/<h>/`,
 `  would remove view    <dir>`: a cache koloq-lsp writes again when needed, H.2), and the stale
 refs. Prints one line per item, then `Would remove <n> store entries, <k> project(s) still
 referenced (dry run: nothing removed)` with `--dry-run`, else `Removed …`; `<n>` counts the source, build
-and built-package entries. The rest of `tmp/` is not collected. Status 0.
+(flavours included) and built-package entries. The rest of `tmp/` is not collected. Status 0.
 
-**Tested by** `T/gc_clones`, `NT/gc_test.kq`.
+**Tested by** `T/gc_clones`, `NT/gc_test.kq`, `T/output_and_freshness`.
 
 ## 6.19 `koloq env` and `koloq env doctor`
 

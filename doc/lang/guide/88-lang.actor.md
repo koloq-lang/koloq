@@ -362,7 +362,8 @@ class CancelledException extends ActorException           // in root
 A message carries a **call context**: a few values -- a request id, a user, a trace -- that
 travel with the messages it sends, from actor to actor, without being passed as arguments.
 `context_set` sets one for the messages the current one sends from then on; the actors they
-reach read it with `context_get`, and carry it on to the messages they send in turn. The
+reach read it with `context_get`, and carry it on to the messages they send in turn -- to an
+actor of another node too ([chapter 141](141-net.link.md)), with its cancellation. The
 context holds 8 values at most, each key and each value of 256 bytes at most, and takes no
 empty key nor empty value: `""` is what `context_get` gets for a key it does not have, so
 `context_has` and the default of `context_get` tell an absent key apart. A value refused
@@ -480,6 +481,12 @@ proves the node and no user. The others -- `kind`, `package`, `application`, `na
 `actor_url` -- are what the other node **declares**: its runtime writes them, but this node cannot
 check them. A rule that trusts them trusts that node. `signer`, `level`, `application`, `user` and
 `user_namespace` are empty in this version.
+
+When the actor that sent it is bound, `self.sender()` is a reference to it, by its `actor_url` and
+the epoch it was bound at, through which the receiver can answer it: `cast<Client>(self.sender())`
+types it, and it is the reference `net.link.remote` gives for the same URL and epoch. Its URL is
+declared too: the reference goes by the link of the node that sent it, and reaches only what that
+node serves.
 
 ```koloq
 val who : struct lang.actor.CallOrigin = lang.actor.call_origin()

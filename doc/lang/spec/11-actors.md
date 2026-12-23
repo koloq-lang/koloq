@@ -377,6 +377,19 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    does not override them costs nothing per message. An `onBeforeMessage` that raises
    fails the message as its handler would have (the handler does not run, `onError`
    and `onAfterMessage(method, false)` do); an `onAfterMessage` that raises is ignored.
+   **A hook is part of its message** (11.3 rule 2): `onBeforeMessage`, `onAfterMessage`,
+   `onError` and `onFailure` run inside the message they serve, and an `await` in one of
+   them waits as the handler's would -- the actor stays busy with that message, the next
+   one waits in its mailbox, and the caller of an `await` gets its reply once
+   `onAfterMessage` ended. *(tested by
+   `regression/actors__a_hook_that_awaits_is_part_of_its_message`,
+   `regression/actors__a_hook_that_awaits_fails_or_raises`,
+   `regression/actors__a_hook_that_awaits_and_a_stop`)*
+
+   **A hook sees its message's sender**: in `onBeforeMessage`, `onAfterMessage`, `onError`
+   and `onFailure`, `self.sender()` is the sender the handler sees (rule 2), `nil` for a
+   message no actor sent, the actor of another node that sent it for a message from there.
+   *(tested by `modules/net.link/sender_in_hooks`)*
 
    **`onFailure`** runs for a message that fails -- an exception its handler does not
    catch, or a fault of the VM -- after `onError` and before the supervision decides
@@ -401,6 +414,18 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    and the timer operations of rule 5. Calling one on another reference is a
    compile-time error. *(tested by `core/actor_builtins`,
    `vmlang/286_actor_self_reference`, `vmlang/375_nil_actor_reference`)*
+
+   **The sender of a message from another node** is a reference to the actor that sent it
+   when that actor is bound to an identity (`net.link.bind`): the reference by that identity
+   and the epoch it was bound at, made when the message arrives, which goes by the link the
+   message came by. It is the reference `net.link.remote` gives for the same identity and
+   epoch (`==` is true), and it behaves as any reference to an actor of another node: typed by
+   `cast` (11.9 rule 1), a call through it goes by the link open to that node, a call without
+   a reply is dropped and counted when there is none, and an `await` raises
+   `ActorUnreachableException`. A message sent from another node's program, or by an actor
+   bound to no identity, has a `nil` sender. The identity is the one the other node wrote;
+   the link proves only the node (`lang.actor.call_origin().node`): a sender never names an
+   actor of this node. *(tested by `modules/net.link/remote_sender`)*
 3. **Stopping.** `self.stop()` lets the running handler finish and deliver its reply;
    then the actor's timers are cancelled, the messages waiting in its mailbox are
    dropped (a sender waiting for one gets `ActorStoppedException`, an `ActorException`),
@@ -423,11 +448,12 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    actor can run it. `self.scheduleAt(name, atMs)` arms a single timer at the instant
    `atMs`, milliseconds since 1970-01-01 00:00:00 UTC: the instant becomes a delay when the
    timer is armed, so a later change of the wall clock does not move it, and an instant
-   already past fires at once. Its name is a string literal too. The instant of a text
+   already past fires at once; timers due together fire in the order of their instants,
+   whatever order they were armed in. Its name is a string literal too. The instant of a text
    comes from `datetime.instant` (`"tomorrow 09:00 Europe/Paris"`), the next instant of a
    calendar event from `datetime.CalendarEvent.next_after`; a recurring event is armed
    again in `onTimer` (`self.scheduleAt("report", event.next_after(now))`), the VM keeps no
-   calendar. *(tested by `vmlang/386_timers_int64_and_at`)*
+   calendar. *(tested by `vmlang/386_timers_int64_and_at`, `vmlang/401_timers_at_past_in_instant_order`)*
 6. **Stopping from outside.** `lang.actor.stop(a)` stops the actor `a` from any code
    that holds its reference, `main` included, and returns `false` when `a` is already
    stopped or already asked to stop, else `true`. It does not wait for the running
@@ -569,7 +595,11 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    when the actor's class implements `I`, as `lang.actor.find<I>` checks it (rule 6), and
    raises `TypeCastException` otherwise; a value of a class that implements `I` converts to
    `I` without a cast. The exception's message names the actor's class and `C` or `I`.
-   *(tested by `vmlang/293_actor_type_tests`, `regression/actor_values__cast_to_an_actor_interface`)*
+   A reference to an actor of another node, whose class this node does not know, is cast to
+   any actor class or interface unchecked: its node refuses a method the actor does not have
+   when it is called, as for a reference `net.link.remote` made.
+   *(tested by `vmlang/293_actor_type_tests`, `regression/actor_values__cast_to_an_actor_interface`,
+   `modules/net.link/remote_sender`)*
 2. An actor reference may itself be sent in a message without `mov` or `clone`: it
    carries no mutable state.
 3. Two actor classes may name each other in the types of their handlers. *(tested by
@@ -652,6 +682,17 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
 6. The bound and the policy never change what a program computes when the mailbox is
    never full. *(ten thousand actors with a bounded mailbox, spawned, called and stopped:
    `vm/actor_ten_thousand`)*
+7. A call from another node (`net.link`, guide 141) that finds the mailbox full is refused as it
+   arrives, whatever `when_full` says: its node never waits for room, and `"drop-oldest"` never
+   drops a message of another node: when every message waiting came from another node, the new
+   one is dropped and counted in their place, so that the mailbox never goes past its bound. A
+   call that waits for its reply raises `MailboxFullException` on the caller's node, whose
+   `retry_after_ms` advises how long to wait before calling again: the mean time the actor took to handle a message times the messages waiting, from 100 to 30000 ms,
+   1000 ms while it handled none. A message sent without waiting is dropped and counted, and
+   nothing comes back. The messages of another node the mailbox holds count under the bound as
+   the others do. A `MailboxFullException` raised on the node itself has `retry_after_ms` 0.
+   *(tested by `net.link/mailbox_full_remote`, `net.link/mailbox_full_bound`,
+   `net.link/mailbox_full_oldest`)*
 
 ## 11.12 Watching an actor
 

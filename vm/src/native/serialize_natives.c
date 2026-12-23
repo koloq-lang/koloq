@@ -315,9 +315,17 @@ static void kqvm_sz_class_fields_at(const kqvm_rtti_table_t* rtti, kqvm_type_id_
         kqvm_sz_class_fields_at(rtti, desc->parent_type_ids[i], parent, first, out, depth + 1);
         later = 1;
     }
+    /* an exception's `cause` is an address of this process, and its `stack_trace` the frames of this
+     * process's code: neither is written, both read back as none, so that the exception's other
+     * fields cross (a reply over a link, serialize, an image); raised again, it gets the trace of
+     * the place it is raised at */
+    const char* cname = kqvm_rtti_string(rtti, desc->name_idx);
+    int root_exception = cname != NULL && strcmp(cname, "koloq_exception") == 0;
     for (uint32_t i = 0; i < desc->field_count; i++) {
         current = (current + 3u) & ~3u;
-        if (!(desc->fields[i].modifiers & KQVM_MODIFIER_TRANSIENT)) {
+        const char* fname = root_exception ? kqvm_rtti_string(rtti, desc->fields[i].name_idx) : NULL;
+        int cause = fname != NULL && (strcmp(fname, "cause") == 0 || strcmp(fname, "stack_trace") == 0);
+        if (!(desc->fields[i].modifiers & KQVM_MODIFIER_TRANSIENT) && !cause) {
             kqvm_sz_fields_add(out, desc->fields[i].name_idx, desc->fields[i].type_id, current, id, i);
         }
         current += kqvm_rtti_field_storage_size(rtti, desc->fields[i].type_id);
@@ -5702,6 +5710,8 @@ static int img_capture_actor(kqvm_cpu_t* cpu, int waiting) {
             refused = "the actor waits on what an image in progress does not hold";
         } else if (avm == NULL || avm->finally_count > 0 || avm->parked_count > 0) {
             refused = "the actor waits inside a `finally`: an image in progress does not hold one being run";
+        } else if (actor->hook_wait.step != 0) {
+            refused = "the actor waits inside a lifecycle hook: an image in progress does not hold one";
         }
         if (refused != NULL) {
             kqvm_scheduler_release_waiting(sched, actor);
@@ -6072,6 +6082,10 @@ int kqvm_image_roundtrip_waiting(kqvm_actor_t* actor, char* why, size_t why_size
     }
     if (vm->finally_count > 0 || vm->parked_count > 0 || actor->cpu.nested_call_depth > 0) {
         snprintf(why, why_size, "the actor waits inside a `finally` or a nested call");
+        return 0;
+    }
+    if (actor->hook_wait.step != 0) {
+        snprintf(why, why_size, "the actor waits inside a lifecycle hook: an image in progress does not hold one");
         return 0;
     }
     kqvm_cpu_settle_lent(&actor->cpu);   /* its heap is made again: the loans taken back first */

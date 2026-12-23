@@ -15,6 +15,77 @@ What the next published build brings, gathered here until it is cut.
   class; it first checks the result as `koloq build` does, against the package's code read from
   its sources, and refuses what the build would refuse, with its KAM-E codes (spec `koloq`
   6.3.1).
+- **The sender of a message from another node is a reference to it** when the actor that sent it
+  is bound to an identity: `self.sender()` gives the reference `net.link.remote` would give for its
+  identity and epoch, where it was `nil`, so that the receiver can answer it; its hooks and
+  `onFailure` see the same. A sender bound to no identity is still `nil`. A reference to an actor of
+  another node is now cast to an actor class or interface unchecked: its node refuses a method the
+  actor does not have.
+- **An actor's hooks see the sender of their message**: in `onBeforeMessage`, `onAfterMessage`,
+  `onError` and `onFailure`, `self.sender()` is the sender the handler sees, where it was `nil`.
+- **`kqvm-confine` on Windows creates `kqvm` in its job**: a `kqvm-confine` killed between
+  `kqvm`'s creation and its entry in the job left `kqvm` suspended, in no job, for good. Born in
+  the job, `kqvm` ends with it. Spec kqvm-confine §4.
+- **`koloq doc` names no directory of the machine that built it**: each symbol's source is written
+  relative to its package (`Source: src/lib.kq:7`), in the HTML and Markdown pages, where it was
+  the absolute path; the same sources documented from two directories give the same bytes.
+  `koloq-doc build --source-root <dir>` makes the paths relative to `<dir>`.
+- **`scheduleAt` instants already past fire in their own order**: two timers whose instants are
+  past when armed fire the oldest first, where they fired in the order they were armed. An
+  instant a few milliseconds ahead when computed, past by the time the actor arms it, no longer
+  comes before an older one.
+- **`kqvm-confine` on Windows keeps the grant of a directory it reads**, and
+  `kqvm-confine --revoke <dir>` takes it back. A `--read` directory and `kqvm`'s are read through a
+  capability of the directory's own, granted once by an ACE and kept, rather than an ACE for each
+  launch's container set and removed every time: Windows rewrote the security of every file of the
+  tree each time (4.7 s for a tree of 20,000 files; now 2.3 s once, then 0.08 s). A launch holds the
+  capabilities of its own directories only. A directory is named by its final path (junctions,
+  8.3 names and case resolved: one directory, one grant); a drive's root is refused under any of its
+  names. Each kept grant has a record: a grant or a `--revoke` stopped halfway is finished by the
+  next one, and a directory renamed since its grant is found again (`--check` lists the kept
+  grants). The grants change the user's ACLs until `--revoke`. `--temp` is unchanged. Spec
+  kqvm-confine §1 to §4.
+- **`fs.is_private(path)`: a file or a directory for its user alone**. Under POSIX the effective
+  user owns it and `mode & 0o077` is 0 (macOS extended ACLs, `chmod +a`, are not read); under
+  Windows the user, SYSTEM or the Administrators group owns it, and its access list allows only
+  them, CREATOR OWNER and OWNER RIGHTS. A path whose permissions cannot be read throws
+  `FsException`: under Windows, another user's private file. And under Windows, `fs.mkdir` and
+  `fs.mkdir_all` with a mode that gives nothing to the group and the others (0o700) now create each
+  directory with a protected access list for the user and SYSTEM alone, as POSIX does; before, the
+  mode was ignored and the directory took what its parent passed on. Guide chapters 69.2 and 69.3.
+- **koloq: a dependency built in the store is keyed on its own dependencies**. Its build entry
+  is `<profile>-<toolchain>-std<s>-d<d>/`, `<d>` the SHA-256 of what it depends on, directly or
+  not (name, version, checksum): the key follows the source checksums of the dependency
+  closure, not their API. When a path dependency's sources change, the packages that depend on
+  it are compiled again instead of being reused and refused by the linker
+  (`KQL-E004: ... was compiled against another API`). What earlier builds put in the build
+  cache is compiled again once. `koloq gc` removes the flavours built against dependencies no
+  lock has any more, once every project's ref was written by this build.
+- **The call context crosses nodes**: a call to an actor of another node carries the values of
+  `lang.actor.context_set` its sender's handling runs under, which the handling there reads with
+  `context_get` and carries on in its own calls, and whether that handling was cancelled; a
+  cancelled call does not run. They were written empty, so `context_get` found nothing on the
+  other node.
+
+- **An exception from another node keeps its fields**: a class of the program thrown by an actor
+  of another node is raised with every field its node gave it (a `retry_after_ms`, a `reason`),
+  where they came back at 0 or empty. Its `cause` and its stack trace stay on its node and come
+  back as none: raised again, it carries the frames of the node that raises it.
+  `serialize` and an image now write an exception the same way, where they refused it.
+- **A full mailbox refuses another node's call at once, with a delay: `MailboxFullException.retry_after_ms`**.
+  A call from another node that finds a bounded mailbox full is refused as it arrives, whatever
+  `when_full` says, where under `"wait"` it held the link's reader and under `"drop-oldest"` it
+  could drop another node's message. The caller's `MailboxFullException` carries
+  `retry_after_ms`, the delay its node advises: the mean handling time times the messages
+  waiting, from 100 ms to 30 s, 1 s without a measure; 0 when the exception was raised on the
+  caller's own node. The `REFUSAL` frame gains a trailing `retry_after_ms` (a minor version's
+  addition, read as 0 when absent). A call without a reply is dropped and counted. Under
+  `"drop-oldest"`, a local message that finds only messages of another node waiting is dropped and
+  counted, never past the bound.
+- **Under `[mailbox] when_full = "wait"`, an `await` that finds the mailbox full raises
+  `MailboxFullException`** past its time limit (its `within`, else `call_wait_timeout`), and its
+  message is taken back, as for an `async` and a call without a reply; it raised
+  `ActorTimeoutException` and left its message to run later. Guide chapter 44.1.
 - **A message's call id and its trace: `lang.actor.message_id()`, `trace_id()` and
   `trace_begin(traceparent, tracestate)`**. Every call has an id of 128 bits, 32 lowercase
   hexadecimal digits, a call without a reply too, kept when it is sent again; a handling keys an
