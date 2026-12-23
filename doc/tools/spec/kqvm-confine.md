@@ -33,6 +33,7 @@ kqvm-confine [--memory <size>] [--cpu <cores>] [--files <n>]
             [--read <dir>]... [--temp <dir>] [--channel <fd>]
             [--user <account>] [--check]
             -- <kqvm> [kqvm's options] <program.kqx> [arguments]
+kqvm-confine --revoke <dir>...                                    (Windows)
 ```
 
 | Option | What it does |
@@ -45,6 +46,7 @@ kqvm-confine [--memory <size>] [--cpu <cores>] [--files <n>]
 | `--cpu <cores>` | the most processor time it may use |
 | `--user <account>` | the account it runs under. `kqvm-confine` must be started by the administrator, and gives up the administrator's rights before the confinement |
 | `--check` | prints what this system applies and what `kqvm-confine` opens by itself, starts nothing |
+| `--revoke <dir>` | Windows only, alone: takes back the grant a launch kept on the directory (§4), starts nothing. Up to 64 |
 
 After `--`: `kqvm`'s path (with a `/`: it is never looked up on `PATH`), its options, the
 program and its arguments, passed as they came.
@@ -92,9 +94,11 @@ lists them for the `kqvm` given after `--`:
   - `/proc/<pid>`: the process's own entries (`/proc/self`), the pid the exec keeps;
   - `kqvm`'s file: its exec, and reading it. A library of `kqvm` elsewhere than in the
     directories above is not found: give its directory with `--read`.
-- **Windows** (an ACE for the container's SID on each directory, the tree):
-  - `kqvm.exe`'s directory, read: `kqvm` and the DLLs beside it (OpenSSL, libffi, sqlite);
-  - the `--temp` directory, read and write; `TEMP`, `TMP` and `TMPDIR` point to it;
+- **Windows** (an ACE on each directory, the tree; §4):
+  - `kqvm.exe`'s directory, read, kept: `kqvm` and the DLLs beside it (OpenSSL, libffi,
+    sqlite);
+  - the `--temp` directory, read and write, for this launch; `TEMP`, `TMP` and `TMPDIR` point
+    to it;
   - the system's directories (`System32`), which every application container reads
     already: nothing is granted there.
 
@@ -112,7 +116,7 @@ errors. The group `KQVM-E4xx` is `kqvm-confine`'s (kqvm.md §6).
 | `KQVM-E402` | the system refuses a limit | `--files` above the hard limit; a limit the system lowers silently; on Linux, no control group this account may make, or a parent that cannot give its controllers; on Windows, a job limit refused (`--memory 1`) |
 | `KQVM-E403` | the system refuses the confinement, or it did not take | `sandbox_init`, Landlock or seccomp failing; `kqvm` that cannot be started inside it (a script, whose interpreter is no exec the confinement allows); on Windows, a directory the container cannot be given access to (one this account may not change, `System32`), or a container the system refuses |
 | `KQVM-E404` | `--user` refused | not started by the administrator; an unknown account; the administrator's account |
-| `KQVM-E405` | an option or a path is wrong | an unknown option; `--` missing; `--read` or `--temp` not a directory (on Windows, a drive's root either); `--channel` not an open socket; `kqvm` not an executable file, or given without a `/` (on Windows, without a `\` or a `/`) |
+| `KQVM-E405` | an option or a path is wrong | an unknown option; `--` missing; `--revoke` with anything else; `--read` or `--temp` not a directory (on Windows, a drive's root either); `--channel` not an open socket; `kqvm` not an executable file, or given without a `/` (on Windows, without a `\` or a `/`) |
 
 ## 4. Per system
 
@@ -120,22 +124,37 @@ errors. The group `KQVM-E4xx` is `kqvm-confine`'s (kqvm.md §6).
 |---|---|---|---|
 | macOS | `--files` (`RLIMIT_NOFILE`) | the system's sandbox (`sandbox_init`): a profile that refuses everything but §1 and §2 | **memory and processor time**: macOS applies no `RLIMIT_AS` and has no control group. `--memory` and `--cpu` are refused (`KQVM-E401`); the VM's heap is bounded by `kqvm --heap-size` |
 | Linux | `--memory`, `--cpu`: `memory.max` (and `memory.swap.max` 0), `cpu.max` of a control group (v2) `kqvm-confine-<pid>` made beside the caller's own, under their parent, which the process enters. Beside, not under: a group holding processes cannot give controllers to its children. The parent must be the caller's to write, its processes in leaves (a delegated group, as `systemd-run --user -p Delegate=yes` gives, the caller in a leaf of it); `KQVM-E402` otherwise. The caller removes the group once `kqvm` has ended. `--files`: `RLIMIT_NOFILE` | Landlock: the files of §1 and §2, an exec of `kqvm`'s file only; from its ABI 4 no TCP bind or connect, from its ABI 6 no signal nor abstract socket outside the process. seccomp: no `socket`, no `fork`, `vfork`, nor `clone` that is not a thread (`clone3` answers `ENOSYS`, and the C library falls back on `clone`), no `ptrace`, no access to another process's memory, no signal to another pid, no `io_uring` | Landlock needs a kernel 5.13 or later, with Landlock enabled: otherwise a refusal (`KQVM-E401`), never an unconfined launch. `--check` says which ABI the kernel has |
-| Windows | a job object: one process only (`JOB_OBJECT_LIMIT_ACTIVE_PROCESS`), killed when `kqvm-confine` ends whichever way; `--memory`: the memory the process may commit (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`); `--cpu`: a hard cap of processor time (`JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP`, the cores over the machine's) | an AppContainer with no capability, made for the launch (`kqvm-confine-<pid>-<start>`): no network, the loopback included; the files of §1 and §2 granted to its SID by ACEs, removed once `kqvm` has ended, with the profile. Only the standard handles and the `--channel` socket are passed on (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`); the socket goes on working from the container as it is. In the container, Windows checks handles strictly: using one that does not exist raises `STATUS_INVALID_HANDLE` instead of failing the call | **`--files`**: Windows bounds no process's handles; **`--user`**: not done for the RC1. Both are refused (`KQVM-E401`) |
+| Windows | a job object: one process only (`JOB_OBJECT_LIMIT_ACTIVE_PROCESS`), killed when `kqvm-confine` ends whichever way; `--memory`: the memory the process may commit (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`); `--cpu`: a hard cap of processor time (`JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP`, the cores over the machine's) | an AppContainer with no network capability, made for the launch (`kqvm-confine-<pid>-<start>`): no network, the loopback included. Reading a `--read` directory or `kqvm`'s: a capability of the directory's own, derived from its path, that an ACE on the directory grants once and keeps; the container holds the capabilities of its launch's directories, and only those. Writing `--temp`: an ACE for the container's SID, removed once `kqvm` has ended, with the profile. Only the standard handles and the `--channel` socket are passed on (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`); the socket goes on working from the container as it is. In the container, Windows checks handles strictly: using one that does not exist raises `STATUS_INVALID_HANDLE` instead of failing the call | **`--files`**: Windows bounds no process's handles; **`--user`**: not done for the RC1. Both are refused (`KQVM-E401`) |
 
 On Windows there is no `exec`: `kqvm-confine` creates `kqvm.exe` suspended, checks rule 5,
 lets it run, waits for its end and gives back its exit status. Ctrl+C reaches `kqvm` on the
-same console; `kqvm-confine` ignores it and waits. Each launch first writes the directories
-it grants to `%LOCALAPPDATA%\kqvm-confine\<profile>.grants`: a launch that finds the record of
-one whose `kqvm-confine` is gone (killed, the machine stopped) removes its ACEs, its profile
-and its record. Until then an ACE left behind grants reading (`--read`, `kqvm`'s directory) or
-writing (`--temp`) to that container's SID only, which no process holds once its launch is
-gone. *(test_confine_win32: a launch killed while `kqvm` runs, then the next one)*
+same console; `kqvm-confine` ignores it and waits.
 
-Give narrow directories: an ACE is granted inheritable, and Windows rewrites the security
-descriptor of every file under the directory, at the grant and again at its removal. On a
-large `--read` (a whole project) this takes time and touches each file's security
-metadata; a file under it that the caller cannot change (no `WRITE_DAC`) makes the grant
-fail.
+**What a read grant keeps.** An ACE is granted inheritable, and Windows rewrites the security
+descriptor of every file under the directory when it sets one and again when it removes it:
+on a tree of 20,000 files, 4.7 s for each launch when every launch granted and removed its
+own. So a directory read is granted once, to its capability rather than to a container, and
+the ACE stays; a file made under it later inherits it, and the next launches find it and
+rewrite nothing (the same tree: 2.3 s for the first launch, then 0.08 s). Between launches it grants reading that tree to a process that holds the
+directory's capability, which only an AppContainer started with it does: no other user, no
+process running as the user outside a container. A launch never holds the capability of a
+directory it was not given. `kqvm-confine --revoke <dir>` takes the ACE back, from the
+directory and its tree, and says `revoked`, or `not granted` when there was none. A grant made
+for a parent covers its tree, but a launch reading a subdirectory grants that one its own.
+*(test_confine_win32: the ACE kept and inherited by a file made later, a second directory
+another launch cannot read, `--revoke`)*
+
+**What a launch removes.** The `--temp` ACE is the container's own. Each launch first writes
+the directory it grants it to `%LOCALAPPDATA%\kqvm-confine\<profile>.grants`: a launch that
+finds the record of one whose `kqvm-confine` is gone (killed, the machine stopped) removes its
+ACE, its profile and its record. Until then an ACE left behind grants writing to that
+container's SID only, which no process holds once its launch is gone.
+*(test_confine_win32: a launch killed while `kqvm` runs, then the next one)*
+
+Give narrow directories: the first grant of a large `--read` (a whole project) and its
+`--revoke` take time and touch each file's security metadata, and so does every launch on a
+large `--temp`; a file under it that the caller cannot change (no `WRITE_DAC`) makes the
+grant fail.
 
 **Deviation.** On any other system than macOS, Linux and Windows, `kqvm-confine` refuses every
 launch (`KQVM-E401`).

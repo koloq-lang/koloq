@@ -9,6 +9,12 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`kqvm-confine` on Windows keeps the grant of a directory it reads**, and
+  `kqvm-confine --revoke <dir>` takes it back. A `--read` directory and `kqvm`'s are read through a
+  capability of the directory's own, granted once by an ACE and kept, rather than an ACE for each
+  launch's container set and removed every time: Windows rewrote the security of every file of the
+  tree each time (4.7 s for a tree of 20,000 files; now 2.3 s once, then 0.08 s). A launch holds the
+  capabilities of its own directories only. `--temp` is unchanged. Spec kqvm-confine §4.
 - **Under `[mailbox] when_full = "wait"`, an `await` that finds the mailbox full raises
   `MailboxFullException`** past its time limit (its `within`, else `call_wait_timeout`), and its
   message is taken back, as for an `async` and a call without a reply; it raised

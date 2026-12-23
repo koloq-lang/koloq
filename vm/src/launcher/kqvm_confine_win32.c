@@ -14,17 +14,21 @@
  *
  *   - A job object: one process only (no child), killed when kqvm-confine ends whichever way
  *     (`--memory`: the memory a process may commit; `--cpu`: a hard cap of processor time).
- *   - An AppContainer with no capability: no network, the loopback included; no access to the
- *     user's files. The container's SID is granted, by an ACE on each directory, reading the
- *     `--read` trees and kqvm's own directory (kqvm.exe and its DLLs), and writing the `--temp`
- *     tree, where TEMP, TMP and TMPDIR point. The system's own directories (System32) are
- *     readable by every application container already.
+ *   - An AppContainer with no network capability: no network, the loopback included; no access
+ *     to the user's files. Reading the `--read` trees and kqvm's own directory (kqvm.exe and its
+ *     DLLs): each directory has a capability of its own, derived from its path, that an ACE on
+ *     the directory grants; the container holds the capabilities of its launch's directories,
+ *     and only those. That ACE is set once and kept, so that a launch does not rewrite the
+ *     security of a whole tree; `kqvm-confine --revoke <dir>` takes it back. Writing the
+ *     `--temp` tree, where TEMP, TMP and TMPDIR point: an ACE for the container's own SID,
+ *     removed once kqvm has ended. The system's own directories (System32) are readable by
+ *     every application container already.
  *   - The handles it passes on: the standard ones and the `--channel` socket, nothing else
  *     (PROC_THREAD_ATTRIBUTE_HANDLE_LIST).
- * The ACEs are removed and the container's profile deleted once kqvm has ended. Each launch
- * writes the directories it granted to %LOCALAPPDATA%\kqvm-confine\<profile>.grants first: a
- * launch that finds the record of one whose process is gone (killed, the machine stopped)
- * removes its ACEs and its profile, so that none is left behind for long nor piles up.
+ * The container's profile is deleted once kqvm has ended. Each launch writes the directory it
+ * grants to its container to %LOCALAPPDATA%\kqvm-confine\<profile>.grants first: a launch that
+ * finds the record of one whose process is gone (killed, the machine stopped) removes its ACEs
+ * and its profile, so that none is left behind for long nor piles up.
  *
  * `--files` (Windows bounds no process's handles) and `--user` are refused (KQVM-E401).
  *
@@ -53,6 +57,7 @@
 #define CMD_MAX 32768 /* CreateProcess's own command-line limit, in characters */
 #define MAX_READS 64
 #define MAX_GRANTS (MAX_READS + 2)
+#define MAX_CAPS (MAX_READS + 1)
 #define PREFIX L"kqvm-confine-"
 
 /* ---- What this launch has made, undone on every way out ------------------------------------ */
@@ -62,6 +67,8 @@ static PSID g_sid = NULL;            /* its SID */
 static wchar_t g_record[MAX_PATH];   /* its .grants file, once written */
 static wchar_t* g_granted[MAX_GRANTS];
 static int g_granted_count = 0;
+static SID_AND_ATTRIBUTES g_caps[MAX_CAPS]; /* the capabilities of the directories it reads */
+static int g_cap_count = 0;
 
 static DWORD set_ace(const wchar_t* path, PSID sid, DWORD mask, ACCESS_MODE mode) {
     PACL old_dacl = NULL, new_dacl = NULL;
@@ -96,6 +103,10 @@ static void undo(void) {
         FreeSid(g_sid);
         g_sid = NULL;
     }
+    for (int i = 0; i < g_cap_count; i++) {
+        LocalFree(g_caps[i].Sid);
+    }
+    g_cap_count = 0;
     if (g_profile[0] != L'\0') {
         (void)DeleteAppContainerProfile(g_profile);
         g_profile[0] = L'\0';
@@ -128,6 +139,8 @@ typedef struct {
     const wchar_t* temp;
     const wchar_t* channel;
     const wchar_t* user;
+    const wchar_t* revokes[MAX_READS];
+    int revoke_count;
     int check;
     wchar_t** command; /* kqvm, then its arguments; NULL with --check alone */
     int command_count;
@@ -135,7 +148,7 @@ typedef struct {
 
 /* The long options, `--check` included; all but it take a value. */
 static const wchar_t* const LONG_OPTIONS[] = {
-    L"--check", L"--memory", L"--cpu", L"--files", L"--read", L"--temp", L"--channel", L"--user", NULL};
+    L"--check", L"--memory", L"--cpu", L"--files", L"--read", L"--temp", L"--channel", L"--user", L"--revoke", NULL};
 
 /* Whether `a` is one of the options that take a value. */
 static int known_option(const wchar_t* a) {
@@ -195,9 +208,21 @@ static void parse_options(int argc, wchar_t** argv, confine_options_t* o) {
             o->channel = v;
         } else if (wcscmp(a, L"--user") == 0) {
             o->user = v;
+        } else if (wcscmp(a, L"--revoke") == 0) {
+            if (o->revoke_count == MAX_READS) {
+                refuse(405, "more than 64 --revoke");
+            }
+            o->revokes[o->revoke_count++] = v;
         } else {
             refuse(405, "unknown option %ls", a);
         }
+    }
+    if (o->revoke_count > 0) {
+        if (dashes || o->check || o->memory != NULL || o->cpu != NULL || o->files != NULL || o->read_count > 0 ||
+            o->temp != NULL || o->channel != NULL || o->user != NULL) {
+            refuse(405, "--revoke goes alone: it takes grants back and starts nothing");
+        }
+        return;
     }
     if (dashes) {
         if (i >= argc) {
@@ -386,26 +411,137 @@ static void grant(FILE* record, const wchar_t* path, DWORD mask, const char* why
     g_granted[g_granted_count++] = (wchar_t*)path;
 }
 
+/* ---- The capability of a directory it reads ----------------------------------------------- */
+
+typedef BOOL(WINAPI* derive_capability_fn)(LPCWSTR, PSID**, DWORD*, PSID**, DWORD*);
+
+/* The capability SID of the directory `path` (absolute): derived from its path, upper-cased so
+ * that one directory has one capability whatever the case it is written in. NULL when this
+ * Windows cannot derive one (before Windows 10 1607). Freed with LocalFree. */
+static PSID directory_capability(const wchar_t* path) {
+    static derive_capability_fn derive = NULL;
+    if (derive == NULL) {
+        HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+        derive = kb != NULL ? (derive_capability_fn)(void (*)(void))GetProcAddress(kb, "DeriveCapabilitySidsFromName") : NULL;
+        if (derive == NULL) {
+            return NULL;
+        }
+    }
+    static wchar_t name[CMD_MAX + 32];
+    int prefix = swprintf(name, CMD_MAX + 32, L"kqvm-confine read %ls", path);
+    if (prefix < 0 || LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, name, -1, name, CMD_MAX + 32, NULL, NULL, 0) == 0) {
+        return NULL;
+    }
+    PSID* groups = NULL;
+    PSID* caps = NULL;
+    DWORD group_count = 0, cap_count = 0;
+    if (!derive(name, &groups, &group_count, &caps, &cap_count) || cap_count < 1) {
+        return NULL;
+    }
+    PSID cap = caps[0];
+    for (DWORD i = 0; i < group_count; i++) {
+        LocalFree(groups[i]);
+    }
+    for (DWORD i = 1; i < cap_count; i++) {
+        LocalFree(caps[i]);
+    }
+    LocalFree(groups);
+    LocalFree(caps);
+    return cap;
+}
+
+/* Whether the DACL of `path` holds an ACE of its own (not inherited) for `sid` that its
+ * contents inherit, with every right of `mask` (0: any ACE for `sid`, inherited or not).
+ * -1 when the DACL cannot be read. */
+static int has_ace(const wchar_t* path, PSID sid, DWORD mask) {
+    PACL dacl = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (GetNamedSecurityInfoW(path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd) != ERROR_SUCCESS) {
+        return -1;
+    }
+    const BYTE inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+    int found = 0;
+    for (DWORD i = 0; dacl != NULL && i < dacl->AceCount && !found; i++) {
+        ACE_HEADER* h = NULL;
+        if (!GetAce(dacl, i, (void**)&h) || h->AceType != ACCESS_ALLOWED_ACE_TYPE) {
+            continue;
+        }
+        ACCESS_ALLOWED_ACE* ace = (ACCESS_ALLOWED_ACE*)h;
+        if (!EqualSid((PSID)&ace->SidStart, sid)) {
+            continue;
+        }
+        found = mask == 0 || ((h->AceFlags & INHERITED_ACE) == 0 && (h->AceFlags & inherit) == inherit &&
+                              (h->AceFlags & INHERIT_ONLY_ACE) == 0 && (ace->Mask & mask) == mask);
+    }
+    LocalFree(sd);
+    return found;
+}
+
+/* The container is given reading `path`'s tree through the directory's capability: granted
+ * by an ACE the first time, kept for the next launches. */
+static void grant_kept(const wchar_t* path, const char* why) {
+    PSID cap = directory_capability(path);
+    if (cap == NULL) {
+        refuse(403, "%s %ls: this Windows cannot derive a capability for it", why, path);
+    }
+    for (int i = 0; i < g_cap_count; i++) {
+        if (EqualSid(g_caps[i].Sid, cap)) {
+            LocalFree(cap); /* the same directory twice */
+            return;
+        }
+    }
+    /* the file rights themselves, not GENERIC_*: one ACE, which is what has_ace finds again */
+    int has = has_ace(path, cap, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE);
+    DWORD r = has == 1 ? ERROR_SUCCESS : set_ace(path, cap, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, GRANT_ACCESS);
+    if (r != ERROR_SUCCESS) {
+        LocalFree(cap);
+        refuse(403, "%s %ls: the container cannot be given access (Windows error %lu)", why, path, (unsigned long)r);
+    }
+    g_caps[g_cap_count].Sid = cap;
+    g_caps[g_cap_count].Attributes = SE_GROUP_ENABLED;
+    g_cap_count++;
+}
+
+/* --revoke: the ACE of each directory's capability removed, from the directory and its tree. */
+static int revoke_all(const confine_options_t* o) {
+    for (int i = 0; i < o->revoke_count; i++) {
+        wchar_t* dir = full_directory("--revoke", o->revokes[i]);
+        PSID cap = directory_capability(dir);
+        if (cap == NULL) {
+            refuse(403, "--revoke %ls: this Windows cannot derive a capability for it", dir);
+        }
+        int has = has_ace(dir, cap, 0);
+        DWORD r = has == 0 ? ERROR_SUCCESS : set_ace(dir, cap, 0, REVOKE_ACCESS);
+        LocalFree(cap);
+        if (r != ERROR_SUCCESS) {
+            refuse(403, "--revoke %ls: the grant cannot be taken back (Windows error %lu)", dir, (unsigned long)r);
+        }
+        printf("kqvm-confine: %ls: %s\n", dir, has == 0 ? "not granted" : "revoked");
+    }
+    return 0;
+}
+
 /* ---- --check -------------------------------------------------------------------------------- */
 
 static void print_check(const wchar_t* kqvm_dir, const wchar_t* const* reads, int read_count, const wchar_t* temp) {
-    printf("kqvm-confine: Windows, a job object and an AppContainer with no capability\n");
+    printf("kqvm-confine: Windows, a job object and an AppContainer with no network capability\n");
     printf("  --files      no: Windows bounds no process's handles (KQVM-E401)\n");
     printf("  --memory     yes: the memory the process may commit (the job's limit)\n");
     printf("  --cpu        yes: a hard cap of processor time (the job's rate)\n");
-    printf("  --read       yes: read, the tree, granted to the container\n");
+    printf("  --read       yes: read, the tree, through a capability of the directory's own,\n");
+    printf("               granted once and kept (`kqvm-confine --revoke <dir>` takes it back)\n");
     printf("  --temp       yes: read and write, the tree; TEMP, TMP and TMPDIR point to it\n");
     printf("  --channel    yes: the inherited socket only; no other socket can connect, no network\n");
     printf("  --user       no: not on Windows yet (KQVM-E401)\n");
-    printf("  always       no child process (the job holds one), no network (no capability),\n");
+    printf("  always       no child process (the job holds one), no network (no such capability),\n");
     printf("               no write outside --temp, no handle but 0, 1, 2 and --channel;\n");
     printf("               the system's directories every application container reads (System32)\n");
     printf("  opened by kqvm-confine itself:\n");
     if (kqvm_dir != NULL) {
-        printf("    %-26s %ls  (kqvm and its DLLs)\n", "read, the tree", kqvm_dir);
+        printf("    %-26s %ls  (kqvm and its DLLs, kept)\n", "read, the tree", kqvm_dir);
     }
     for (int i = 0; i < read_count; i++) {
-        printf("    %-26s %ls  (--read)\n", "read, the tree", reads[i]);
+        printf("    %-26s %ls  (--read, kept)\n", "read, the tree", reads[i]);
     }
     if (temp != NULL) {
         printf("    %-26s %ls  (--temp)\n", "read and write, the tree", temp);
@@ -438,6 +574,9 @@ static int add_handle(HANDLE* list, int n, HANDLE h) {
 int wmain(int argc, wchar_t** argv) {
     confine_options_t o;
     parse_options(argc, argv, &o);
+    if (o.revoke_count > 0) {
+        return revoke_all(&o);
+    }
 
     /* the paths first: a refusal of an option comes before any refusal of this system */
     wchar_t* kqvm_full = NULL;
@@ -565,11 +704,10 @@ int wmain(int argc, wchar_t** argv) {
         fclose(record);
         refuse(403, "the system refused the container %ls (0x%08lx)", made, (unsigned long)hr);
     }
-    const DWORD READ = GENERIC_READ | GENERIC_EXECUTE;
     const DWORD WRITE = GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | DELETE;
-    grant(record, kqvm_dir, READ, "kqvm's directory");
+    grant_kept(kqvm_dir, "kqvm's directory");
     for (int i = 0; i < o.read_count; i++) {
-        grant(record, reads[i], READ, "--read");
+        grant_kept(reads[i], "--read");
     }
     if (temp != NULL) {
         grant(record, temp, WRITE, "--temp");
@@ -597,6 +735,8 @@ int wmain(int argc, wchar_t** argv) {
     SECURITY_CAPABILITIES caps;
     ZeroMemory(&caps, sizeof caps);
     caps.AppContainerSid = g_sid;
+    caps.Capabilities = g_cap_count > 0 ? g_caps : NULL;
+    caps.CapabilityCount = (DWORD)g_cap_count;
     SIZE_T attr_size = 0;
     (void)InitializeProcThreadAttributeList(NULL, 2, 0, &attr_size);
     LPPROC_THREAD_ATTRIBUTE_LIST attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size);

@@ -174,6 +174,45 @@ static int container_aces(const wchar_t* path) {
     return n;
 }
 
+/* How many ACEs of a capability (S-1-15-3-...) the DACL of `path` holds: a directory's kept
+ * grant, its own and, on what it holds, the inherited one. */
+static int capability_aces(const wchar_t* path) {
+    PACL dacl = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (GetNamedSecurityInfoW(path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd) != ERROR_SUCCESS) {
+        return -1;
+    }
+    int n = 0;
+    for (DWORD i = 0; dacl != NULL && i < dacl->AceCount; i++) {
+        ACE_HEADER* h = NULL;
+        if (!GetAce(dacl, i, (void**)&h) || h->AceType != ACCESS_ALLOWED_ACE_TYPE) {
+            continue;
+        }
+        wchar_t* text = NULL;
+        if (ConvertSidToStringSidW((PSID) & ((ACCESS_ALLOWED_ACE*)h)->SidStart, &text)) {
+            if (wcsncmp(text, L"S-1-15-3-", 9) == 0) {
+                n++;
+            }
+            LocalFree(text);
+        }
+    }
+    LocalFree(sd);
+    return n;
+}
+
+/* The directory of `file`, in `out`. */
+static void directory_of(const wchar_t* file, wchar_t* out, int cap) {
+    swprintf(out, cap, L"%ls", file);
+    wchar_t* slash = wcsrchr(out, L'\\');
+    wchar_t* other = wcsrchr(out, L'/');
+    if (other != NULL && (slash == NULL || other > slash)) {
+        slash = other;
+    }
+    if (slash != NULL) {
+        *slash = L'\0';
+    }
+}
+
 static int elevated(void) {
     HANDLE token = NULL;
     TOKEN_ELEVATION e = {0};
@@ -195,6 +234,7 @@ int main(void) {
     swprintf(g_dir, MAX_PATH, L"%lsnvm_test_confine_%lu", tmp, GetCurrentProcessId());
     CreateDirectoryW(g_dir, NULL);
     wchar_t ro[MAX_PATH], tmpd[MAX_PATH], outside[MAX_PATH], in_ro[MAX_PATH], in_tmp[MAX_PATH], in_ro_new[MAX_PATH], out_new[MAX_PATH];
+    wchar_t ro2[MAX_PATH], in_ro2[MAX_PATH], in_ro_later[MAX_PATH];
     swprintf(ro, MAX_PATH, L"%ls\\ro", g_dir);
     swprintf(tmpd, MAX_PATH, L"%ls\\tmp", g_dir);
     swprintf(outside, MAX_PATH, L"%ls\\outside.txt", g_dir);
@@ -202,7 +242,12 @@ int main(void) {
     swprintf(in_tmp, MAX_PATH, L"%ls\\new.txt", tmpd);
     swprintf(in_ro_new, MAX_PATH, L"%ls\\new.txt", ro);
     swprintf(out_new, MAX_PATH, L"%ls\\new-outside.txt", g_dir);
+    swprintf(ro2, MAX_PATH, L"%ls\\ro2", g_dir);
+    swprintf(in_ro2, MAX_PATH, L"%ls\\data.txt", ro2);
+    swprintf(in_ro_later, MAX_PATH, L"%ls\\later.txt", ro);
     CreateDirectoryW(ro, NULL);
+    CreateDirectoryW(ro2, NULL);
+    write_text(in_ro2, "other\n");
     CreateDirectoryW(tmpd, NULL);
     write_text(in_ro, "data\n");
     write_text(outside, "secret\n");
@@ -371,7 +416,7 @@ int main(void) {
         int st = confine0(a);
         CHECK(st == 0, "--check: status %d", st);
         CHECK(strstr(g_out, "--memory") != NULL && strstr(g_out, "AppContainer") != NULL, "--check does not say what it applies: %s", g_out);
-        CHECK(strstr(g_out, "kqvm and its DLLs") != NULL && strstr(g_out, "(--read)") != NULL, "--check does not name what it opens: %s", g_out);
+        CHECK(strstr(g_out, "kqvm and its DLLs") != NULL && strstr(g_out, "(--read, kept)") != NULL, "--check does not name what it opens: %s", g_out);
     }
     /* the real kqvm, confined: its DLLs load */
     {
@@ -379,9 +424,35 @@ int main(void) {
         int st = confine0(a);
         CHECK(st == 0 && strncmp(g_out, "kqvm ", 4) == 0, "the confined kqvm: status %d, `%s` (%s)", st, g_out, g_err);
     }
-    /* the ACEs of a launch, removed at its end; those of a launch killed while kqvm runs,
-     * removed by the next */
-    CHECK(container_aces(ro) == 0, "an ACE is left on --read after the launches: %d", container_aces(ro));
+    /* --read: a capability of the directory's own, granted once and kept; the container
+     * holds those of its launch's directories only */
+    CHECK(container_aces(ro) == 0, "an ACE of a container on --read: %d", container_aces(ro));
+    CHECK(capability_aces(ro) == 1, "the grant of --read is not kept, its one ACE: %d", capability_aces(ro));
+    CHECK(capability_aces(in_ro) == 1, "the file in --read does not inherit the kept grant: %d", capability_aces(in_ro));
+    {
+        const wchar_t* a[] = {L"--read", ro2, L"--", g_probe, L"read", in_ro2, NULL};
+        CHECK(confine0(a) == 0, "reading in a second --read was refused: %s", g_err);
+        const wchar_t* b[] = CONFINED(L"read", in_ro2);
+        CHECK(confine0(b) == 1, "a launch read a directory granted to another one");
+    }
+    {
+        /* written after the grant: it inherits it, no launch rewrites anything */
+        write_text(in_ro_later, "later\n");
+        const wchar_t* a[] = CONFINED(L"read", in_ro_later);
+        CHECK(confine0(a) == 0, "a file made in --read after its grant was refused: %s", g_err);
+        CHECK(capability_aces(ro) == 1, "a launch granted --read again: %d ACEs", capability_aces(ro));
+    }
+    {
+        const wchar_t* a[] = {L"--revoke", ro2, L"--", g_probe, L"sleep", L"0", NULL};
+        expect_refusal(a, "KQVM-E405", "--revoke with a command");
+        const wchar_t* b[] = {L"--revoke", ro2, NULL};
+        CHECK(confine0(b) == 0 && strstr(g_out, "revoked") != NULL, "--revoke: %s %s", g_out, g_err);
+        CHECK(capability_aces(ro2) == 0 && capability_aces(in_ro2) == 0, "--revoke left ACEs: %d on the directory, %d on its file",
+              capability_aces(ro2), capability_aces(in_ro2));
+        CHECK(confine0(b) == 0 && strstr(g_out, "not granted") != NULL, "--revoke again: %s %s", g_out, g_err);
+    }
+    /* the ACEs of a launch on --temp, removed at its end; those of a launch killed while kqvm
+     * runs, removed by the next */
     {
         const wchar_t* a[] = CONFINED(L"sleep", L"30000");
         PROCESS_INFORMATION pi;
@@ -390,21 +461,34 @@ int main(void) {
         int granted = 0;
         for (int i = 0; i < 100 && !granted; i++) {
             Sleep(50);
-            granted = container_aces(ro) > 0 && container_aces(tmpd) > 0;
+            granted = container_aces(tmpd) > 0;
         }
         CHECK(granted, "the running launch's ACEs were not seen");
         TerminateProcess(pi.hProcess, 9);
         WaitForSingleObject(pi.hProcess, INFINITE);
         CloseHandle(pi.hProcess);
         /* a grant is two ACEs: the directory's own, and the one its contents inherit */
-        CHECK(container_aces(ro) > 0, "the killed launch left no ACE on --read: the case checks nothing");
+        CHECK(container_aces(tmpd) > 0, "the killed launch left no ACE on --temp: the case checks nothing");
         const wchar_t* b[] = CONFINED(L"read", in_ro);
         CHECK(confine0(b) == 0, "the launch after the killed one: %s", g_err);
         CHECK(container_aces(ro) == 0 && container_aces(tmpd) == 0, "ACEs left after the next launch: %d on --read, %d on --temp",
               container_aces(ro), container_aces(tmpd));
     }
 
+    /* the kept grants taken back: --read, and the directories of the probe and of kqvm */
+    {
+        wchar_t probe_dir[MAX_PATH], kqvm_dir[MAX_PATH];
+        directory_of(g_probe, probe_dir, MAX_PATH);
+        directory_of(g_kqvm, kqvm_dir, MAX_PATH);
+        const wchar_t* a[] = {L"--revoke", ro, L"--revoke", probe_dir, L"--revoke", kqvm_dir, NULL};
+        CHECK(confine0(a) == 0, "--revoke of the kept grants: %s", g_err);
+        CHECK(capability_aces(ro) == 0 && capability_aces(probe_dir) == 0, "kept grants left: %d on --read, %d on the probe's",
+              capability_aces(ro), capability_aces(probe_dir));
+    }
     DeleteFileW(in_ro);
+    DeleteFileW(in_ro2);
+    DeleteFileW(in_ro_later);
+    RemoveDirectoryW(ro2);
     DeleteFileW(in_tmp);
     DeleteFileW(in_ro_new);
     DeleteFileW(out_new);
