@@ -24,6 +24,10 @@ What the next published build brings, gathered here until it is cut.
   addition, read as 0 when absent). A call without a reply is dropped and counted. Under
   `"drop-oldest"`, a local message that finds only messages of another node waiting is dropped and
   counted, never past the bound.
+- **Under `[mailbox] when_full = "wait"`, an `await` that finds the mailbox full raises
+  `MailboxFullException`** past its time limit (its `within`, else `call_wait_timeout`), and its
+  message is taken back, as for an `async` and a call without a reply; it raised
+  `ActorTimeoutException` and left its message to run later. Guide chapter 44.1.
 - **A message's call id and its trace: `lang.actor.message_id()`, `trace_id()` and
   `trace_begin(traceparent, tracestate)`**. Every call has an id of 128 bits, 32 lowercase
   hexadecimal digits, a call without a reply too, kept when it is sent again; a handling keys an

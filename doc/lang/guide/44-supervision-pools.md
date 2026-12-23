@@ -187,7 +187,7 @@ mailbox full meets:
 | `when_full` | An `await` or an `async` call | A call without a reply | For |
 |---|---|---|---|
 | `"reject"` (default) | throws `MailboxFullException` when it is made: the message was not handled | dropped and counted | the general case: the caller knows at once |
-| `"wait"` | waits for room, then goes on; past its time limit (`[actor].call_wait_timeout`, else `runtime.toml`'s), `MailboxFullException` and the message is taken back | the same | slowing a producer down to its consumer's pace |
+| `"wait"` | waits for room, then goes on; past its time limit (an `await`'s `within`, else `[actor].call_wait_timeout`, else `runtime.toml`'s), `MailboxFullException` and the message is taken back | the same | slowing a producer down to its consumer's pace |
 | `"drop-oldest"` | accepted: the oldest waiting message of a method is dropped, and its own `await` or `async` caller receives `MailboxFullException` | accepted the same way; a dropped one is lost silently | measures, states that replace each other: only the latest counts |
 
 A timer that fires into a full mailbox is dropped and counted. Under `"wait"`, an actor
