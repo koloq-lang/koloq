@@ -804,6 +804,15 @@ static int kqvm_actor_throw_call_timeout(kqvm_cpu_t* cpu, uint32_t timeout_ms, u
         int n = snprintf(text, sizeof(text), "the mailbox is full: no room within %u ms", (unsigned)timeout_ms);
         return kqvm_cpu_throw_exception_with_message(cpu, opcode, "koloq_mailbox_full_exception", text, (size_t)n);
     }
+    if ((opcode == KQVM_OP_ACALLW || opcode == KQVM_OP_ACALLWW) && cpu->actor_registry != NULL &&
+        kqvm_actor_withdraw_queued_call(cpu->actor_registry, cpu->pending_wait_target, correlation_id)) {
+        /* an `await` whose message still waits for room ("wait"): taken back, and the caller
+         * learns the mailbox was full, as a call without a reply does (spec 11.11 rule 2) */
+        kqvm_actor_registry_discard_reply(cpu->actor_registry, correlation_id);
+        char text[96];
+        int n = snprintf(text, sizeof(text), "the mailbox is full: no room within %u ms", (unsigned)timeout_ms);
+        return kqvm_cpu_throw_exception_with_message(cpu, opcode, "koloq_mailbox_full_exception", text, (size_t)n);
+    }
     kqvm_remote_abandon(correlation_id);   /* a call to another node: its CANCEL goes */
     uint64_t exc = kqvm_actor_new_timeout_exception(cpu, timeout_ms);
     if (exc == 0 || !kqvm_raise_or_propagate(cpu, exc)) {

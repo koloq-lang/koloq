@@ -382,7 +382,7 @@ static void test_going_out(uint64_t proxy, pairs_t* p) {
     send_ack(p, m.frame);
     kqvm_frame_buf_t b;
     kqvm_frame_buf_init(&b);
-    kqvm_frame_write_refusal(&b, m.frame, KQVM_REFUSED_UNKNOWN_METHOD, "no such method", 14);
+    kqvm_frame_write_refusal(&b, m.frame, KQVM_REFUSED_UNKNOWN_METHOD, "no such method", 14, 0);
     write_all(p->control[1], b.data, b.len);
     kqvm_frame_buf_free(&b);
     free(frame);
@@ -646,7 +646,7 @@ static uint64_t test_coming_in(kqvm_actor_registry_t* reg) {
     uint64_t frame = 0;
     uint8_t reason = 0;
     kqvm_frame_str_t text;
-    CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text) ==
+    CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text, NULL) ==
           KQVM_FRAME_OK && reason == KQVM_REFUSED_RIGHT, "a caller not of the link's node: refused, reason %u", reason);
     free(f);
     /* a caller whose strings hold a unit separator or a NUL, which part its text: refused */
@@ -656,7 +656,7 @@ static uint64_t test_coming_in(kqvm_actor_registry_t* reg) {
         g_caller_package_len = 5;
         send_message(&p, "cnx://node-a/counter", "node-b", "sum", g_sig_sum, 1, 2, 79);
         f = read_control(&p, &len);
-        CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text) ==
+        CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text, NULL) ==
               KQVM_FRAME_OK && reason == KQVM_REFUSED_UNREADABLE, "a caller holding %s: refused, reason %u",
               i == 0 ? "U+001F" : "a NUL", reason);
         free(f);
@@ -669,19 +669,19 @@ static uint64_t test_coming_in(kqvm_actor_registry_t* reg) {
         g_call_id = bad_ids[i];
         send_message(&p, "cnx://node-a/counter", "node-b", "sum", g_sig_sum, 1, 2, 79);
         f = read_control(&p, &len);
-        CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text) ==
+        CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text, NULL) ==
               KQVM_FRAME_OK && reason == KQVM_REFUSED_UNREADABLE, "a call id '%s': refused, reason %u", bad_ids[i], reason);
         free(f);
     }
     g_call_id = NULL;
     send_message(&p, "cnx://node-a/counter", "node-b", "nothing", g_sig_sum, 1, 3, 80);
     f = read_control(&p, &len);
-    CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text) ==
+    CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text, NULL) ==
           KQVM_FRAME_OK && reason == KQVM_REFUSED_UNKNOWN_METHOD, "an unknown method: refused, reason %u", reason);
     free(f);
     send_message(&p, "cnx://node-a/counter", "node-b", "sum", g_sig_get, 1, 3, 80);   /* sum under get's signature */
     f = read_control(&p, &len);
-    CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text) ==
+    CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text, NULL) ==
           KQVM_FRAME_OK && reason == KQVM_REFUSED_UNKNOWN_METHOD, "a method of another signature: refused, reason %u", reason);
     free(f);
     /* a call context that cannot be read: an empty key, a value past 256 bytes -- refused, not posted
@@ -695,7 +695,7 @@ static uint64_t test_coming_in(kqvm_actor_registry_t* reg) {
         g_ctx_value = bad_values[i];
         send_message(&p, "cnx://node-a/counter", "node-b", "get", g_sig_get, -1, 3, 84 + (uint64_t)i);
         f = read_control(&p, &len);
-        CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text) ==
+        CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text, NULL) ==
               KQVM_FRAME_OK && reason == KQVM_REFUSED_UNREADABLE, "a context %s: refused, reason %u",
               i == 0 ? "with an empty key" : "with a value of 257 bytes", reason);
         free(f);
@@ -742,7 +742,7 @@ static uint64_t test_coming_in(kqvm_actor_registry_t* reg) {
     uint64_t expired = kqvm_remote_expired_dropped();
     CHECK(actor != NULL && kqvm_actor_mailbox_post_remote(kqvm_actor_dispatch_scheduler(reg, actor), actor, k[2].v.u,
                                                          NULL, 0, KQVM_ACTOR_MSG_WAIT, link, 93, 1, NULL, NULL, NULL,
-                                                         NULL, (const uint8_t*)CALL_ID_ANY, NULL),
+                                                         NULL, (const uint8_t*)CALL_ID_ANY, NULL, NULL) == 1,
           "a call whose delay ended before it runs");
     for (int i = 0; i < 200 && kqvm_remote_expired_dropped() == expired; i++) usleep(10000);
     CHECK(kqvm_remote_expired_dropped() == expired + 1, "not run, counted");

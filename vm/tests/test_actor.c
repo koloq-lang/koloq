@@ -311,6 +311,59 @@ static void test_signal_subscriptions(void) {
     printf("  signal subscriptions: OK\n");
 }
 
+/* Under "drop-oldest", a mailbox whose waiting messages all came from a link has nothing to give:
+ * the new message is refused and counted dropped, never past the bound; one local message waiting
+ * gives its place as before. */
+static void test_drop_oldest_never_past_the_bound(void) {
+    kqvm_actor_registry_t reg;
+    kqvm_actor_registry_init(&reg);
+    kqvm_rtti_table_t rtti;
+    assert(kqvm_rtti_init(&rtti, 16));
+    kqvm_actor_t* a = kqvm_actor_spawn(&reg, &rtti, KQVM_USER_TYPE_ID_START, NULL, 4096, 4096);
+    assert(a != NULL);
+    kqvm_supervision_config_t cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.mailbox_limit = 2;
+    cfg.when_full = KQVM_MAILBOX_DROP_OLDEST;
+    a->supervision = &cfg;
+    kqvm_actor_message_t* dropped = NULL;
+    for (int i = 0; i < 2; i++) {
+        assert(kqvm_actor_mailbox_offer(a, 10, NULL, 0, KQVM_ACTOR_NO_SENDER, KQVM_ACTOR_MSG_CALL, 0, 0, &dropped,
+                                        NULL, NULL, NULL, 0, 0, NULL) == KQVM_MAILBOX_OFFER_ADMITTED);
+    }
+    for (kqvm_actor_message_t* m = a->mailbox_head; m != NULL; m = m->next) m->remote_link = 1;
+    assert(kqvm_actor_mailbox_offer(a, 11, NULL, 0, KQVM_ACTOR_NO_SENDER, KQVM_ACTOR_MSG_CALL, 0, 0, &dropped,
+                                    NULL, NULL, NULL, 0, 0, NULL) == KQVM_MAILBOX_OFFER_REFUSED);
+    assert(dropped == NULL);
+    assert(a->mailbox_counted == 2 && a->mailbox_dropped == 1);
+    a->mailbox_head->next->remote_link = 0;   /* the second one local: it gives its place */
+    assert(kqvm_actor_mailbox_offer(a, 12, NULL, 0, KQVM_ACTOR_NO_SENDER, KQVM_ACTOR_MSG_CALL, 0, 0, &dropped,
+                                    NULL, NULL, NULL, 0, 0, NULL) == KQVM_MAILBOX_OFFER_ADMITTED);
+    assert(dropped != NULL && dropped->method_id == 10);
+    kqvm_actor_message_destroy(dropped);
+    assert(a->mailbox_counted == 2 && a->mailbox_dropped == 2);
+    assert(a->mailbox_head->remote_link == 1 && a->mailbox_tail->method_id == 12);
+    a->supervision = NULL;
+    kqvm_rtti_destroy(&rtti);
+    kqvm_actor_registry_destroy(&reg);
+}
+
+/* The delay advised to a caller refused for a full mailbox: the mean handling time times the
+ * messages waiting, from 100 ms to 30 s; 1 s before any handling ended. */
+static void test_advised_delay(void) {
+    static kqvm_actor_t a;
+    memset(&a, 0, sizeof a);
+    assert(kqvm_actor_advised_delay_ms(&a, 5) == KQVM_ADVISED_DELAY_UNMEASURED_MS);
+    assert(KQVM_ADVISED_DELAY_UNMEASURED_MS == 1000u);
+    kqvm_actor_busy_add(&a, 4000000000ull, 1);   /* one handling of 4 s */
+    kqvm_actor_busy_add(&a, 2000000000ull, 1);   /* and one of 2 s: a mean of 3 s */
+    assert(kqvm_actor_advised_delay_ms(&a, 2) == 6000u);
+    assert(kqvm_actor_advised_delay_ms(&a, 20) == 30000u);   /* bounded above */
+    assert(kqvm_actor_advised_delay_ms(&a, 0) == 100u);      /* bounded below */
+    kqvm_actor_busy_add(&a, 1000000000ull, 0);   /* a slice whose handling goes on: time, no end */
+    assert(kqvm_actor_advised_delay_ms(&a, 1) == 3500u);
+}
+
 int main(void) {
     test_spawn_assigns_monotonic_ids();
     test_actors_have_independent_heaps();
@@ -323,5 +376,7 @@ int main(void) {
     test_spawn_sets_actor_id_on_its_own_cpu();
     test_spawned_actors_share_globals_but_not_heaps();
     test_signal_subscriptions();
+    test_drop_oldest_never_past_the_bound();
+    test_advised_delay();
     return 0;
 }

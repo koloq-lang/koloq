@@ -32,7 +32,7 @@ does not know is skipped by its length.
 | 3 | `ACK` | control | the highest data frame delivered in order, `u64`; cumulative |
 | 4 | `NOT-HERE` | control | frame `u64`, the node that has the actor `str` (empty when unknown) |
 | 5 | `CANCEL` | control | the call id `str` |
-| 6 | `REFUSAL` | control | frame `u64`, reason `u8` (1 the right, 2 expired, 3 mailbox full, 4 unknown method, 5 too large, 6 unreadable, 7 stale, 8 a frozen value without room), text `str` |
+| 6 | `REFUSAL` | control | frame `u64`, reason `u8` (1 the right, 2 expired, 3 mailbox full, 4 unknown method, 5 too large, 6 unreadable, 7 stale, 8 a frozen value without room), text `str`, retry_after_ms `u64` (reason 3; 0 for the others) |
 | 7 | `CHUNK` | data | the whole frame's number `u64`, rank `u32`, last `u8`, on rank 0 the whole frame's kind `u8`, then at most 64 KiB of its content |
 | 8 | `CLOSE` | control | nothing |
 | 9 | `HEARTBEAT` | control | nothing: the writer is alive (see below) |
@@ -120,6 +120,20 @@ version's addition: a reader of an earlier one refuses the `REFUSAL` as malforme
 waits for its delay. A `REPLY` whose frozen value finds no room on the caller's node raises the same
 there.
 
+**A full mailbox.** A `MESSAGE` that finds its actor's mailbox at its bound (`[mailbox] limit`) is
+refused as it arrives, whatever `when_full` says: the node never holds a link's reader to wait for
+room, and never drops a message of the link to make room. A call that waits for its reply gets a
+`REFUSAL` of reason 3 whose `retry_after_ms` advises how long to wait before calling again: the mean
+time the actor took to handle a message times the messages waiting, from 100 ms to 30 s, and 1 s
+while it handled none; its caller raises `MailboxFullException` with that delay. A call without a
+reply is dropped and counted in the actor's `dropped()`, and nothing comes back. A `MESSAGE` the
+mailbox holds counts under the bound as a local message does; under `"drop-oldest"`, a local
+message that finds only messages of the link waiting is dropped and counted in their place. A
+`MESSAGE` refused for want of memory on the actor's node gets reason 3 too, text `out of memory`,
+with the delay advised without a measure, 1 s. `retry_after_ms` is a minor version's
+addition: a reader of an earlier one does not read it, and a `REFUSAL` that ends after its text
+gives 0.
+
 **The caller.** A `MESSAGE` writes who sends it: the program (2) or the actor (1) by its URL when
 it is bound, the package and the namespace the program gave (`net.link.identity`), this node; the
 other strings empty -- `application` is empty while no application is deployed. The node that reads
@@ -130,8 +144,13 @@ it -- its kind, package, application, namespace and actor, which it cannot check
 the user of the system the peer runs as (its number on POSIX, its SID on Windows), empty under TLS,
 where the certificate proves the node and no user.
 
-**A failure without a writing.** An exception whose object has no writing comes back by its class
-and its text. This program then raises that class when it has it and the class descends from
+**An exception.** A `REPLY` of outcome 1 holds the exception as a value when it has a writing:
+its class and every field but its `cause` and its `stack_trace`, which are not written
+(serialize.md section 2) and come back as none; the caller raises that object, its fields as the
+actor's node gave them, and its stack trace the caller's own, from where it is raised.
+
+**A failure without a writing.** An exception whose object has no writing (a field it holds
+cannot be written) comes back by its class and its text. This program then raises that class when it has it and the class descends from
 `Exception`, and `RemoteFailureException` otherwise.
 
 A frame longer than 64 KiB on the data lane goes as `CHUNK`s, interleaved with the other

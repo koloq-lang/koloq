@@ -171,17 +171,17 @@ int kqvm_actor_mailbox_post_remote(kqvm_scheduler_t* sched, kqvm_actor_t* actor,
                                   uint32_t arg_count, kqvm_actor_msg_kind_t kind, uint64_t link,
                                   uint64_t remote_correlation, uint64_t deadline_ns, struct kqvm_cancel_token* token,
                                   struct kqvm_call_context* ctx, char* chain, char* caller, const uint8_t* call_id,
-                                  char* trace) {
+                                  char* trace, uint32_t* retry_ms) {
     if (sched == NULL) {
         return kqvm_actor_mailbox_post_remote_unscheduled(actor, method_id, args, arg_count, kind, link,
                                                          remote_correlation, deadline_ns, token, ctx, chain, caller,
-                                                         call_id, trace);
+                                                         call_id, trace, retry_ms);
     }
     pal_mutex_lock(sched->mutex);
     int ok = kqvm_actor_mailbox_post_remote_unscheduled(actor, method_id, args, arg_count, kind, link,
                                                        remote_correlation, deadline_ns, token, ctx, chain, caller,
-                                                       call_id, trace);
-    if (ok) {
+                                                       call_id, trace, retry_ms);
+    if (ok == 1) {
         sched->pending++;
         kqvm_scheduler_enqueue_locked(sched, actor);
     }
@@ -276,6 +276,7 @@ static void kqvm_scheduler_run_taken(kqvm_scheduler_t* sched, kqvm_actor_t* acto
 #ifdef KQVM_CAPTURE_STRESS
     int ran_lifecycle = 0;     /* onStart, onActivate...: no capture after them (see below) */
 #endif
+    uint64_t slice_began = kqvm_clock_monotonic_ns();   /* the worker's time on it: kqvm_actor_busy_add */
     /* Run (or resume) exactly one message, OUTSIDE the scheduler
      * lock -- this is the whole point: other workers keep servicing
      * OTHER actors while this one runs, and kqvm_actor_mailbox_pop/
@@ -301,6 +302,7 @@ static void kqvm_scheduler_run_taken(kqvm_scheduler_t* sched, kqvm_actor_t* acto
         }
     }
     KQVM_DEBUG_RUN_HOOK(&actor->cpu, 0);
+    kqvm_actor_busy_add(actor, kqvm_clock_monotonic_ns() - slice_began, actor->cpu.status != KQVM_STATUS_YIELDED);
     if (actor->cpu.max_message_ns != 0 && actor->cpu.status != KQVM_STATUS_YIELDED) {
         /* its message is done: the watchdog has nothing to time */
 #if defined(_MSC_VER)
