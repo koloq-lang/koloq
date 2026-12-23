@@ -51,6 +51,8 @@ export class MaterializedSource {
     private var _version : semver.Version
     /# A built package's signer, `ed25519:<hex>`, "" for none or another kind (spec 9.7). #/
     var signer : string
+    /# Taken from its source mirror (spec 5.4 rule 7): its repository's other files are not here. #/
+    var from_mirror : bool
 
     /# A materialized source. @param path Its files. @param checksum `kqsum2:<hex>`. @param resolved The commit (git) or the directory (path). @param version Its version. #/
     fn init(path : string, checksum : string, resolved : string, version : semver.Version) var {
@@ -59,6 +61,7 @@ export class MaterializedSource {
         self._resolved = resolved
         self._version = version
         self.signer = ""
+        self.from_mirror = false
     }
 
     /# Where its files are. @returns The directory. #/
@@ -92,6 +95,9 @@ export class Source {
     private var _mirrors : array<string, 0>
     private var _mirror : string
     private var _mirror_resolved : string
+    private var _by_path : bool
+    private var _what : string
+    private var _declared : string
 
     /# Use `path_source`, `git_source`, `kqp_source`. #/
     fn init(kind : string, name : string) var {
@@ -110,7 +116,26 @@ export class Source {
         self._mirrors = []
         self._mirror = ""
         self._mirror_resolved = ""
+        self._by_path = false
+        self._what = ""
+        self._declared = ""
     }
+
+    /#
+    Marks a git source as a `path` of a git package (spec 5.3 rule 5): its version is its
+    manifest's, not a pseudo-version.
+    @param dependent_what  The dependent, `<name> <version>`, for the messages; "" when unknown
+                           (read back from a lock).
+    @param declared        The `path` as the dependent writes it; "" when unknown.
+    #/
+    fn set_by_path(dependent_what : string = "", declared : string = "") var {
+        self._by_path = true
+        self._what = dependent_what
+        self._declared = declared
+    }
+
+    /# A `path` of a git package, resolved in its repository (spec 5.3 rule 5). @returns The flag. #/
+    fn by_path() -> bool { return self._by_path }
 
     /# The other URLs of a built package's archive, tried in order after its own (spec 2.4). @param mirrors Their URLs. #/
     fn set_mirrors(mirrors : array<string, 0>) var {
@@ -221,8 +246,9 @@ export class Source {
     fn kqp_checksum() -> string { return self._checksum }
 
     /#
-    How `koloq.lock` writes the source: `git+<url>?tag=v1.2.0[&subdir=...]` or
-    `path+<dir>` (the resolver makes a path source relative to the project).
+    How `koloq.lock` writes the source: `git+<url>?tag=v1.2.0[&subdir=...]` (and
+    `&by=path` for a `path` of a git package, spec 5.3 rule 5) or `path+<dir>` (the
+    resolver makes a path source relative to the project).
     @returns The text.
     #/
     fn lock_source() -> string {
@@ -235,6 +261,9 @@ export class Source {
         var suffix : string = ""
         if self._subdir.len() > 0 {
             suffix = "&subdir=" + self._subdir
+        }
+        if self._by_path {
+            suffix = suffix + "&by=path"
         }
         return "git+" + self._url + "?" + self._selector + "=" + self._value + suffix
     }
@@ -326,8 +355,15 @@ export class Source {
         var sha : string = ""
         var unreachable : string = ""
         try {
-            self._sync(bare, offline)
-            sha = self._resolve_ref(bare, offline)
+            // A `path` of a git package is at its dependent's commit, which the clone
+            // already holds: the repository is not fetched again (spec 5.3 rule 5).
+            if self._by_path and fs.is_dir(bare) {
+                sha = _try_rev_parse(bare, self._value + "^{{commit}}")
+            }
+            if sha.len() == 0 {
+                self._sync(bare, offline)
+                sha = self._resolve_ref(bare, offline)
+            }
         } catch (e : kqtc.pkg.errors.SourceException) {
             // The repository, the tag or the network is gone: the index's copy of the
             // sources, when it has one (spec 5.4 rule 7); never offline.
@@ -339,7 +375,10 @@ export class Source {
         if unreachable.len() > 0 {
             return self._materialize_mirror(store, expected_checksum, unreachable)
         }
-        var version : semver.Version = self._resolve_version(bare, sha)
+        var version : semver.Version = semver.Version.create(0, 0, 0)
+        if not self._by_path {
+            version = self._resolve_version(bare, sha)
+        }
         fs.mkdir_all(store.tmp_dir())
         var export_root : string = fs.temp.create_dir_path(".git-export-", "", store.tmp_dir())
         var result : kqtc.pkg.store.MaterializeResult = kqtc.pkg.store.MaterializeResult("", "")
@@ -347,6 +386,9 @@ export class Source {
         var failure_kind : int32 = 0
         var failure_path : string = ""
         try {
+            if self._by_path and self._has_subdir {
+                self._refuse_links(bare, sha)
+            }
             _export_tree(self._name, self._url, bare, sha, export_root)
             var package_dir : string = export_root
             if self._has_subdir {
@@ -354,6 +396,14 @@ export class Source {
                 if not fs.is_dir(package_dir) {
                     kqtc.pkg.errors.source_error("{self._name}: subdir {kqtc.pkg.pyrepr.repr(self._subdir)} not found in {self._url}@{sha}", "")
                 }
+            }
+            if self._by_path {
+                // Its own version, as a path package's (spec 5.3 rule 5).
+                var manifest_path : string = kqtc.pkg.util.join(package_dir, kqtc.names.manifest())
+                if not fs.is_file(manifest_path) {
+                    kqtc.pkg.errors.source_error("{self._name}: no koloq.toml in {kqtc.pkg.pyrepr.repr(self._subdir)} of {self._url}@{sha}", "")
+                }
+                version = kqtc.pkg.manifest.Manifest.load(manifest_path).version()
             }
             result = store.materialize(self._name, version, package_dir, expected_checksum)
         } catch (e : kqtc.pkg.errors.StoreException) {
@@ -424,7 +474,9 @@ export class Source {
             kqtc.pkg.errors.source_error(failure, "")
         }
         io.eprintln("warning: {what}: {self._url} cannot be fetched: taken from its mirror")
-        return MaterializedSource(result.path(), result.checksum(), self._mirror_resolved, version)
+        var m : MaterializedSource = MaterializedSource(result.path(), result.checksum(), self._mirror_resolved, version)
+        m.from_mirror = true
+        return m
     }
 
     /#
@@ -495,6 +547,77 @@ export class Source {
         var stamp : int64 = out.stdout().trim().parse_int64()
         return _parse_version(kqtc.pkg.versions.pseudo_version(stamp, sha))
     }
+
+    /#
+    Refuses a `path` of a git package that a symbolic link of its repository reaches
+    (spec 5.3 rule 5): each component of its sub-directory, from the root, is a directory.
+    @param bare  The bare clone's directory.
+    @param sha   The commit.
+    @throws SourceException  If one is a symbolic link.
+    #/
+    fn _refuse_links(bare : string, sha : string) {
+        var prefix : string = ""
+        for var part in self._subdir.split("/") {
+            if part.len() == 0 {
+                continue
+            }
+            if prefix.len() > 0 {
+                prefix = prefix + "/"
+            }
+            prefix = prefix + part
+            var r : GitResult = run_git(["--git-dir", bare, "ls-tree", sha, "--", prefix], LOCAL_TIMEOUT, false)
+            if r.code() == 0 and r.stdout().starts_with("120000 ") {
+                var what : string = self._what
+                if what.len() == 0 {
+                    what = self._name
+                }
+                var declared : string = self._declared
+                if declared.len() == 0 {
+                    declared = self._subdir
+                }
+                kqtc.pkg.errors.source_error(_leaves_repository(what, self._name, declared, self._url), "")
+            }
+        }
+    }
+}
+
+/# The refusal of a `path` that leaves the repository of its git package (spec 5.3 rule 5). #/
+fn _leaves_repository(what : string, name : string, declared : string, url : string) -> string {
+    return "{what}: path dependency '{name}' = \"{declared}\" leaves the repository {url}: a path in a git package names a directory of its repository"
+}
+
+/#
+A `path` dependency of a package taken from git, resolved in its repository's tree at
+the same commit (spec 5.3 rule 5): a git source of the same URL, at that commit, whose
+sub-directory is the dependent's joined to the path.
+@param name       The dependency.
+@param path       Its `path`, as the dependent writes it.
+@param dependent  The dependent's source, a git one.
+@param what       The dependent, `<name> <version>`, for the messages.
+@param commit     The dependent's commit.
+@returns          The source, marked `by_path`.
+@throws SourceException  If the path is absolute or leaves the repository.
+#/
+export fn path_in_repository(name : string, path : string, dependent : Source, what : string, commit : string) -> Source {
+    var p : string = path.replace("\\", "/")
+    var absolute : bool = kqtc.pkg.util.is_absolute(p) or p.starts_with("/") or (p.len() >= 2 and p[1] == ':')
+    var base : string = ""
+    if dependent.has_subdir() {
+        base = _subdir_prefix(dependent.subdir())
+    }
+    var dir : string = kqtc.pkg.util.normpath(p)
+    if base.len() > 0 and base != "." {
+        dir = kqtc.pkg.util.normpath(base + "/" + p)
+    }
+    if absolute or dir == ".." or dir.starts_with("../") {
+        kqtc.pkg.errors.source_error(_leaves_repository(what, name, path, dependent.url()), "")
+    }
+    var s : Source = Source.of_git(name, dependent.url(), "rev", commit, "", false)
+    if dir != "." {
+        s = Source.of_git(name, dependent.url(), "rev", commit, dir, true)
+    }
+    s.set_by_path(what, path)
+    return s
 }
 
 /#
@@ -584,8 +707,8 @@ export fn from_dependency(dep : kqtc.pkg.manifest.Dependency, base_dir : string)
 }
 
 /#
-The inverse of `lock_source` for git: `git+<url>?tag=...[&subdir=...]`, as a lock or an
-index entry writes it.
+The inverse of `lock_source` for git: `git+<url>?tag=...[&subdir=...][&by=path]`, as a
+lock or an index entry writes it.
 @param name        The package.
 @param source      The text.
 @param subdir      The dependency's sub-directory, used when the text has none.
@@ -594,6 +717,13 @@ index entry writes it.
 @throws SourceException  If the text is not of that shape.
 #/
 export fn from_lock_source(name : string, source : string, subdir : string, has_subdir : bool) -> Source {
+    // A `path` of a git package (spec 5.3 rule 5): its version is its manifest's.
+    var marker : string = "&by=path"
+    if source.starts_with("git+") and source.ends_with(marker) {
+        var s : Source = from_lock_source(name, source.substring(0, source.len() - marker.len()), "", false)
+        s.set_by_path()
+        return s
+    }
     if source.starts_with("git+") {
         var body : string = source.substring(4, source.len())
         // `url` is greedy: the last `?<kind>=` after which the rest matches.
