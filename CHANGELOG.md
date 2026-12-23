@@ -9,6 +9,14 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **koloq: a dependency built in the store is keyed on its own dependencies**. Its build entry
+  is `<profile>-<toolchain>-std<s>-d<d>/`, `<d>` the SHA-256 of what it depends on, directly or
+  not (name, version, checksum): the key follows the source checksums of the dependency
+  closure, not their API. When a path dependency's sources change, the packages that depend on
+  it are compiled again instead of being reused and refused by the linker
+  (`KQL-E004: ... was compiled against another API`). What earlier builds put in the build
+  cache is compiled again once. `koloq gc` removes the flavours built against dependencies no
+  lock has any more, once every project's ref was written by this build.
 - **The call context crosses nodes**: a call to an actor of another node carries the values of
   `lang.actor.context_set` its sender's handling runs under, which the handling there reads with
   `context_get` and carries on in its own calls, and whether that handling was cancelled; a
