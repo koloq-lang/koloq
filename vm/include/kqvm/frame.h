@@ -191,14 +191,18 @@ kqvm_frame_status_t kqvm_frame_read_chunk(const uint8_t* body, size_t body_len, 
 void kqvm_frame_write_ack(kqvm_frame_buf_t* b, uint64_t frame);
 void kqvm_frame_write_not_here(kqvm_frame_buf_t* b, uint64_t frame, const char* node, size_t node_len);
 void kqvm_frame_write_cancel(kqvm_frame_buf_t* b, const char* call_id, size_t call_id_len);
-void kqvm_frame_write_refusal(kqvm_frame_buf_t* b, uint64_t frame, uint8_t reason, const char* text, size_t text_len);
+/* `retry_after_ms`: the delay the refusal advises before calling again (0 for none). */
+void kqvm_frame_write_refusal(kqvm_frame_buf_t* b, uint64_t frame, uint8_t reason, const char* text, size_t text_len,
+                              uint64_t retry_after_ms);
 void kqvm_frame_write_close(kqvm_frame_buf_t* b);
 void kqvm_frame_write_heartbeat(kqvm_frame_buf_t* b);
 
 kqvm_frame_status_t kqvm_frame_read_ack(const uint8_t* body, size_t body_len, uint64_t* frame);
 kqvm_frame_status_t kqvm_frame_read_not_here(const uint8_t* body, size_t body_len, uint64_t* frame, kqvm_frame_str_t* node);
 kqvm_frame_status_t kqvm_frame_read_cancel(const uint8_t* body, size_t body_len, kqvm_frame_str_t* call_id);
+/* `*retry_after_ms` (when not NULL): the delay advised, 0 when the writer gave none or wrote an
+ * earlier version without it. */
 kqvm_frame_status_t kqvm_frame_read_refusal(const uint8_t* body, size_t body_len, uint64_t* frame, uint8_t* reason,
-                                          kqvm_frame_str_t* text);
+                                          kqvm_frame_str_t* text, uint64_t* retry_after_ms);
 
 #endif

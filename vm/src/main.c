@@ -859,10 +859,10 @@ static int kqvm_run(int argc, char** argv) {
     }
     if (!timers_up) {
         fprintf(stderr, "kqvm: error[KQVM-E307]: failed to start the actor timer manager\n");
+        kqvm_frozen_helper_stop(&frozen_region);    /* its requests post to the actors: before their scheduler goes */
         kqvm_scheduler_shutdown(&sched);
         kqvm_scheduler_destroy(&sched);
         kqvm_signal_manager_destroy();
-        kqvm_frozen_helper_stop(&frozen_region);
     kqvm_actor_registry_destroy(&actor_registry);
         if (root_globals.mutex != NULL) pal_mutex_destroy(root_globals.mutex);
         kqvm_frozen_region_destroy(&frozen_region);
@@ -881,10 +881,10 @@ static int kqvm_run(int argc, char** argv) {
     if (!restarts_up) {
         fprintf(stderr, "kqvm: error[KQVM-E307]: failed to start the actor restart scheduler\n");
         kqvm_timer_manager_shutdown(&timers);
+        kqvm_frozen_helper_stop(&frozen_region);    /* its requests post to the actors: before their scheduler goes */
         kqvm_scheduler_shutdown(&sched);
         kqvm_scheduler_destroy(&sched);
         kqvm_signal_manager_destroy();
-        kqvm_frozen_helper_stop(&frozen_region);
     kqvm_actor_registry_destroy(&actor_registry);
         kqvm_timer_manager_destroy(&timers);
         if (root_globals.mutex != NULL) pal_mutex_destroy(root_globals.mutex);
@@ -1027,10 +1027,10 @@ static int kqvm_run(int argc, char** argv) {
     kqvm_remote_stop();                            /* the membership tells watchers: before the scheduler goes */
     kqvm_timer_manager_shutdown(&timers);          /* both stop and join their thread before the scheduler goes */
     kqvm_restart_scheduler_shutdown(&restarts);
+    kqvm_frozen_helper_stop(&frozen_region);    /* its requests post to the actors: before their scheduler goes */
     kqvm_scheduler_shutdown(&sched);
     kqvm_scheduler_destroy(&sched);
     kqvm_signal_manager_destroy();
-    kqvm_frozen_helper_stop(&frozen_region);
     kqvm_actor_registry_destroy(&actor_registry);
     kqvm_timer_manager_destroy(&timers);
     kqvm_restart_scheduler_destroy(&restarts);

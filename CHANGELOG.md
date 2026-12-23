@@ -9,6 +9,31 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **The call context crosses nodes**: a call to an actor of another node carries the values of
+  `lang.actor.context_set` its sender's handling runs under, which the handling there reads with
+  `context_get` and carries on in its own calls, and whether that handling was cancelled; a
+  cancelled call does not run. They were written empty, so `context_get` found nothing on the
+  other node.
+
+- **An exception from another node keeps its fields**: a class of the program thrown by an actor
+  of another node is raised with every field its node gave it (a `retry_after_ms`, a `reason`),
+  where they came back at 0 or empty. Its `cause` and its stack trace stay on its node and come
+  back as none: raised again, it carries the frames of the node that raises it.
+  `serialize` and an image now write an exception the same way, where they refused it.
+- **A full mailbox refuses another node's call at once, with a delay: `MailboxFullException.retry_after_ms`**.
+  A call from another node that finds a bounded mailbox full is refused as it arrives, whatever
+  `when_full` says, where under `"wait"` it held the link's reader and under `"drop-oldest"` it
+  could drop another node's message. The caller's `MailboxFullException` carries
+  `retry_after_ms`, the delay its node advises: the mean handling time times the messages
+  waiting, from 100 ms to 30 s, 1 s without a measure; 0 when the exception was raised on the
+  caller's own node. The `REFUSAL` frame gains a trailing `retry_after_ms` (a minor version's
+  addition, read as 0 when absent). A call without a reply is dropped and counted. Under
+  `"drop-oldest"`, a local message that finds only messages of another node waiting is dropped and
+  counted, never past the bound.
+- **Under `[mailbox] when_full = "wait"`, an `await` that finds the mailbox full raises
+  `MailboxFullException`** past its time limit (its `within`, else `call_wait_timeout`), and its
+  message is taken back, as for an `async` and a call without a reply; it raised
+  `ActorTimeoutException` and left its message to run later. Guide chapter 44.1.
 - **A message's call id and its trace: `lang.actor.message_id()`, `trace_id()` and
   `trace_begin(traceparent, tracestate)`**. Every call has an id of 128 bits, 32 lowercase
   hexadecimal digits, a call without a reply too, kept when it is sent again; a handling keys an
