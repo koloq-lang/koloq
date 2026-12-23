@@ -58,6 +58,7 @@ typedef struct {
     kqvm_signal_target_t targets[KQVM_SIGNAL_TARGET_TABLE_SIZE]; /* indexed by OS signum */
     uint8_t flush_on_kill[KQVM_SIGNAL_TARGET_TABLE_SIZE];    /* kqvm_signal_manager_flush_on_kill */
     pal_thread_t* thread;
+    int stopped; /* under the mutex: kqvm_signal_manager_stop ran -- nothing is delivered any more */
 } kqvm_signal_manager_t;
 
 static kqvm_signal_manager_t g_kqvm_signal_manager;
@@ -175,8 +176,23 @@ void kqvm_signal_manager_init(kqvm_actor_registry_t* reg) {
     g_kqvm_signal_manager_ready = (g_kqvm_signal_manager.thread != NULL);
 }
 
-void kqvm_signal_manager_destroy(void) {
+/* Whether a signal armed now would be delivered: not once kqvm_signal_manager_stop ran. */
+static int kqvm_signal_manager_delivers(void) {
+    pal_mutex_lock(g_kqvm_signal_manager.mutex);
+    int delivers = !g_kqvm_signal_manager.stopped;
+    pal_mutex_unlock(g_kqvm_signal_manager.mutex);
+    return delivers;
+}
+
+void kqvm_signal_manager_stop(void) {
     if (!g_kqvm_signal_manager_ready) {
+        return;
+    }
+    pal_mutex_lock(g_kqvm_signal_manager.mutex);
+    int first = !g_kqvm_signal_manager.stopped;
+    g_kqvm_signal_manager.stopped = 1;
+    pal_mutex_unlock(g_kqvm_signal_manager.mutex);
+    if (!first) {
         return;
     }
     /* Restore every signal this module ever installed a handler for to
@@ -202,7 +218,15 @@ void kqvm_signal_manager_destroy(void) {
     pal_signal_pipe_shutdown_write();
     if (g_kqvm_signal_manager.thread != NULL) {
         pal_thread_join(g_kqvm_signal_manager.thread);
+        g_kqvm_signal_manager.thread = NULL;
     }
+}
+
+void kqvm_signal_manager_destroy(void) {
+    if (!g_kqvm_signal_manager_ready) {
+        return;
+    }
+    kqvm_signal_manager_stop();
     pal_signal_pipe_close();
     pal_mutex_destroy(g_kqvm_signal_manager.mutex);
     memset(&g_kqvm_signal_manager, 0, sizeof(g_kqvm_signal_manager));
@@ -252,7 +276,8 @@ static void kqvm_signal_target_clear(int os_signum) {
  * (kept by its id, looked up at delivery) or the root's (kept by address: it lives as long
  * as the run). Replaces any earlier target of the signal, a notify's included. */
 int kqvm_signal_manager_interrupt(int32_t sig_value, kqvm_cpu_t* cpu) {
-    if (!g_kqvm_signal_manager_ready || cpu == NULL || kqvm_signal_value_is_reserved(sig_value)) {
+    if (!g_kqvm_signal_manager_ready || cpu == NULL || kqvm_signal_value_is_reserved(sig_value) ||
+        !kqvm_signal_manager_delivers()) {
         return 0;
     }
     int os_signum = pal_signal_os_number(sig_value);
@@ -274,7 +299,7 @@ int kqvm_signal_manager_interrupt(int32_t sig_value, kqvm_cpu_t* cpu) {
 }
 
 int kqvm_signal_manager_notify(int32_t sig_value, uint64_t actor_id) {
-    if (!g_kqvm_signal_manager_ready || kqvm_signal_value_is_reserved(sig_value)) {
+    if (!g_kqvm_signal_manager_ready || kqvm_signal_value_is_reserved(sig_value) || !kqvm_signal_manager_delivers()) {
         return 0;
     }
     int os_signum = pal_signal_os_number(sig_value);

@@ -861,6 +861,7 @@ static int kqvm_run(int argc, char** argv) {
     if (!timers_up) {
         fprintf(stderr, "kqvm: error[KQVM-E307]: failed to start the actor timer manager\n");
         kqvm_frozen_helper_stop(&frozen_region);    /* its requests post to the actors: before their scheduler goes */
+        kqvm_signal_manager_stop();                    /* its thread posts a signal to its actor: ended before the scheduler goes */
         kqvm_scheduler_shutdown(&sched);
         kqvm_scheduler_destroy(&sched);
         kqvm_signal_manager_destroy();
@@ -883,6 +884,7 @@ static int kqvm_run(int argc, char** argv) {
         fprintf(stderr, "kqvm: error[KQVM-E307]: failed to start the actor restart scheduler\n");
         kqvm_timer_manager_shutdown(&timers);
         kqvm_frozen_helper_stop(&frozen_region);    /* its requests post to the actors: before their scheduler goes */
+        kqvm_signal_manager_stop();                    /* its thread posts a signal to its actor: ended before the scheduler goes */
         kqvm_scheduler_shutdown(&sched);
         kqvm_scheduler_destroy(&sched);
         kqvm_signal_manager_destroy();
@@ -1030,6 +1032,7 @@ static int kqvm_run(int argc, char** argv) {
     kqvm_timer_manager_shutdown(&timers);          /* both stop and join their thread before the scheduler goes */
     kqvm_restart_scheduler_shutdown(&restarts);
     kqvm_frozen_helper_stop(&frozen_region);    /* its requests post to the actors: before their scheduler goes */
+    kqvm_signal_manager_stop();                    /* its thread posts a signal to its actor: ended before the scheduler goes */
     kqvm_scheduler_shutdown(&sched);
     kqvm_scheduler_destroy(&sched);
     kqvm_signal_manager_destroy();
