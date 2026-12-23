@@ -490,9 +490,11 @@ int main(void) {
         /* an inheritable handle of this process: not passed on */
         SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
         HANDLE extra = CreateFileW(outside, GENERIC_READ, FILE_SHARE_READ, &sa, OPEN_EXISTING, 0, NULL);
-        wchar_t value[32];
+        wchar_t value[32], extra_path[MAX_PATH] = L"";
         swprintf(value, 32, L"%llu", (unsigned long long)(ULONG_PTR)extra);
-        const wchar_t* a[] = CONFINED(L"closed", value);
+        DWORD n = GetFinalPathNameByHandleW(extra, extra_path, MAX_PATH, 0);
+        CHECK(n > 0 && n < MAX_PATH, "the final path of %ls", outside);
+        const wchar_t* a[] = CONFINED(L"closed", value, extra_path);
         CHECK(confine0(a) == 0, "a handle the caller did not give was passed on: %s", g_out);
         CloseHandle(extra);
     }

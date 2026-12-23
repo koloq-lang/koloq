@@ -69,6 +69,114 @@ fn _short(checksum : string) -> string {
     return digest.substring(0, _PATH_HASH_LEN)
 }
 
+/#
+The identity of what a package is compiled against, for its build artifact's path: 16 hex
+digits of the SHA-256 of its dependencies, `"<name> <version> <checksum>"` each, whatever
+their order; "" when it has none. A path dependency's checksum covers its sources, so
+editing them gives its dependents a new artifact rather than one built against its old API.
+@param deps  Every package the package depends on, directly or not.
+@returns     The identity.
+#/
+export fn deps_key(deps : array<string>) -> string {
+    if deps.len() == 0 {
+        return ""
+    }
+    var digest : string = encoding.codecs.hex_encode(crypto.sha256(kqtc.pkg.util.sorted_strings(deps).join("\n").encode_utf8()))
+    return digest.substring(0, _PATH_HASH_LEN)
+}
+
+/#
+The line of a ref that names a package's build flavour: `@deps <name> <version> <checksum>
+<deps_key>`, `-` for a package without dependency. `koloq gc` keeps only the flavours these
+lines name, once every live ref carries `REF_DEPS_MARKER`.
+#/
+export const REF_DEPS_PREFIX : string = "@deps "
+
+/# The line of a ref that says it names its packages' flavours (`REF_DEPS_PREFIX`). #/
+export const REF_DEPS_MARKER : string = "@deps-keys"
+
+/# The `REF_DEPS_PREFIX` line of `entry` built against `deps`, added to `flavours` once. #/
+fn _add_flavour(var flavours : array<string>, entry : kqtc.pkg.lock.LockEntry, deps : string) {
+    var key : string = deps.len() > 0 ? deps : "-"
+    var line : string = REF_DEPS_PREFIX + "{entry.name()} {entry.version().to_string()} {entry.checksum()} {key}\n"
+    if not flavours.contains(line) {
+        flavours.append(line)
+    }
+}
+
+/# The id of a lock's entry among the lock's graphs: its tool ("" the project's), its name and version. #/
+fn _locked_id(tool : string, name_version : string) -> string {
+    return tool + "\0" + name_version
+}
+
+/# The lock's entries by `_locked_id`. #/
+fn _locked_index(entries : array<kqtc.pkg.lock.LockEntry>) -> map<string, kqtc.pkg.lock.LockEntry> {
+    var index : map<string, kqtc.pkg.lock.LockEntry> = {}
+    for var e in entries {
+        index[_locked_id(e.tool(), "{e.name()} {e.version().to_string()}")] = e
+    }
+    return index
+}
+
+/# What `entry` is compiled against, its dependencies looked up in `index`: in its own graph first, else in the project's. #/
+fn _locked_closure_key(index : map<string, kqtc.pkg.lock.LockEntry>, entry : kqtc.pkg.lock.LockEntry) -> string {
+    var deps : array<string> = []
+    var seen : array<string> = []
+    var stack : array<string> = entry.dependencies()
+    while stack.len() > 0 {
+        var current : string = stack.pop()
+        if seen.contains(current) {
+            continue
+        }
+        seen.append(current)
+        var id : string = _locked_id(entry.tool(), current)
+        if not (id in index) {
+            id = _locked_id("", current)
+        }
+        if not (id in index) {
+            continue
+        }
+        var located : kqtc.pkg.lock.LockEntry = index[id]
+        deps.append("{current} {located.checksum()}")
+        for var d in located.dependencies() {
+            stack.append(d)
+        }
+    }
+    return deps_key(deps)
+}
+
+/#
+What the locked package `entry` is compiled against, read from the lock: the same identity
+a build gives it from its resolved graph (`deps_key`). A package of a tool's graph finds its
+dependencies in that graph; for a tool's own entry, give its graph's lock
+(`Lockfile.tool_lock`).
+@param entries  The lock's entries.
+@param entry    The package.
+@returns        The identity, "" when it has no dependency.
+#/
+export fn locked_deps_key(entries : array<kqtc.pkg.lock.LockEntry>, entry : kqtc.pkg.lock.LockEntry) -> string {
+    return _locked_closure_key(_locked_index(entries), entry)
+}
+
+/#
+What every entry of a lock is compiled against (`locked_deps_key`), computed once.
+@param entries  The lock's entries.
+@returns        The identities, by `locked_entry_id`.
+#/
+export fn locked_deps_keys(entries : array<kqtc.pkg.lock.LockEntry>) -> map<string, string> {
+    var index : map<string, kqtc.pkg.lock.LockEntry> = _locked_index(entries)
+    var out : map<string, string> = {}
+    for var e in entries {
+        out[locked_entry_id(e)] = _locked_closure_key(index, e)
+    }
+    return out
+}
+
+/# The key of `entry` in `locked_deps_keys`. @param entry The lock's entry. @returns Its key. #/
+export fn locked_entry_id(entry : kqtc.pkg.lock.LockEntry) -> string {
+    return _locked_id(entry.tool(), "{entry.name()} {entry.version().to_string()}")
+}
+
 /# The name of a project's ref file: 16 hex digits of the SHA-256 of its lock's absolute path. #/
 fn _ref_file_name(lockfile_path : string) -> string {
     var digest : string = encoding.codecs.hex_encode(crypto.sha256(kqtc.pkg.util.abspath(lockfile_path).encode_utf8()))
@@ -206,16 +314,18 @@ export class Store {
 
     /#
     Where a package's artifact compiled under `profile` by a toolchain lives: distinct
-    toolchains never share it.
+    toolchains never share it, nor builds against different dependencies -- a library
+    compiled against one API of a dependency is refused when linked with another.
     @param name               The package.
     @param version            Its version.
     @param checksum           Its checksum.
     @param profile            The profile.
     @param toolchain_version  The toolchain's version.
     @param stdlib             The standard library's identity, "" for none.
+    @param deps               The identity of what it was compiled against (`deps_key`), "" for none.
     @returns                  The directory.
     #/
-    fn build_artifact_path(name : string, version : semver.Version, checksum : string, profile : string, toolchain_version : string, stdlib : string) -> string {
+    fn build_artifact_path(name : string, version : semver.Version, checksum : string, profile : string, toolchain_version : string, stdlib : string, deps : string) -> string {
         // A built package (`sha256:` of its archive, spec 9.5 rule 4): its unpacked
         // `lib/`, whatever the profile -- nothing of it is compiled.
         if checksum.starts_with("sha256:") {
@@ -225,6 +335,9 @@ export class Store {
         if stdlib.len() > 0 {
             flavour = flavour + "-std" + stdlib
         }
+        if deps.len() > 0 {
+            flavour = flavour + "-d" + deps
+        }
         return kqtc.pkg.util.join(self.build_package_dir(name, version, checksum), flavour)
     }
 
@@ -233,9 +346,9 @@ export class Store {
         return kqtc.pkg.util.join(kqtc.pkg.util.join(self.build_dir(), name), version.to_string() + "-" + _short(checksum))
     }
 
-    /# The artifact exists and is not empty. @param name The package. @param version Its version. @param checksum Its checksum. @param profile The profile. @param toolchain_version The toolchain's version. @param stdlib The standard library's identity. @returns `true` if so. #/
-    fn has_build_artifact(name : string, version : semver.Version, checksum : string, profile : string, toolchain_version : string, stdlib : string) -> bool {
-        var p : string = self.build_artifact_path(name, version, checksum, profile, toolchain_version, stdlib)
+    /# The artifact exists and is not empty. @param name The package. @param version Its version. @param checksum Its checksum. @param profile The profile. @param toolchain_version The toolchain's version. @param stdlib The standard library's identity. @param deps What it was compiled against (`deps_key`). @returns `true` if so. #/
+    fn has_build_artifact(name : string, version : semver.Version, checksum : string, profile : string, toolchain_version : string, stdlib : string, deps : string) -> bool {
+        var p : string = self.build_artifact_path(name, version, checksum, profile, toolchain_version, stdlib, deps)
         return fs.is_dir(p) and fs.list_dir(p, false).len() > 0
     }
 
@@ -243,7 +356,8 @@ export class Store {
 
     /#
     Records that the project of `lockfile_path` uses the packages of `lockfile`, the git
-    repositories they come from and the index (format 2), replacing its previous record.
+    repositories they come from, the index (format 2) and the flavour each package is built in
+    (what it is compiled against), replacing its previous record.
     @param lockfile_path  The project's lock.
     @param lockfile       The lock.
     @param index_url      The index it was resolved with, "" for none.
@@ -293,6 +407,20 @@ export class Store {
         }
         for var k in kqtc.pkg.util.sorted_strings(keys) {
             lines.append(k.substring(k.find("\x01") + 1, k.len()) + "\n")
+        }
+        // The flavour each package is built in: what it is compiled against, in the project's
+        // graph and in each tool's (a tool's own entry in its graph's lock).
+        var flavours : array<string> = []
+        var by_id : map<string, string> = locked_deps_keys(lockfile.all_packages())
+        for var e in lockfile.all_packages() {
+            _add_flavour(flavours, e, by_id[locked_entry_id(e)])
+        }
+        for var t in lockfile.tools() {
+            _add_flavour(flavours, t.entry(), locked_deps_key(lockfile.tool_lock(t.name()).all_packages(), t.entry()))
+        }
+        lines.append(REF_DEPS_MARKER + "\n")
+        for var f in kqtc.pkg.util.sorted_strings(flavours) {
+            lines.append(f)
         }
         fs.write_text_atomic(kqtc.pkg.util.join(self.refs_dir(), _ref_file_name(lockfile_path)), lines.join(""))
     }

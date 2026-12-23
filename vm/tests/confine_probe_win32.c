@@ -4,7 +4,7 @@
  * became of it -- 0 done, 1 refused, 2 a wrong use.
  *
  *     confine_probe read <file> | write <file> | spawn | connect <port> | channel <socket>
- *                 | closed <handle> | alloc <megabytes> | sleep <milliseconds>
+ *                 | closed <handle> <path> | alloc <megabytes> | sleep <milliseconds>
  *                 | forge <directory> <file>
  *
  * forge: a token of this process's container, made by this process, that holds the capability
@@ -168,18 +168,19 @@ int wmain(int argc, wchar_t** argv) {
         SOCKET s = (SOCKET)_wcstoui64(argv[2], NULL, 10);
         return send(s, "hello", 5, 0) == 5 ? 0 : 1;
     }
-    if (wcscmp(what, L"closed") == 0 && argc == 3) {
+    if (wcscmp(what, L"closed") == 0 && argc == 4) {
+        /* Handle numbers belong to each process: this one may hold a handle of its own by
+         * that number. Only the caller's file, by its final path, says it was passed on. */
         HANDLE h = (HANDLE)(ULONG_PTR)_wcstoui64(argv[2], NULL, 10);
-        if (!handle_exists(h)) {
+        if (!handle_exists(h) || GetFileType(h) != FILE_TYPE_DISK) {
             return 0;
         }
-        /* a handle by that number: which one, for the test's message */
         wchar_t name[MAX_PATH] = L"";
-        DWORD type = GetFileType(h);
-        if (type == FILE_TYPE_DISK) {
-            GetFinalPathNameByHandleW(h, name, MAX_PATH, 0);
+        DWORD n = GetFinalPathNameByHandleW(h, name, MAX_PATH, 0);
+        if (n == 0 || n >= MAX_PATH || _wcsicmp(name, argv[3]) != 0) {
+            return 0;
         }
-        printf("handle %llu: file type %lu, %ls\n", (unsigned long long)(ULONG_PTR)h, type, name);
+        printf("handle %llu: %ls\n", (unsigned long long)(ULONG_PTR)h, name);
         return 1;
     }
     if (wcscmp(what, L"forge") == 0 && argc == 4) {
