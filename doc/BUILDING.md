@@ -385,11 +385,9 @@ under musl on arm64 -- the other targets are built and checked by the release's 
 is run locally. A red run publishes nothing and keeps its logs in the run; the
 previous `nightly` stays. It runs on main only. The tag `nightly` moves with each publication: a
 clone keeps the old one until it fetches it by force (`git fetch --tags --force`). **Promoting a
-nightly** to a build is done by a maintainer: on main at
-the commit of the notes' `main:` line, `build/version.sh cut` (a commit of the version files
-alone and the tag `b<N>`), push main and the tag; once `n3-musl-arm64.yml` is green on the cut
-commit, `gh workflow run release --ref b<N> -f targets=all`, publish its draft, then
-`build/version.sh reopen`.
+nightly** to a build is done by a maintainer, from main at the commit of the notes' `main:`
+line: [RELEASING.md](RELEASING.md) gives the procedure, `build/version.sh release <version>`
+to start it.
 
 **Installing a published build**: `install/install.sh` (served as
 `https://koloq.org/install.sh`) installs the toolchain, or Koloq Runtime with `--runtime`, for
@@ -492,8 +490,8 @@ writes the three manifests of `koloq.koloq` for a pull request to `microsoft/win
 `koloq.Runtime`, its MSI. The formulas, the scoop manifests and the winget manifests give the
 build in the version (`1.0.0-rc.2+b36`, from the tag): two builds of a version are two
 versions to the package manager, the later an upgrade of the earlier. Once a release is published, the workflow
-`.github/workflows/channels.yml`, started by hand as a step of the release procedure
-(`gh workflow run channels.yml -f tag=b<N> -f dry_run=false`), commits the formulas and the scoop manifests to the tap and
+`.github/workflows/channels.yml`, which the workflow `published` calls ([RELEASING.md](RELEASING.md);
+by hand: `gh workflow run channels.yml -f tag=b<N> -f dry_run=false`), commits the formulas and the scoop manifests to the tap and
 the bucket (secret `KOLOQ_CHANNELS_TOKEN`); publishes the apt repository to `koloq-lang/apt`,
 served by GitHub Pages, signed with the secrets `APT_GPG_PRIVATE_KEY` and
 `APT_GPG_PASSPHRASE`, as a single commit (the packages' history is not kept); and writes the

@@ -32,6 +32,13 @@
 #   build/version.sh cut             a published build: status release, a commit of
 #                                         the version files alone, the tag b<build>
 #   build/version.sh reopen          after a cut: build + 1, status dev, a commit
+#   build/version.sh release V [F]   the start of a release (doc/RELEASING.md): on main,
+#                                         clean and level with origin, CHANGELOG.md holding
+#                                         the section of the build (## V+b<build>):
+#                                         set-version V, cut, build.sh all, the release notes
+#                                         from that section into F (by default
+#                                         $TMPDIR/koloq-b<build>-notes.md); then prints what
+#                                         is left to do, and runs none of it
 #
 # Between two published builds the tree is "dev": 1.0.0-alpha.1+b8.dev (build 8, dev)
 # is the tree on its way to build 8. No commit hash goes into the binaries: the
@@ -228,5 +235,65 @@ case "${1:-show}" in
         commit_version "Back to dev after build b$BUILD: $("$0" show)"
         echo "reopen: $("$0" show)"
         ;;
-    *) echo "usage: version.sh [show|semver|abi|abi-of V F|check|sync|bump-format|set-version V|cut|reopen]" >&2; exit 2 ;;
+    release)
+        V="${2:-}"
+        [ -n "$V" ] || { echo "usage: version.sh release <SemVer without build> [notes file]" >&2; exit 2; }
+        # SemVer 2.0.0, without build metadata: the build number is VERSION's.
+        echo "$V" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$' \
+            || { echo "version.sh: '$V' is not a SemVer version without build metadata (1.0.0-rc.3, 1.0.0)" >&2; exit 2; }
+        [ "$STATUS" = dev ] || { echo "version.sh: build $BUILD is already cut; reopen first" >&2; exit 1; }
+        cd "$REPO"
+        branch="$(git symbolic-ref -q --short HEAD || echo 'a detached HEAD')"
+        [ "$branch" = main ] || { echo "version.sh: a release starts on main, not on $branch" >&2; exit 1; }
+        [ -z "$(git status --porcelain)" ] \
+            || { echo "version.sh: the tree is not clean (git status): commit or set aside first" >&2; exit 1; }
+        git fetch -q origin main
+        [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] \
+            || { echo "version.sh: main is not level with origin/main ($(git rev-list --count HEAD..origin/main) behind, $(git rev-list --count origin/main..HEAD) ahead): pull or push first" >&2; exit 1; }
+        if [ -n "$(git ls-remote --tags origin "refs/tags/b$BUILD")" ]; then
+            echo "version.sh: origin has the tag b$BUILD already" >&2
+            exit 1
+        fi
+        # The section of the build, written by hand before the release: what follows its
+        # heading, up to the next section, without the blank lines before it.
+        heading="## $V+b$BUILD"
+        section="$(HEADING="$heading" awk '
+            $0 == ENVIRON["HEADING"] { inside = 1; next }
+            inside && /^## / { exit }
+            inside { print }
+        ' CHANGELOG.md | sed -e '/./,$!d')"
+        [ -n "$section" ] \
+            || { echo "version.sh: CHANGELOG.md has no section '$heading': write what the build brings under it first" >&2; exit 1; }
+        notes="${3:-${TMPDIR:-/tmp}/koloq-b$BUILD-notes.md}"
+        "$0" set-version "$V"
+        "$0" cut
+        printf '**%s, build %s.** %s\n' "$V" "$BUILD" "$section" >"$notes"
+        if ! "$REPO/build/build.sh" all; then
+            echo "version.sh: build.sh all failed after the cut; the commit and the tag b$BUILD are only here." >&2
+            echo "  To start again once it is fixed: git tag -d b$BUILD && git reset --hard origin/main" >&2
+            exit 1
+        fi
+        cat <<NEXT
+
+release: $("$0" show) cut and built, tagged b$BUILD; the notes are in $notes.
+What is left, in this order (none of it has run):
+  1. Push the commit, then the tag (a plain push leaves the tag behind):
+       git push origin main
+       git push origin b$BUILD
+  2. Once the n3 of that commit has passed (the release's n3-verdict asks for it), build
+     the release, a draft:
+       gh workflow run release --ref b$BUILD -f targets=all
+  3. When that run has passed, give the draft its notes and publish it:
+       gh release edit b$BUILD --notes-file $notes
+       gh release edit b$BUILD --draft=false
+     Publishing starts the workflow published: the channels, the package index and the
+     site follow the release, then it checks them.
+  4. If the seed moves to this build: build/seed.txt names its kqc, kqa and kql packages
+     and their SHA-256, from the release's SHA256SUMS; build/seed.sh fetch checks them.
+  5. Back to dev, and push:
+       build/version.sh reopen
+       git push origin main
+NEXT
+        ;;
+    *) echo "usage: version.sh [show|semver|abi|abi-of V F|check|sync|bump-format|set-version V|cut|reopen|release V [F]]" >&2; exit 2 ;;
 esac

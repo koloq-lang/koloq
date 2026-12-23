@@ -1,0 +1,226 @@
+name: published
+
+# What follows the publication of a build b<N> (doc/RELEASING.md), once its draft, which
+# the release workflow made, is published by hand:
+#
+#   plan      the tag and the version, from the release's SHA256SUMS (signed, checked with
+#             koloq.pub): only a release b<N> the release workflow built has one
+#   channels  channels.yml with that tag: apt, Homebrew and scoop (winget stays by hand)
+#   index     koloq-lang/index runs its workflows with the latest published toolchain: its
+#             .github/toolchain.env gets the URL and the SHA-256 of the release's Linux
+#             x86_64 archive, a commit on its main; then its workflow periodic, whose run
+#             must pass and install that version
+#   site      koloq-lang/website's site.yml with the tag: the site checked and deployed
+#             with the release's documentation
+#   verify    apt (binary-amd64 and binary-arm64), the Homebrew formula and the scoop
+#             manifest carry the version; one that does not fails the run and says which
+#
+# The other repositories are reached with the secret KOLOQ_PUBLISH_TOKEN: a fine-grained
+# token on koloq-lang/index (Contents and Actions, read and write) and koloq-lang/website
+# (Actions, read and write). channels.yml keeps its own secrets.
+#
+# By hand, with the tag of a published release: dry_run (the default) writes and shows
+# what would change -- the index's file, the runs it would start -- and pushes nothing,
+# starts nothing, and the checks of the channels only warn.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (b<N>)'
+        required: true
+      dry_run:
+        description: 'Show what would change, push and start nothing'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: published-${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    # A release of another kind of tag is not a build.
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'b')
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      dry_run: ${{ steps.plan.outputs.dry_run }}
+      version: ${{ steps.plan.outputs.version }}
+      archive: ${{ steps.plan.outputs.archive }}
+      sha256: ${{ steps.plan.outputs.sha256 }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      # A publication is never a dry run; by hand, what the input says.
+      DRY_RUN: ${{ github.event_name == 'release' && 'false' || inputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: koloq.pub
+          sparse-checkout-cone-mode: false
+      - name: The tag, the version and the Linux x86_64 archive
+        id: plan
+        run: |
+          case "$TAG" in b[0-9]*) ;; *) echo "::error::'$TAG' is not a build tag b<N>"; exit 1 ;; esac
+          case "${TAG#b}" in *[!0-9]*) echo "::error::'$TAG' is not a build tag b<N>"; exit 1 ;; esac
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' | grep -qx SHA256SUMS; then
+              echo "::error::the release $TAG has no SHA256SUMS: it was not built by the release workflow (a bootstrap seed, published by hand)"
+              exit 1
+          fi
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -p SHA256SUMS.minisig -D "$RUNNER_TEMP/rel"
+          sudo apt-get install -y minisign >/dev/null
+          minisign -V -p koloq.pub -m "$RUNNER_TEMP/rel/SHA256SUMS"
+          # The version as the archives name it: the documentation's archive's.
+          version="$(sed -n 's/^[0-9a-f]*  *\*\{0,1\}koloq-docs-\(.*\)\.tar\.gz$/\1/p' "$RUNNER_TEMP/rel/SHA256SUMS")"
+          [ -n "$version" ] || { echo "::error::SHA256SUMS of $TAG names no koloq-docs-<version>.tar.gz"; exit 1; }
+          archive="koloq-$version-linux-x86_64.tar.gz"
+          sha256="$(sed 's/ \*/  /' "$RUNNER_TEMP/rel/SHA256SUMS" | awk -v f="$archive" '$2 == f { print $1 }')"
+          [ -n "$sha256" ] || { echo "::error::SHA256SUMS of $TAG names no $archive"; exit 1; }
+          {
+              echo "tag=$TAG"
+              echo "dry_run=$DRY_RUN"
+              echo "version=$version"
+              echo "archive=$archive"
+              echo "sha256=$sha256"
+          } >> "$GITHUB_OUTPUT"
+          echo "$TAG: koloq $version+$TAG, $archive $sha256 (dry run: $DRY_RUN)" >> "$GITHUB_STEP_SUMMARY"
+
+  channels:
+    needs: plan
+    uses: ./.github/workflows/channels.yml
+    with:
+      tag: ${{ needs.plan.outputs.tag }}
+      dry_run: ${{ needs.plan.outputs.dry_run == 'true' }}
+      winget: false
+    secrets: inherit
+
+  index:
+    needs: [plan, channels]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      PUBLISH_TOKEN: ${{ secrets.KOLOQ_PUBLISH_TOKEN }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      DRY_RUN: ${{ needs.plan.outputs.dry_run }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      URL: https://github.com/${{ github.repository }}/releases/download/${{ needs.plan.outputs.tag }}/${{ needs.plan.outputs.archive }}
+      SHA256: ${{ needs.plan.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+      - name: The index's toolchain, committed to koloq-lang/index
+        run: |
+          [ -n "$PUBLISH_TOKEN" ] || { echo "::error::the secret KOLOQ_PUBLISH_TOKEN is not set"; exit 1; }
+          dir="$RUNNER_TEMP/index"
+          git clone -q "https://x-access-token:${PUBLISH_TOKEN}@github.com/koloq-lang/index.git" "$dir"
+          env_file="$dir/.github/toolchain.env"
+          [ -f "$env_file" ] || { echo "::error::koloq-lang/index has no .github/toolchain.env"; exit 1; }
+          grep -q '^KOLOQ_TOOLCHAIN_URL=' "$env_file" && grep -q '^KOLOQ_TOOLCHAIN_SHA256=' "$env_file" ||
+              { echo "::error::.github/toolchain.env of koloq-lang/index lacks KOLOQ_TOOLCHAIN_URL or KOLOQ_TOOLCHAIN_SHA256"; exit 1; }
+          sed -i -e "s|^KOLOQ_TOOLCHAIN_URL=.*|KOLOQ_TOOLCHAIN_URL=$URL|" \
+              -e "s|^KOLOQ_TOOLCHAIN_SHA256=.*|KOLOQ_TOOLCHAIN_SHA256=$SHA256|" "$env_file"
+          echo "== koloq-lang/index: .github/toolchain.env"
+          git -C "$dir" diff
+          if git -C "$dir" diff --quiet; then
+              echo "koloq-lang/index: already on $TAG"
+          else
+              git -C "$dir" -c user.name="Koloq contributors" -c user.email=noreply@koloq.org \
+                  commit -q -am "Toolchain $TAG: koloq $VERSION"
+              if [ "$DRY_RUN" = true ]; then
+                  echo "koloq-lang/index: dry run, not pushed"
+              else
+                  git -C "$dir" push -q origin HEAD:main
+                  echo "koloq-lang/index: pushed"
+              fi
+          fi
+      - name: The index's periodic check, on that toolchain
+        env:
+          GH_TOKEN: ${{ secrets.KOLOQ_PUBLISH_TOKEN }}
+        run: |
+          if [ "$DRY_RUN" = true ]; then
+              echo "dry run: would start periodic of koloq-lang/index, and check that it installs koloq $VERSION+$TAG"
+              exit 0
+          fi
+          out="$RUNNER_TEMP/periodic.out"
+          bash .github/scripts/run_and_wait.sh koloq-lang/index periodic.yml | tee "$out"
+          run="$(tail -1 "$out")"
+          # The toolchain step prints koloq --version: the run installed this release.
+          if ! gh run view "$run" -R koloq-lang/index --log | grep -qF "$VERSION+$TAG"; then
+              echo "::error::periodic of koloq-lang/index (run $run) does not show koloq $VERSION+$TAG: it did not run on the new toolchain"
+              exit 1
+          fi
+          echo "koloq-lang/index: periodic ran on koloq $VERSION+$TAG"
+
+  site:
+    needs: [plan, channels]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ secrets.KOLOQ_PUBLISH_TOKEN }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      DRY_RUN: ${{ needs.plan.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+      - name: The site, built and deployed with the release
+        run: |
+          if [ "$DRY_RUN" = true ]; then
+              echo "dry run: would start site.yml of koloq-lang/website with tag=$TAG"
+              exit 0
+          fi
+          [ -n "$GH_TOKEN" ] || { echo "::error::the secret KOLOQ_PUBLISH_TOKEN is not set"; exit 1; }
+          bash .github/scripts/run_and_wait.sh koloq-lang/website site.yml -f tag="$TAG"
+
+  verify:
+    needs: [plan, channels, index, site]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      DRY_RUN: ${{ needs.plan.outputs.dry_run }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      KOLOQ_APT_URL: ${{ vars.KOLOQ_APT_URL || 'https://koloq-lang.github.io/apt' }}
+    steps:
+      - name: apt, Homebrew and scoop carry the version
+        run: |
+          full="$VERSION+$TAG"
+          # Debian orders 1.0.0~rc.3 before 1.0.0: the package's version has ~ where SemVer has -.
+          deb="$(echo "$full" | sed 's/-/~/')"
+          # missing: what does not carry the version yet, one line each.
+          missing() {
+              local m=""
+              for arch in amd64 arm64; do
+                  curl -fsSL "$KOLOQ_APT_URL/dists/stable/main/binary-$arch/Packages" | grep -qx "Version: $deb" ||
+                      m="$m  apt binary-$arch: no package of version $deb ($KOLOQ_APT_URL)\n"
+              done
+              gh api repos/koloq-lang/homebrew-tap/contents/Formula/koloq.rb -q .content | base64 -d |
+                  grep -q "^  version \"$full\"$" || m="$m  Homebrew: Formula/koloq.rb of koloq-lang/homebrew-tap does not say version \"$full\"\n"
+              gh api repos/koloq-lang/scoop-bucket/contents/bucket/koloq.json -q .content | base64 -d |
+                  grep -q "\"version\": \"$full\"" || m="$m  scoop: bucket/koloq.json of koloq-lang/scoop-bucket does not say \"version\": \"$full\"\n"
+              printf '%b' "$m"
+          }
+          # GitHub Pages serves the apt repository a few minutes after its push.
+          for attempt in $(seq 1 10); do
+              left="$(missing)"
+              [ -z "$left" ] && break
+              [ "$DRY_RUN" = true ] && break
+              echo "attempt $attempt: not yet"; printf '%s\n' "$left"
+              sleep 60
+          done
+          if [ -z "$left" ]; then
+              echo "apt (amd64, arm64), Homebrew and scoop carry koloq $full" | tee -a "$GITHUB_STEP_SUMMARY"
+          elif [ "$DRY_RUN" = true ]; then
+              echo "::warning::dry run: the channels do not all carry koloq $full yet"
+              printf '%s\n' "$left"
+          else
+              echo "::error::the channels do not all carry koloq $full:"
+              printf '%s\n' "$left"
+              exit 1
+          fi
