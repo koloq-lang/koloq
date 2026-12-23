@@ -17,7 +17,12 @@ What the next published build brings, gathered here until it is cut.
   its checksum. A path inside the package was locked as a directory of the store, which differs
   from one machine to another: `--locked` reports it once, and `koloq lock` rewrites it. A path that
   leaves the repository is refused. Spec koloq 5.3 rule 5, 4.1 rule 2.
-
+  **The lock's new query key `&by=path` needs this koloq**; the lock's schema is unchanged. An
+  older koloq given such a lock fails as it did before it, `path dependency not found`, since it
+  resolves the path in the store; where it reads a lock source as a string, it takes
+  `&subdir=b&by=path` for the sub-directory `b&by=path` and refuses `?rev=<commit>&by=path`.
+- **A `path` dependency in a `.kqp` is refused when it is resolved**, as `koloq pack` refuses it,
+  where it was read in the unpacked archive. Spec koloq 9.5 rule 3.
 - **An actor's hooks see the sender of their message**: in `onBeforeMessage`, `onAfterMessage`,
   `onError` and `onFailure`, `self.sender()` is the sender the handler sees, where it was `nil`.
   A message from another node still has a `nil` sender; `lang.actor.call_origin()` names its node.

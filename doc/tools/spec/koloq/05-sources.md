@@ -66,8 +66,9 @@ Tests named `T/…` are the programs of `tests/pkg/programs/` (`T/cli` is
 3. **Version.** The tag's version; for a branch or a commit, a pseudo-version (3.2).
 4. Git runs without a terminal prompt, with a time limit: 120 s for network operations,
    30 s for the others. `git` must be on the `PATH` for any git dependency.
-5. **A `path` in a git package.** A `path` dependency declared by a package taken from
-   git (a `git` dependency, or an index's package whose source is git) is resolved in the
+5. **A `path` in a git package.** A `path` dependency declared by a package materialized
+   from git (a `git` dependency, or an index's package, whose source is git even when
+   a `.kqp` of it is built in, 9.5 rule 2) is resolved in the
    repository's tree, **at the same commit**: its directory is `<subdir>/<path>`,
    normalized (`.` and `..` resolved by text, `/`-separated), relative to the
    repository's root. It is a git source, not a path source: the same URL,
@@ -77,13 +78,24 @@ Tests named `T/…` are the programs of `tests/pkg/programs/` (`T/cli` is
    - **Fetched once**: the clone is the dependent's, already synced by this resolution;
      the commit is not fetched again. Each package is materialized by itself (5.2), at
      `store/<name>/<version>-<h>/`.
-   - **Refused**, status 1: an absolute `path`, a `path` whose directory leaves the
+   - **Refused**, status 1: an absolute `path` (`/…`, or a drive: a letter, `:`, then
+     `/` or nothing), a `path` whose directory leaves the
      repository (its normalized form begins with `..`), or a directory reached through a
      symbolic link: `<dependent> <version>: path dependency '<name>' = "<path>" leaves the
-     repository <url>: a path in a git package names a directory of its repository`.
-   - A package taken from its source mirror (5.4 rule 7) has only its own files:
+     repository <url>: a path in a git package names a directory of its repository`. Read
+     back from a lock or an index, its dependent unknown, the link is named by its
+     directory: `<name>: its directory "<dir>" of <url>@<commit> is reached through a
+     symbolic link: a path in a git package names a directory of its repository`.
+   - A package taken from its source mirror (5.4 rule 7) has only its own files: when
+     the repository cannot be fetched, its `path` is
      `<dependent> <version>: <url> cannot be fetched, and its source mirror holds no
-     '<path>'`.
+     '<path>'`, whether the package came from its mirror in this run or an earlier one.
+   - **Two commits, one version**: packages of one repository at two commits may reach
+     the same `path` package at the same version but with other sources (another
+     checksum). As for any version, the one reached first is kept (3.4), with a warning:
+     `warning: <name> <version>: reached by path at two commits of <url>, with other
+     sources: <commit> is kept, <commit> left -- give one of them a higher version`
+     (12 digits of each commit). A higher version wins as usual.
 
 *(tested by `NT/git_source_test.kq`, `T/git_path_dependencies`)*
 

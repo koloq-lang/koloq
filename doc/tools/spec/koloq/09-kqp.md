@@ -259,6 +259,10 @@ sha256 = "…"
    the runtime's ABI, and the highest is taken (`kqapp` 2.1 rule 3). The `.kqp`'s `[package].checksum` must equal the version's
    `kqsum2`: a `.kqp` of other sources is refused.
 3. **Its dependencies** are those of its `koloq.toml`, resolved as any package's (3.3).
+   A `.kqp` holds its package only: a `path` dependency in it, which `koloq pack`
+   refuses (6.25 step 2), is refused when it is resolved, status 1:
+   `<name> <version>: path dependency '<dep>' = "<path>" in a .kqp: a .kqp's
+   dependencies must come from the index, git, or a .kqp named by its URL`.
    **The versions resolved need not be those it was built with** (`[built-with]`): a
    compatible version (3.2) is enough, **provided its API is the one the library
    was compiled against** (9.9). Semantic versioning promises compatible sources; a
