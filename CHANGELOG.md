@@ -9,6 +9,9 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **An actor's hooks see the sender of their message**: in `onBeforeMessage`, `onAfterMessage`,
+  `onError` and `onFailure`, `self.sender()` is the sender the handler sees, where it was `nil`.
+  A message from another node still has a `nil` sender; `lang.actor.call_origin()` names its node.
 - **`kqvm-confine` on Windows creates `kqvm` in its job**: a `kqvm-confine` killed between
   `kqvm`'s creation and its entry in the job left `kqvm` suspended, in no job, for good. Born in
   the job, `kqvm` ends with it. Spec kqvm-confine §4.
