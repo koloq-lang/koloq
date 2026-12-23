@@ -18,6 +18,12 @@ What the next published build brings, gathered here until it is cut.
   from one machine to another: `--locked` reports it once, and `koloq lock` rewrites it. A path that
   leaves the repository is refused. Spec koloq 5.3 rule 5, 4.1 rule 2.
 
+- **An actor's hooks see the sender of their message**: in `onBeforeMessage`, `onAfterMessage`,
+  `onError` and `onFailure`, `self.sender()` is the sender the handler sees, where it was `nil`.
+  A message from another node still has a `nil` sender; `lang.actor.call_origin()` names its node.
+- **`kqvm-confine` on Windows creates `kqvm` in its job**: a `kqvm-confine` killed between
+  `kqvm`'s creation and its entry in the job left `kqvm` suspended, in no job, for good. Born in
+  the job, `kqvm` ends with it. Spec kqvm-confine §4.
 - **`koloq doc` names no directory of the machine that built it**: each symbol's source is written
   relative to its package (`Source: src/lib.kq:7`), in the HTML and Markdown pages, where it was
   the absolute path; the same sources documented from two directories give the same bytes.
