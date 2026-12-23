@@ -42,7 +42,7 @@
 0x0701–0x0711  text            0x1301–0x1308  regex
 0x0801–0x0802  random
 0x0901–0x0907  os
-0x0A01–0x0A1D  fs  (of which 0x0A13–0x0A16: fs.watch)
+0x0A01–0x0A1E  fs  (of which 0x0A13–0x0A16: fs.watch)
 0x1D01–0x1D0F  net.link
 0x1F01–0x1F02  lang.vm
 0x2001–0x200A  metrics, metrics.health
@@ -442,7 +442,7 @@ Range `0x1401`–`0x1408`, `src/native/compress_natives.c`. Dependency: the syst
 
 ## 14.7 `fs`
 
-Range `0x0A01`–`0x0A1D`, `src/native/fs_natives.c`. State: the lock table. Calls to
+Range `0x0A01`–`0x0A1E`, `src/native/fs_natives.c`. State: the lock table. Calls to
 the system go through the PAL (`pal_fs_*`, `pal_file_info`, `pal_dir_*`).
 
 | id | name | role |
@@ -468,11 +468,12 @@ the system go through the PAL (`pal_fs_*`, `pal_file_info`, `pal_dir_*`).
 | `0x0A13`–`0x0A16` | | `fs.watch`, delegated to `fs_watch_natives.c` (14.8) |
 | `0x0A17` | `FS_LOCK` | lock on a whole file, shared or exclusive (`pal_fs_lock`); **blocking** if `blocking = true` |
 | `0x0A18` | `FS_UNLOCK` | release the lock |
-| `0x0A19` | `FS_MKDIR_MODE` | `FS_MKDIR` with permissions (`pal_fs_mkdir_mode`): each directory **created**, parents included, receives the mode (masked by the `umask`); true if the path is a directory at the end; mode ignored on Windows |
+| `0x0A19` | `FS_MKDIR_MODE` | `FS_MKDIR` with permissions (`pal_fs_mkdir_mode`): each directory **created**, parents included, receives the mode (masked by the `umask`); true if the path is a directory at the end; on Windows a mode with nothing for the group and the others (`mode & 077 == 0`) gives the directory a protected access list for the user and SYSTEM alone, any other mode is ignored |
 | `0x0A1A` | `FS_REPLACE` | rename, replacing the destination (`os.replace`; `rename`, `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`) — the atomic write |
 | `0x0A1B` | `FS_IS_EXECUTABLE` | a regular file the user can execute (`pal_fs_is_executable`) |
 | `0x0A1C` | `FS_MODE` | permission bits, `-1` if unreadable (`pal_fs_mode`) |
 | `0x0A1D` | `FS_SET_MODE` | `chmod` (`pal_fs_set_mode`); success boolean |
+| `0x0A1E` | `FS_IS_PRIVATE` | `1` if the path is for its user alone, `0` if not, `-1` if unreadable (`pal_fs_is_private`: owner and `mode & 077` under POSIX, owner and allowing ACEs under Windows) |
 
 - The tests (`EXISTS`, `IS_*`) return `false` on a missing or inaccessible path; the
   actions return a success boolean.
