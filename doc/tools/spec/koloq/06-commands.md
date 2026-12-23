@@ -206,7 +206,7 @@ told by its second argument: `koloq add bus-actor` alone stays the dependency of
 | a name of another form | `… name must match '…', not "Cart"` (KAM-E102) |
 | a kind not known | the schema's message on `values` (KAM-E102) |
 | `private` without `[mesh]` | KAM-E101 |
-| a factory of another signature | `… factory: open is fn (string) -> Holder, not fn () -> Worker` (KAM-E102) |
+| a factory of another signature | `… factory: open is fn (string) -> Holder, not fn () -> app.Worker` (KAM-E102) |
 | a factory with `[mesh]` | `… factory is not allowed with [mesh]` (KAM-E102) |
 
 ```
