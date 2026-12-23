@@ -1060,13 +1060,17 @@ package a build took from the index (9.5 rule 2) is in no lock: it is collected,
 libraries staying in the build entry they seeded. A ref whose lock no longer exists is stale:
 it keeps nothing. In a build entry kept, a flavour (`<profile>-<toolchain>-std<s>[-d<d>]/`,
 5.2) stays while a ref names its package with that `<d>` (none for a package without
-dependency) and the toolchain on `PATH` built it (its `<toolchain>-std<s>`), whatever its
-profile: every profile already built stays. A flavour compiled against dependencies no lock
-has any more, or by another toolchain or standard library, is collected. Without a toolchain
-on `PATH`, every toolchain's flavours stay. A git
+dependency) and a toolchain in use built it, whatever its profile: every profile already
+built stays. A build records in its project's ref the toolchain that built it
+(`@toolchain <toolchain>-std<s>`, as its flavours name it); the toolchains in use are those
+the live refs name, and the one on `PATH` when one is found. The store is shared by every
+project and by koloq-lsp, so `gc` run under one toolchain keeps what another one in use
+built. A flavour compiled against dependencies no lock has any more, or by a toolchain or
+standard library no live ref names (nor the one on `PATH`), is collected; a project built
+by two toolchains in turn names the last one only. A git
 or index clone stays while a ref names its URL; a ref of the older format keeps every clone,
-and a ref written before refs named flavours keeps every state of the dependencies (another
-toolchain's flavours still go).
+a ref written before refs named flavours keeps every state of the dependencies, and while a
+live ref names no toolchain, every toolchain's flavours stay.
 
 **Steps.** Removes (with `--dry-run`, only lists): the source and build entries and the
 flavours no ref keeps, the built packages no ref keeps (`  would remove kqp     <dir>`:

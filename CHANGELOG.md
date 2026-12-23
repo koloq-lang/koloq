@@ -60,8 +60,10 @@ What the next published build brings, gathered here until it is cut.
   it are compiled again instead of being reused and refused by the linker
   (`KQL-E004: ... was compiled against another API`). What earlier builds put in the build
   cache is compiled again once. `koloq gc` removes the flavours built against dependencies no
-  lock has any more, once every project's ref was written by this build, and those another
-  toolchain or standard library than the one on `PATH` built; every profile already built stays.
+  lock has any more, once every project's ref was written by this build. It also removes the
+  flavours of a toolchain or standard library no known project builds with any more (each
+  build names its toolchain in its project's ref, and the one on `PATH` counts too); every
+  profile already built stays.
 - **The call context crosses nodes**: a call to an actor of another node carries the values of
   `lang.actor.context_set` its sender's handling runs under, which the handling there reads with
   `context_get` and carries on in its own calls, and whether that handling was cancelled; a
