@@ -14,6 +14,7 @@ Tests named `T/…` are the programs of `tests/pkg/programs/` (`T/cli` is
 | 6.1 | `new` | create a package in a new directory |
 | 6.2 | `init` | create a package in an existing directory |
 | 6.3 | `add` | add a dependency |
+| 6.3.1 | `add bus-actor` | publish an actor class on the bus |
 | 6.4 | `remove` | remove a dependency |
 | 6.5 | `lock` | write the lock |
 | 6.6 | `update` | move dependencies to newer versions |
@@ -132,6 +133,91 @@ one like any other.
 
 **Tested by** `T/cli` (`test_add_*`), `T/manifest_edit`,
 `T/reproducibility`, `T/workspace_completion`.
+
+### 6.3.1 `koloq add bus-actor`
+
+```
+koloq add bus-actor <Class> --name <name> --kind <kind> [--factory <function>] [--dry-run] [--json]
+```
+
+Publishes an actor class of the package on the bus, without an editor: writes its
+`[[bus.actor]]` element (2.19, Actor Mesh A.1 §3.2) and, for an anchored "on-demand" or
+"actor-pool", its factory. In a workspace, it acts on the member chosen as in 1.3. The form is
+told by its second argument: `koloq add bus-actor` alone stays the dependency of that name
+(6.3), and `--name`, `--kind`, `--factory` and `--dry-run` are refused there.
+
+1. `<Class>` is written as given in `class`, relative to the package's module (`Cart`,
+   `store.Basket`); `--name` in `name`; `--kind` in `kind` -- `single`, `group`,
+   `on-demand`, `private` or `actor-pool`, judged by the schema, not by the command line. Both
+   `--name` and `--kind` are required.
+2. A package that declares no `[mesh]` and imports no module `mesh` is refused: the element
+   would have no effect (`[[bus.actor]] would have no effect: the package declares none of
+   [mesh]`). A `[[bus.actor]]` written inline (`bus = { … }`, `[bus] actor = [ … ]`) is
+   refused: `[[bus.actor]] is written inline in koloq.toml: edit it there`.
+3. The package's code is read from its sources as they are now, without a build, as
+   `koloq-lsp` reads it for `koloq/actorClasses` (`koloq-lsp` 1.4), then the libraries it links;
+   a source whose imports are not found yet gives nothing (build the dependencies first: the
+   refusal then adds `hint: no class of <package> could be read from its sources …`).
+4. **The factory**, for "on-demand" and "actor-pool" in a package without `[mesh]`:
+   `--factory`, else `make_<name>` (each `.` and `-` of the name a `_`), in the module of the
+   class (`store.make_basket` for `store.Basket`). A function of the package of that name is
+   taken as it is; otherwise it is written at the end of the file that declares the class:
+
+   ```
+   /# Creates the actor published as `cart` (koloq add bus-actor). @param key Its key. @returns The actor. #/
+   export fn make_cart(key : string) -> Cart {
+       return spawn<Cart>()
+   }
+   ```
+
+   `fn () -> <Class>` for "actor-pool". In a package with `[mesh]`, a factory given is written
+   and refused by the schema (`factory is not allowed with [mesh]`).
+5. The manifest with the element is checked **as `koloq build` checks it** (2.19 rules 4, 5
+   and 8), against the code read and the factory to be written: an error the current manifest
+   does not have refuses the command, with the build's message and code, and nothing is
+   written. An error already there does not stop it.
+6. The factory is written first, then `koloq.toml`, edited as text: the element after the last
+   `[[bus.actor]]` (before the table that follows it), else at the end of the file, a blank
+   line before it; the rest of the file stays as it was.
+
+   ```toml
+   [[bus.actor]]
+   name = "cart"
+   class = "Cart"
+   kind = "on-demand"
+   factory = "make_cart"
+   ```
+
+   Nothing is locked, nothing is compiled.
+7. Prints `Published '<Class>' as '<name>' (<kind>)`, then `  factory <function> written in
+   <file>` or `  factory <function> (already in the package)`. With `--json`: `manifest`,
+   `element` (its keys) and, with a factory, `factory` (`name`, `file`, `written`). With
+   `--dry-run`: `would add to koloq.toml:` and the element, `would add to <file>:` and the
+   factory, and nothing is written.
+
+**Errors** (status 1, nothing written), the build's:
+
+| Case | Message |
+|---|---|
+| a class the package does not have | `error[KAM-E102]: koloq.toml:12: [[bus.actor]] name = "cart": class: Cartt is not a class of the package` |
+| a class that is not an actor's | `… class: Plain is not an actor class` (KAM-E102) |
+| a name already published | `error[KAM-E121]: koloq.toml:12: the name `cart` is already declared at line 7` |
+| a class already published | `… class: the class Cart is already named by another [[bus.actor]]` (KAM-E102) |
+| a name of another form | `… name must match '…', not "Cart"` (KAM-E102) |
+| a kind not known | the schema's message on `values` (KAM-E102) |
+| `private` without `[mesh]` | KAM-E101 |
+| a factory of another signature | `… factory: open is fn (string) -> Holder, not fn () -> Worker` (KAM-E102) |
+| a factory with `[mesh]` | `… factory is not allowed with [mesh]` (KAM-E102) |
+
+```
+$ koloq add bus-actor Cart --name cart --kind on-demand
+Published 'Cart' as 'cart' (on-demand)
+  factory make_cart written in src/shop.kq
+$ koloq add bus-actor Cart --name carts --kind single
+error[KAM-E102]: koloq.toml:13: [[bus.actor]] name = "carts": class: the class Cart is already named by another [[bus.actor]]
+```
+
+**Tested by** `T/bus_actor`.
 
 ## 6.4 `koloq remove`
 

@@ -9,6 +9,12 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`koloq add bus-actor <Class> --name <name> --kind <kind>` publishes an actor class on the
+  bus without an editor**: it writes the `[[bus.actor]]` element in `koloq.toml` and, for an
+  anchored "on-demand" or "actor-pool", a factory of the right signature in the file of the
+  class; it first checks the result as `koloq build` does, against the package's code read from
+  its sources, and refuses what the build would refuse, with its KAM-E codes (spec `koloq`
+  6.3.1).
 - **A message's call id and its trace: `lang.actor.message_id()`, `trace_id()` and
   `trace_begin(traceparent, tracestate)`**. Every call has an id of 128 bits, 32 lowercase
   hexadecimal digits, a call without a reply too, kept when it is sent again; a handling keys an
