@@ -13,6 +13,17 @@ What the next published build brings, gathered here until it is cut.
   past when armed fire the oldest first, where they fired in the order they were armed. An
   instant a few milliseconds ahead when computed, past by the time the actor arms it, no longer
   comes before an older one.
+- **`kqvm-confine` on Windows keeps the grant of a directory it reads**, and
+  `kqvm-confine --revoke <dir>` takes it back. A `--read` directory and `kqvm`'s are read through a
+  capability of the directory's own, granted once by an ACE and kept, rather than an ACE for each
+  launch's container set and removed every time: Windows rewrote the security of every file of the
+  tree each time (4.7 s for a tree of 20,000 files; now 2.3 s once, then 0.08 s). A launch holds the
+  capabilities of its own directories only. A directory is named by its final path (junctions,
+  8.3 names and case resolved: one directory, one grant); a drive's root is refused under any of its
+  names. Each kept grant has a record: a grant or a `--revoke` stopped halfway is finished by the
+  next one, and a directory renamed since its grant is found again (`--check` lists the kept
+  grants). The grants change the user's ACLs until `--revoke`. `--temp` is unchanged. Spec
+  kqvm-confine §1 to §4.
 - **`fs.is_private(path)`: a file or a directory for its user alone**. Under POSIX the effective
   user owns it and `mode & 0o077` is 0 (macOS extended ACLs, `chmod +a`, are not read); under
   Windows the user, SYSTEM or the Administrators group owns it, and its access list allows only
