@@ -66,8 +66,26 @@ Tests named `T/…` are the programs of `tests/pkg/programs/` (`T/cli` is
 3. **Version.** The tag's version; for a branch or a commit, a pseudo-version (3.2).
 4. Git runs without a terminal prompt, with a time limit: 120 s for network operations,
    30 s for the others. `git` must be on the `PATH` for any git dependency.
+5. **A `path` in a git package.** A `path` dependency declared by a package taken from
+   git (a `git` dependency, or an index's package whose source is git) is resolved in the
+   repository's tree, **at the same commit**: its directory is `<subdir>/<path>`,
+   normalized (`.` and `..` resolved by text, `/`-separated), relative to the
+   repository's root. It is a git source, not a path source: the same URL,
+   `rev = <the commit>`, `subdir = <that directory>` (none for the root), recorded with
+   `&by=path` (4.1 rule 2).
+   - **Version**: its own manifest's, as a path package's.
+   - **Fetched once**: the clone is the dependent's, already synced by this resolution;
+     the commit is not fetched again. Each package is materialized by itself (5.2), at
+     `store/<name>/<version>-<h>/`.
+   - **Refused**, status 1: an absolute `path`, a `path` whose directory leaves the
+     repository (its normalized form begins with `..`), or a directory reached through a
+     symbolic link: `<dependent> <version>: path dependency '<name>' = "<path>" leaves the
+     repository <url>: a path in a git package names a directory of its repository`.
+   - A package taken from its source mirror (5.4 rule 7) has only its own files:
+     `<dependent> <version>: <url> cannot be fetched, and its source mirror holds no
+     '<path>'`.
 
-*(tested by `NT/git_source_test.kq`)*
+*(tested by `NT/git_source_test.kq`, `T/git_path_dependencies`)*
 
 ## 5.4 The package index
 

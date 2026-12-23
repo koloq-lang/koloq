@@ -63,7 +63,10 @@ used_by = ["app"]
      `git+<url>?tag|rev|branch=<value>[&subdir=<dir>]`, or `kqp+<url or file>` for a
      dependency named by `kqp` (2.4). A package from the index is recorded with the git
      source of its index entry, even when a build takes a `.kqp` of it (9.5 rule 2):
-     which one depends on the toolchain, not on the graph;
+     which one depends on the toolchain, not on the graph. A `path` of a git package (5.3
+     rule 5) is recorded as a git source, `git+<url>?rev=<commit>[&subdir=<dir>]&by=path`,
+     with its manifest's version, its dependent's commit as `resolved` and the checksum of
+     its own directory: it is held to it as any git package (4.5 rule 1);
    - `resolved`: the full commit, for a path the same directory as `source`, for an
      `kqp` the same as `checksum`;
    - `checksum`: `kqsum2:<64 hex>` (5.1), for a `kqp` `sha256:<64 hex>` of the archive;

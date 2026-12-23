@@ -9,6 +9,15 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A `path` in a package taken from git is read in its repository**: a package of a monorepo
+  (`subdir = "kam"`) may depend on another package of the same repository by
+  `path = "../compat/metrics"`, which was not found in the store. The path is resolved in the
+  repository's tree at the same commit, from the same clone, and locked as a git source
+  (`git+<url>?rev=<commit>&subdir=compat/metrics&by=path`) with its own manifest's version, held to
+  its checksum. A path inside the package was locked as a directory of the store, which differs
+  from one machine to another: `--locked` reports it once, and `koloq lock` rewrites it. A path that
+  leaves the repository is refused. Spec koloq 5.3 rule 5, 4.1 rule 2.
+
 - **`koloq doc` names no directory of the machine that built it**: each symbol's source is written
   relative to its package (`Source: src/lib.kq:7`), in the HTML and Markdown pages, where it was
   the absolute path; the same sources documented from two directories give the same bytes.

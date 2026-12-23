@@ -91,7 +91,8 @@ only the replaced version needed is dropped.
    `<name>: required from two different sources: '<a>' and '<b>'`. Two git sources are
    the same when their URL (as written) and subdirectory are; two path sources when they
    name the same directory. The tag, commit or branch does not matter: the higher
-   version wins.
+   version wins. A `path` of a git package (5.3 rule 5) is a git source: a package of the
+   same repository and directory reached by a tag is the same package.
 2. **Two major versions.** Two versions of different majors are an error: one major of a
    package per graph.
 
