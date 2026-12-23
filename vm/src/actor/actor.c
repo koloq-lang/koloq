@@ -735,11 +735,13 @@ int kqvm_actor_mailbox_post(kqvm_actor_t* actor, uint64_t method_id, const kqvm_
 int kqvm_actor_mailbox_post_remote_unscheduled(kqvm_actor_t* actor, uint64_t method_id, const kqvm_val_t* args,
                                               uint32_t arg_count, kqvm_actor_msg_kind_t kind, uint64_t link,
                                               uint64_t remote_correlation, uint64_t deadline_ns,
-                                              struct kqvm_cancel_token* token, char* chain, char* caller,
-                                              const uint8_t* call_id, char* trace, uint32_t* retry_ms) {
+                                              struct kqvm_cancel_token* token, struct kqvm_call_context* ctx,
+                                              char* chain, char* caller, const uint8_t* call_id, char* trace,
+                                              uint32_t* retry_ms) {
     kqvm_actor_message_t* msg = kqvm_actor_message_new(method_id, args, arg_count, KQVM_ACTOR_NO_SENDER, kind, 0, 0, 0);
     if (msg == NULL) {
         kqvm_cancel_token_release(token);
+        kqvm_call_context_release(ctx);
         free(chain);
         free(caller);
         free(trace);
@@ -752,7 +754,8 @@ int kqvm_actor_mailbox_post_remote_unscheduled(kqvm_actor_t* actor, uint64_t met
     msg->remote_correlation = remote_correlation;
     msg->deadline_ns = deadline_ns;
     msg->expire_ns = deadline_ns;
-    msg->token = token;   /* the message owns it now: its destruction gives it back */
+    msg->token = token;   /* the message owns them now: its destruction gives them back */
+    msg->ctx = ctx;
     msg->chain = chain;
     msg->caller = caller;
     msg->counted = 1;   /* under the bound, as a call of this process */
