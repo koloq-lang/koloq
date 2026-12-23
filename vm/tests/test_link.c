@@ -509,7 +509,7 @@ static void test_coming_in(void) {
     uint64_t number = 0;
     uint8_t reason = 0;
     kqvm_frame_str_t text;
-    CHECK(n > 5 && b[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(b + 5, n - 5, &number, &reason, &text) == KQVM_FRAME_OK &&
+    CHECK(n > 5 && b[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(b + 5, n - 5, &number, &reason, &text, NULL) == KQVM_FRAME_OK &&
           number == 5 && reason == KQVM_REFUSED_TOO_LARGE, "REFUSAL of the large one, too large");
     uint64_t acked = read_ack(p.control[1]);   /* 5 alone first, when "after" came in a later read */
     if (acked == 5) acked = read_ack(p.control[1]);
