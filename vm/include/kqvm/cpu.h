@@ -1269,6 +1269,11 @@ void kqvm_term_module_destroy(void);
  * the two happen to agree on Linux/macOS).
  */
 void kqvm_signal_manager_init(struct kqvm_actor_registry* reg);
+/* The delivery stopped: every signal back to its default disposition, the delivery thread ended
+ * and joined. It posts to the actors: called before their scheduler and their registry go. A
+ * `_notify` or an `_interrupt` after it returns 0; `kqvm_signal_manager_destroy` calls it if
+ * nobody did. */
+void kqvm_signal_manager_stop(void);
 void kqvm_signal_manager_destroy(void);
 /* Into a file stdout is fully buffered, and a SIGINT or SIGTERM with its
  * default action would end the VM without writing the buffer. Catches both (unless ignored): the delivery thread then writes stdout and

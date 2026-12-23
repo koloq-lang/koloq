@@ -9,6 +9,12 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A node that ends while one of its links is being lost ends with its own code**: the links are
+  closed and their threads ended before the actors, their registry and their schedulers are given
+  back, where they were closed last. A loss or a frame read in between was told to an actor of a
+  registry already given back, and the process died by a segmentation fault after `main` had
+  returned. Once the links are shut down none opens any more: `net.link.adopt` is refused, "the
+  process is ending".
 - **The sender of a message from another node is a reference to it** when the actor that sent it
   is bound to an identity: `self.sender()` gives the reference `net.link.remote` would give for its
   identity and epoch, where it was `nil`, so that the receiver can answer it; its hooks and

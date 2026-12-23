@@ -140,6 +140,8 @@ static char g_body[64];
 static uint64_t g_order[16];      /* the numbers of the data frames given, in order */
 static int g_order_count = 0;
 static size_t g_last_len = 0;
+static int g_slow_ms = 0;         /* how long on_frame takes, once it counted its frame */
+static int g_frames_done = 0;     /* the frames on_frame is done with */
 
 static void on_lost(uint64_t link, int status, void* arg) {
     (void)link;
@@ -167,7 +169,12 @@ static void on_frame(uint64_t link, int lane, uint8_t kind, const uint8_t* body,
         len -= 8;
     }
     snprintf(g_body, sizeof g_body, "%.*s", (int)(len < 60 ? len : 60), (const char*)body);
+    int slow_ms = g_slow_ms;
     pal_cond_broadcast(g_cond);
+    pal_mutex_unlock(g_mutex);
+    if (slow_ms > 0) pal_sleep_ms((uint32_t)slow_ms);
+    pal_mutex_lock(g_mutex);
+    g_frames_done++;
     pal_mutex_unlock(g_mutex);
 }
 
@@ -176,6 +183,7 @@ static void reset_seen(void) {
     g_lost_count = 0;
     g_lost_status = 0;
     g_frames = 0;
+    g_frames_done = 0;
     g_order_count = 0;
     pal_mutex_unlock(g_mutex);
 }
@@ -657,6 +665,52 @@ static void test_liveness(void) {
     kqvm_link_set_heartbeat(0, 0);
 }
 
+/* The shutdown: a link still open is closed and its watcher is not told, then or when its peer
+ * closes; a frame handler that was running is waited for, and none runs after; no link opens
+ * after it. Run last: the links stay shut down. */
+static void test_shutdown(void) {
+    printf("the shutdown waits for a handler, tells nobody, and no link opens after it\n");
+    pairs_t p;
+    uint64_t h = open_link(&p);
+    /* a frame whose handler takes 300 ms: the shutdown comes while it runs */
+    pal_mutex_lock(g_mutex);
+    g_slow_ms = 300;
+    pal_mutex_unlock(g_mutex);
+    send_data(p.data[1], 1, "slow");
+    CHECK(wait_for(&g_frames, 1), "the handler began");
+    uint64_t began = pal_time_monotonic_ns();
+    kqvm_link_shutdown();
+    uint64_t took_ms = (pal_time_monotonic_ns() - began) / 1000000u;
+    pal_mutex_lock(g_mutex);
+    int done = g_frames_done;
+    g_slow_ms = 0;
+    pal_mutex_unlock(g_mutex);
+    CHECK(done == 1, "the shutdown returned after the handler: %d done, %llu ms", done, (unsigned long long)took_ms);
+    CHECK(!kqvm_link_is_open(h), "closed by the shutdown");
+    CHECK(kqvm_link_status(h) == KQVM_LINK_CLOSED, "status closed");
+    /* what the peer still sends, and its close, reach nobody */
+    send_data(p.data[1], 2, "late");
+    pairs_close_peer(&p);
+    pal_sleep_ms(200);
+    pal_mutex_lock(g_mutex);
+    int lost = g_lost_count, frames = g_frames;
+    done = g_frames_done;
+    pal_mutex_unlock(g_mutex);
+    CHECK(lost == 0, "the watcher is not told: %d", lost);
+    CHECK(frames == 1 && done == 1, "no handler runs after the shutdown: %d begun, %d done", frames, done);
+
+    pairs_open(&p);
+    peer_t q;
+    peer_init(&q, &p, "node-b");
+    int status = -1;
+    char reason[KQVM_LINK_REASON_MAX];
+    uint64_t again = open_with(&q, "node-b", &status, reason, sizeof reason);
+    CHECK(again == 0, "no link opens after the shutdown");
+    CHECK(strcmp(reason, "the process is ending") == 0, "why: '%s'", reason);
+    pairs_close_peer(&p);
+    kqvm_link_shutdown();   /* a second one does nothing more */
+}
+
 int main(void) {
     pal_runtime_init();   /* SIGPIPE ignored, as in kqvm: a write to a closed peer fails */
     pal_net_init();
@@ -670,7 +724,7 @@ int main(void) {
     test_coming_in();
     test_going_out();
     test_liveness();
-    kqvm_link_shutdown();
+    test_shutdown();
     if (failures == 0) {
         printf("PASS\n");
         return 0;

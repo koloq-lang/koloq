@@ -114,6 +114,7 @@ static pal_mutex_t* g_links_mutex = NULL;   /* the table, the frame handler, the
 static pal_cond_t* g_links_cond = NULL;      /* a reader ended */
 static kqvm_link_t** g_links = NULL;
 static size_t g_link_count = 0, g_link_cap = 0;
+static int g_links_down = 0;                 /* kqvm_link_shutdown began: no link opens any more */
 static kqvm_link_frame_fn g_on_frame = NULL;
 static void* g_on_frame_arg = NULL;
 static size_t g_queue_limit = KQVM_LINK_QUEUE_DEFAULT;
@@ -1073,9 +1074,15 @@ static void link_free(kqvm_link_t* l) {
     free(l);
 }
 
-/* `l` put in the table: its handle, or 0 when the table cannot grow. */
-static uint64_t link_register(kqvm_link_t* l) {
+/* `l` put in the table: its handle, or 0 when the table cannot grow, or when `l` is open and the
+ * links are shut down (*down set, when given): its threads would outlive what they tell. */
+static uint64_t link_register(kqvm_link_t* l, int* down) {
     pal_mutex_lock(g_links_mutex);
+    if (down != NULL) *down = g_links_down && l->open;
+    if (g_links_down && l->open) {
+        pal_mutex_unlock(g_links_mutex);
+        return 0;
+    }
     if (g_link_count == g_link_cap) {
         size_t ncap = g_link_cap == 0 ? 8 : g_link_cap * 2;
         kqvm_link_t** grown = (kqvm_link_t**)realloc(g_links, ncap * sizeof *grown);
@@ -1102,7 +1109,7 @@ uint64_t kqvm_link_refused(const char* peer, int status, const char* reason) {
     l->status = status;
     l->released = 1;
     snprintf(l->reason, sizeof l->reason, "%s", reason);
-    uint64_t h = link_register(l);
+    uint64_t h = link_register(l, NULL);
     if (h == 0) link_free(l);
     return h;
 }
@@ -1155,8 +1162,9 @@ uint64_t kqvm_link_open(const char* peer, kqvm_link_conn_t control, kqvm_link_co
     }
     l->open = 1;
     l->threads = 3;
-    if (link_register(l) == 0) {
-        snprintf(reason, cap, "out of memory");
+    int down = 0;
+    if (link_register(l, &down) == 0) {
+        snprintf(reason, cap, "%s", down ? "the process is ending" : "out of memory");
         kqvm_link_conn_drop(&l->lanes[0].conn);
         kqvm_link_conn_drop(&l->lanes[1].conn);
         link_free(l);
@@ -1407,25 +1415,34 @@ void kqvm_link_close(uint64_t link) {
 
 void kqvm_link_shutdown(void) {
     if (g_links_mutex == NULL) return;
+    /* no link opens from now on, and no handler is called for a frame or a loss read from now on:
+     * the links counted below are all there is */
     pal_mutex_lock(g_links_mutex);
+    g_links_down = 1;
+    g_on_frame = NULL;
+    g_on_frame_arg = NULL;
+    g_on_lost = NULL;
+    g_on_lost_arg = NULL;
     size_t n = g_link_count;
     pal_mutex_unlock(g_links_mutex);
     for (size_t i = 0; i < n; i++) {
-        kqvm_link_t* l = g_links[i];
+        kqvm_link_t* l = link_at(i + 1);
         /* nobody is told any more: the process ends */
         pal_mutex_lock(l->mutex);
         l->on_lost = NULL;
         pal_mutex_unlock(l->mutex);
         link_lose(l, KQVM_LINK_CLOSED, "the process ended");
     }
-    /* the readers wake on their shut sockets: waited for, a little at most */
-    uint64_t deadline = pal_time_monotonic_ns() + 2000000000u;
+    /* every thread of a link ends by itself -- a reader wakes on its shut socket, the writer on
+     * `out_cond`, and a write to a shut socket fails -- and is waited for, however long: one that
+     * was telling a loss or giving a frame when the handlers were taken away is inside its handler
+     * until it returns, and what a handler reaches is given back as soon as this function returns */
     pal_mutex_lock(g_links_mutex);
     for (;;) {
         int running = 0;
         for (size_t i = 0; i < g_link_count; i++) running += g_links[i]->threads;
-        if (running == 0 || pal_time_monotonic_ns() >= deadline) break;
-        (void)pal_cond_timedwait(g_links_cond, g_links_mutex, deadline);
+        if (running == 0) break;
+        pal_cond_wait(g_links_cond, g_links_mutex);
     }
     pal_mutex_unlock(g_links_mutex);
 }
