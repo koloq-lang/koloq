@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <wctype.h>
 
 static int failures = 0;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; printf("  FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -256,6 +257,79 @@ static int strip_capability_aces(const wchar_t* path) {
              SetFileSecurityW(path, DACL_SECURITY_INFORMATION, &plain); /* no propagation, unlike SetNamedSecurityInfo */
     LocalFree(sd);
     return ok;
+}
+
+/* The inherited ACEs of a capability taken off the file `path`, as a grant stopped before it
+ * leaves it. */
+static int strip_inherited_capability_aces(const wchar_t* path) {
+    PACL dacl = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (GetNamedSecurityInfoW(path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd) != ERROR_SUCCESS) {
+        return 0;
+    }
+    for (DWORD i = dacl != NULL ? dacl->AceCount : 0; i-- > 0;) {
+        ACE_HEADER* h = NULL;
+        wchar_t* text = NULL;
+        if (GetAce(dacl, i, (void**)&h) && h->AceType == ACCESS_ALLOWED_ACE_TYPE &&
+            ConvertSidToStringSidW((PSID) & ((ACCESS_ALLOWED_ACE*)h)->SidStart, &text)) {
+            if (wcsncmp(text, L"S-1-15-3-", 9) == 0) {
+                DeleteAce(dacl, i);
+            }
+            LocalFree(text);
+        }
+    }
+    SECURITY_DESCRIPTOR plain;
+    int ok = InitializeSecurityDescriptor(&plain, SECURITY_DESCRIPTOR_REVISION) && SetSecurityDescriptorDacl(&plain, TRUE, dacl, FALSE) &&
+             SetFileSecurityW(path, DACL_SECURITY_INFORMATION, &plain);
+    LocalFree(sd);
+    return ok;
+}
+
+/* The record kqvm-confine keeps for the grant of `dir` (found by its path), its first line set
+ * to `state`. */
+static int set_kept_state(const wchar_t* dir, const char* state) {
+    wchar_t base[MAX_PATH], pattern[MAX_PATH], final[MAX_PATH], wanted[MAX_PATH + 8];
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH) == 0) {
+        return 0;
+    }
+    final_of(dir, final, MAX_PATH);
+    swprintf(wanted, MAX_PATH + 8, L"\\\\?\\%ls", final);
+    swprintf(pattern, MAX_PATH, L"%ls\\kqvm-confine\\kept-*.txt", base);
+    WIN32_FIND_DATAW fd;
+    HANDLE find = FindFirstFileW(pattern, &fd);
+    int done = 0;
+    while (find != INVALID_HANDLE_VALUE && !done) {
+        wchar_t file[MAX_PATH];
+        swprintf(file, MAX_PATH, L"%ls\\kqvm-confine\\%ls", base, fd.cFileName);
+        static char text[8192];
+        FILE* f = _wfopen(file, L"rb");
+        size_t n = f != NULL ? fread(text, 1, sizeof text - 1, f) : 0;
+        if (f != NULL) {
+            fclose(f);
+        }
+        text[n] = '\0';
+        char* path = strchr(text, '\n');
+        char* end = path != NULL ? strchr(path + 1, '\n') : NULL;
+        if (end != NULL) {
+            wchar_t got[MAX_PATH + 8] = L"";
+            *end = '\0';
+            MultiByteToWideChar(CP_UTF8, 0, path + 1, -1, got, MAX_PATH + 8);
+            *end = '\n';
+            if (_wcsicmp(got, wanted) == 0 && (f = _wfopen(file, L"wb")) != NULL) {
+                fprintf(f, "%s%s", state, path);
+                fclose(f);
+                done = 1;
+            }
+        }
+        if (!FindNextFileW(find, &fd)) {
+            FindClose(find);
+            find = INVALID_HANDLE_VALUE;
+        }
+    }
+    if (find != INVALID_HANDLE_VALUE) {
+        FindClose(find);
+    }
+    return done;
 }
 
 /* `cmd`, run by cmd.exe; its exit status. */
@@ -507,7 +581,8 @@ int main(void) {
         wchar_t ro2_final[MAX_PATH];
         final_of(ro2, ro2_final, MAX_PATH);
         const wchar_t* c[] = CONFINED(L"forge", ro2_final, in_ro2);
-        CHECK(confine0(c) == 0, "a token made in the container read another directory: %s", g_out);
+        CHECK(confine0(c) == 0 && strstr(g_out, "token refused (0xc0000022)") != NULL,
+              "a token made in the container with another directory's capability was not refused: %s", g_out);
         wchar_t cmd[2048] = L"";
         append_arg(cmd, 2048, g_probe);
         append_arg(cmd, 2048, L"forge");
@@ -590,11 +665,102 @@ int main(void) {
         CHECK(MoveFileW(ro3, ro2), "renaming ro3 back");
     }
     {
-        /* a drive's root, under its other names */
-        wchar_t root[16];
-        swprintf(root, 16, L"\\\\?\\%lc:\\", g_dir[0]);
-        const wchar_t* a[] = {L"--read", root, L"--", g_probe, L"sleep", L"0", NULL};
-        expect_refusal(a, "KQVM-E405", "--read of \\\\?\\ and a drive's root");
+        /* granted, renamed, a new directory made at its name, launched once: the grant is taken
+         * back from the renamed one, the new one has its own */
+        const wchar_t* a[] = {L"--read", ro2, L"--", g_probe, L"read", in_ro2, NULL};
+        CHECK(confine0(a) == 0, "reading ro2 before its rename: %s", g_err);
+        CHECK(MoveFileW(ro2, ro3), "renaming ro2");
+        CreateDirectoryW(ro2, NULL);
+        write_text(in_ro2, "new\n");
+        CHECK(confine0(a) == 0 && strstr(g_err, "taken back from") != NULL, "the new ro2: %s", g_err);
+        CHECK(capability_aces(ro3) == 0 && capability_aces(in_ro3) == 0, "the renamed directory kept its grant: %d, %d on its file",
+              capability_aces(ro3), capability_aces(in_ro3));
+        CHECK(capability_aces(ro2) == 1, "the new directory has no grant of its own: %d", capability_aces(ro2));
+        const wchar_t* b[] = {L"--revoke", ro2, NULL};
+        CHECK(confine0(b) == 0 && strstr(g_out, "revoked") != NULL, "--revoke of the new ro2: %s %s", g_out, g_err);
+        DeleteFileW(in_ro3);
+        RemoveDirectoryW(ro3);
+    }
+    {
+        /* granted, renamed, a new directory made at its name, then --revoke of that name: the
+         * renamed one loses its grant too */
+        wchar_t data[MAX_PATH], data_old[MAX_PATH], in_data[MAX_PATH], in_data_old[MAX_PATH];
+        swprintf(data, MAX_PATH, L"%ls\\data", g_dir);
+        swprintf(data_old, MAX_PATH, L"%ls\\data-old", g_dir);
+        swprintf(in_data, MAX_PATH, L"%ls\\f.txt", data);
+        swprintf(in_data_old, MAX_PATH, L"%ls\\f.txt", data_old);
+        CreateDirectoryW(data, NULL);
+        write_text(in_data, "data\n");
+        const wchar_t* a[] = {L"--read", data, L"--", g_probe, L"read", in_data, NULL};
+        CHECK(confine0(a) == 0, "reading data: %s", g_err);
+        CHECK(MoveFileW(data, data_old), "renaming data");
+        CreateDirectoryW(data, NULL);
+        const wchar_t* b[] = {L"--revoke", data, NULL};
+        CHECK(confine0(b) == 0 && strstr(g_out, "moved since") != NULL, "--revoke of the old name: %s %s", g_out, g_err);
+        CHECK(capability_aces(data_old) == 0 && capability_aces(in_data_old) == 0,
+              "--revoke of the old name left the renamed directory its grant: %d, %d on its file", capability_aces(data_old),
+              capability_aces(in_data_old));
+        DeleteFileW(in_data_old);
+        RemoveDirectoryW(data_old);
+        RemoveDirectoryW(data);
+    }
+    {
+        /* a file of the tree this account cannot change: Windows passes over it and the grant
+         * goes on, that file left unreadable from the container */
+        wchar_t stuck[MAX_PATH], locked[MAX_PATH], open_file[MAX_PATH];
+        swprintf(stuck, MAX_PATH, L"%ls\\stuck", g_dir);
+        swprintf(locked, MAX_PATH, L"%ls\\locked.txt", stuck);
+        swprintf(open_file, MAX_PATH, L"%ls\\open.txt", stuck);
+        CreateDirectoryW(stuck, NULL);
+        write_text(open_file, "open\n");
+        write_text(locked, "locked\n");
+        /* read only, for its owner too (OWNER RIGHTS): no WRITE_DAC; the directory deletes it */
+        PSECURITY_DESCRIPTOR sd = NULL;
+        CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;FR;;;OW)", SDDL_REVISION_1, &sd, NULL) &&
+                  SetFileSecurityW(locked, DACL_SECURITY_INFORMATION, sd),
+              "a file of the tree this account cannot change");
+        LocalFree(sd);
+        const wchar_t* a[] = {L"--read", stuck, L"--", g_probe, L"read", open_file, NULL};
+        CHECK(confine0(a) == 0, "a grant over a file it cannot change: %s", g_err);
+        CHECK(capability_aces(open_file) == 1 && capability_aces(locked) == 0, "the grant over a file it cannot change: %d, %d on it",
+              capability_aces(open_file), capability_aces(locked));
+        const wchar_t* b[] = {L"--read", stuck, L"--", g_probe, L"read", locked, NULL};
+        CHECK(confine0(b) == 1, "the file it could not change was read from the container");
+        CHECK(DeleteFileW(locked), "the file this account cannot change, deleted (%lu)", GetLastError());
+
+        /* a grant stopped halfway: its record "granting", a file of the tree without the ACE;
+         * --check says so, and the next launch grants it again */
+        CHECK(set_kept_state(stuck, "granting"), "the record of stuck's grant, set back to granting");
+        CHECK(strip_inherited_capability_aces(open_file) && capability_aces(open_file) == 0, "a file without the inherited ACE");
+        const wchar_t* c[] = {L"--check", L"--", g_kqvm, NULL};
+        CHECK(confine0(c) == 0 && strstr(g_out, "stopped halfway") != NULL, "--check does not show the grant stopped halfway: %s", g_out);
+        CHECK(confine0(a) == 0, "the grant made again: %s", g_err);
+        CHECK(confine0(c) == 0 && strstr(g_out, "stopped halfway") == NULL, "the grant made again is still halfway: %s", g_out);
+        CHECK(capability_aces(stuck) == 1 && capability_aces(open_file) == 1, "the grant made again: %d, %d on its file",
+              capability_aces(stuck), capability_aces(open_file));
+        const wchar_t* d[] = {L"--revoke", stuck, NULL};
+        CHECK(confine0(d) == 0, "--revoke stuck: %s", g_err);
+        DeleteFileW(open_file);
+        RemoveDirectoryW(stuck);
+    }
+    {
+        /* a drive's root, under its names: plain, in another case, "\\?\", a share's */
+        wchar_t roots[4][32];
+        swprintf(roots[0], 32, L"%lc:\\", g_dir[0]);
+        swprintf(roots[1], 32, L"%lc:\\", (wchar_t)towlower(g_dir[0]));
+        swprintf(roots[2], 32, L"\\\\?\\%lc:\\", g_dir[0]);
+        swprintf(roots[3], 32, L"\\\\localhost\\%lc$", (wchar_t)towlower(g_dir[0]));
+        for (int i = 0; i < 4; i++) {
+            DWORD attrs = GetFileAttributesW(roots[i]);
+            if (i == 3 && (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0)) {
+                printf("  note: no share reachable (%ls), a share's root is not played\n", roots[i]);
+                continue;
+            }
+            const wchar_t* a[] = {L"--read", roots[i], L"--", g_probe, L"sleep", L"0", NULL};
+            char what[96];
+            snprintf(what, sizeof what, "--read of the root %ls", roots[i]);
+            expect_refusal(a, "a drive's root", what);
+        }
     }
     /* the ACEs of a launch on --temp, removed at its end; those of a launch killed while kqvm
      * runs, removed by the next */

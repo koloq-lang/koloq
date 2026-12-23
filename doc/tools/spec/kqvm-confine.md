@@ -151,22 +151,33 @@ another launch cannot read, a token made in the container with that directory's 
 **One directory, one grant.** A directory is named by its final path: junctions and symbolic
 links resolved, 8.3 names made long, its names in the case the disk has; its capability is
 derived from that path upper-cased. The same directory given in another case, by its 8.3 name
-or through a junction has one capability and one ACE, set on the directory itself.
+or through a junction has one capability and one ACE, set on the directory itself. The
+upper-casing makes one capability of names that differ only by case: in a directory where
+the case counts (`fsutil file setCaseSensitiveInfo`), `Foo` and `FOO` share their capability
+and their record, and a launch reading one may read the other once both are granted.
 *(test_confine_win32: the three, one ACE)*
 
 **What follows a grant.** Each kept grant has a record,
 `%LOCALAPPDATA%\kqvm-confine\kept-<capability>.txt`: its state, the directory's path and its
-file id, which a rename keeps. The record says `granting` while the ACE spreads over the tree,
-and `granted` once it has: a launch stopped halfway (killed, the machine stopped) leaves a
-grant the next launch makes again, the root's ACE notwithstanding. `--revoke` always takes the
+file id (128 bits, which a rename keeps). The record is written whole or not at all (a file
+beside it, flushed, then put in its place). It says `granting` while the ACE spreads over the
+tree, and `granted` once it has: a launch stopped halfway (killed, the machine stopped), or a
+grant that fails inside the tree, leaves a grant the next launch makes again, the root's ACE
+notwithstanding; `--check` says `stopped halfway`. The directory is held open while it is
+granted, shared for reading and writing but not for deleting: it cannot be renamed or removed,
+nor its parents renamed, until its ACE is set, and its id is read again after. `--revoke` always takes the
 ACE back from the whole tree, even from a root that no longer has it, and removes the record
 only then: a revocation stopped halfway is finished by the next one. A directory renamed or
 moved on its volume keeps its ACE, granted under its old name: `--check` lists the kept grants
 and says where such a directory went, `--revoke <its new name>` takes back the grants kept for
 it under its old names, and a launch that reads a new directory at the old name first takes
-the old grant back from the directory that moved. Revoking before renaming does the same at
-less cost. *(test_confine_win32: a revocation resumed; a directory renamed, `--check`, then
-`--revoke`)*
+the old grant back from the directory that moved; `--revoke <its old name>` with a new
+directory there takes it back from the one that moved too. Revoking before renaming does the
+same at less cost. A directory is found again by its id only on a local NTFS or ReFS volume:
+one on a share, or moved to another volume, is not found, and the grant it took with it stays
+until `--revoke` of its new name. *(test_confine_win32: a revocation resumed; a grant stopped
+halfway, made again; a directory renamed, `--check`, then `--revoke`; a new directory at the
+old name, launched once, and revoked by that name)*
 
 What the ACE reaches is what Windows makes inherit, nothing more:
 
@@ -175,7 +186,10 @@ What the ACE reaches is what Windows makes inherit, nothing more:
   copied instead, or the grant is revoked and made again;
 - a file moved **out** of the tree keeps the inherited ACE it had: readable by a container
   holding the directory's capability, wherever it is now;
-- a subdirectory whose inheritance is cut (protected DACL) is not reached: unreadable.
+- a subdirectory whose inheritance is cut (protected DACL) is not reached: unreadable;
+- a file of the tree this account cannot change (no `WRITE_DAC`, its owner's rights cut by an
+  `OWNER RIGHTS` ACE) is passed over by Windows, which says nothing: the grant goes on, and
+  that file stays unreadable. *(test_confine_win32)*
 
 **What a launch removes.** The `--temp` ACE is the container's own. Each launch first writes
 the directory it grants it to `%LOCALAPPDATA%\kqvm-confine\<profile>.grants`: a launch that
@@ -186,8 +200,7 @@ container's SID only, which no process holds once its launch is gone.
 
 Give narrow directories: the first grant of a large `--read` (a whole project) and its
 `--revoke` take time and touch each file's security metadata, and so does every launch on a
-large `--temp`; a file under it that the caller cannot change (no `WRITE_DAC`) makes the
-grant fail.
+large `--temp`.
 
 **Deviation.** On any other system than macOS, Linux and Windows, `kqvm-confine` refuses every
 launch (`KQVM-E401`).

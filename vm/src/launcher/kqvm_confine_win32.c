@@ -273,7 +273,11 @@ static double parse_cores(const wchar_t* v) {
     return c;
 }
 
-/* `p` (a final path) in the form a user writes: "C:\dir", "\\server\share\dir". */
+/* A directory is handled by its final path in the system's form, "\\?\C:\dir" or
+ * "\\?\UNC\server\share\dir", which takes every length; its plain form, "C:\dir" or
+ * "\\server\share\dir", names its capability and is what a user is shown. */
+
+/* `p`, a path in the system's form, made plain in place. */
 static void plain_form(wchar_t* p) {
     if (wcsncmp(p, L"\\\\?\\UNC\\", 8) == 0) {
         memmove(p + 2, p + 8, (wcslen(p + 8) + 1) * sizeof(wchar_t));
@@ -289,13 +293,32 @@ static void plain_form(wchar_t* p) {
     }
 }
 
-/* Whether `p` (in plain form) is a drive's root: "C:", "\\server\share", a volume. */
-static int drive_root(const wchar_t* p) {
-    if (p[0] != L'\0' && p[1] == L':') {
-        return p[2] == L'\0';
+/* `p` (the system's form) as a user is shown it: a drive's path without its "\\?\". */
+static const wchar_t* shown(const wchar_t* p) {
+    return wcsncmp(p, L"\\\\?\\", 4) == 0 && p[4] != L'\0' && p[5] == L':' ? p + 4 : p;
+}
+
+/* `p` (the system's form), its last backslashes taken off but a drive's own. */
+static void trim_form(wchar_t* p) {
+    size_t len = wcslen(p);
+    while (len > 0 && p[len - 1] == L'\\' && !(len == 7 && p[5] == L':')) {
+        p[--len] = L'\0';
     }
-    if (p[0] == L'\\' && p[1] == L'\\') {
-        const wchar_t* rest = p + 2;
+}
+
+/* Whether `p` (the system's form or plain) is a drive's root: "C:", "\\server\share", a volume. */
+static int drive_root(const wchar_t* p) {
+    static wchar_t plain[CMD_MAX];
+    if (wcslen(p) >= CMD_MAX) {
+        return 0;
+    }
+    wcscpy_s(plain, CMD_MAX, p);
+    plain_form(plain);
+    if (plain[0] != L'\0' && plain[1] == L':') {
+        return plain[2] == L'\0';
+    }
+    if (plain[0] == L'\\' && plain[1] == L'\\') {
+        const wchar_t* rest = plain + 2;
         if (wcsncmp(rest, L"?\\", 2) == 0 || wcsncmp(rest, L".\\", 2) == 0) {
             return wcschr(rest + 2, L'\\') == NULL; /* \\?\Volume{...} */
         }
@@ -305,22 +328,40 @@ static int drive_root(const wchar_t* p) {
     return 0;
 }
 
-/* The directory's final path, in plain form: junctions and symbolic links resolved, 8.3 names
- * made long, the case its names have on the disk. NULL when it cannot be opened. */
+/* The final path of the directory open as `h`, in the system's form: junctions and symbolic
+ * links resolved, 8.3 names made long, the case its names have on the disk. NULL, with the
+ * error set, when it cannot be read. */
+static wchar_t* final_of(HANDLE h) {
+    wchar_t* out = (wchar_t*)malloc(CMD_MAX * sizeof(wchar_t));
+    if (out == NULL) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    DWORD n = GetFinalPathNameByHandleW(h, out, CMD_MAX, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (n == 0 || n >= CMD_MAX) {
+        DWORD e = n == 0 ? GetLastError() : ERROR_FILENAME_EXCED_RANGE;
+        free(out);
+        SetLastError(e);
+        return NULL;
+    }
+    trim_form(out);
+    return out;
+}
+
+static HANDLE open_directory(const wchar_t* path, DWORD share) {
+    return CreateFileW(path, FILE_READ_ATTRIBUTES, share, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+}
+
+/* The final path of the directory `full`; NULL, with the error set, when it cannot be opened. */
 static wchar_t* final_path(const wchar_t* full) {
-    HANDLE h = CreateFileW(full, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    HANDLE h = open_directory(full, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
     if (h == INVALID_HANDLE_VALUE) {
         return NULL;
     }
-    wchar_t* out = (wchar_t*)malloc(CMD_MAX * sizeof(wchar_t));
-    DWORD n = out != NULL ? GetFinalPathNameByHandleW(h, out, CMD_MAX, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS) : 0;
+    wchar_t* out = final_of(h);
+    DWORD e = GetLastError();
     CloseHandle(h);
-    if (n == 0 || n >= CMD_MAX) {
-        free(out);
-        return NULL;
-    }
-    plain_form(out);
+    SetLastError(e);
     return out;
 }
 
@@ -344,63 +385,106 @@ static wchar_t* full_directory(const char* opt, const wchar_t* dir) {
     return real;
 }
 
-/* A directory's identity, which a rename keeps: its volume and its file id. */
+/* A directory's identity, which a rename keeps: its volume and its file id, 128 bits (ReFS
+ * gives ids NTFS's 64 bits cannot hold). */
 typedef struct {
-    unsigned long volume;
-    unsigned long long index;
+    unsigned long long volume;
+    unsigned char id[16];
 } dir_id_t;
 
+static int same_id(const dir_id_t* a, const dir_id_t* b) {
+    return a->volume == b->volume && memcmp(a->id, b->id, 16) == 0;
+}
+
+/* The identity of the directory open as `h`; 0, with the error set, when it cannot be read. */
+static int id_of(HANDLE h, dir_id_t* id) {
+    FILE_ID_INFO info;
+    if (GetFileInformationByHandleEx(h, FileIdInfo, &info, sizeof info)) {
+        id->volume = info.VolumeSerialNumber;
+        memcpy(id->id, info.FileId.Identifier, 16);
+        return 1;
+    }
+    BY_HANDLE_FILE_INFORMATION old; /* a file system without FileIdInfo */
+    if (!GetFileInformationByHandle(h, &old)) {
+        return 0;
+    }
+    ZeroMemory(id, sizeof *id);
+    id->volume = old.dwVolumeSerialNumber;
+    unsigned long long index = ((unsigned long long)old.nFileIndexHigh << 32) | old.nFileIndexLow;
+    memcpy(id->id, &index, sizeof index);
+    return 1;
+}
+
+/* The identity of the directory at `path`; 0, with the error set, when it cannot be opened. */
 static int directory_id(const wchar_t* path, dir_id_t* id) {
-    HANDLE h = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    HANDLE h = open_directory(path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
     if (h == INVALID_HANDLE_VALUE) {
         return 0;
     }
-    BY_HANDLE_FILE_INFORMATION info;
-    int ok = GetFileInformationByHandle(h, &info);
+    int ok = id_of(h, id);
+    DWORD e = GetLastError();
     CloseHandle(h);
-    if (ok) {
-        id->volume = info.dwVolumeSerialNumber;
-        id->index = ((unsigned long long)info.nFileIndexHigh << 32) | info.nFileIndexLow;
-    }
+    SetLastError(e);
     return ok;
 }
 
-/* Where the directory `id`, once at `was`, is now: its final path in `out`, 0 when it is gone
- * (or on another volume). */
+/* The directory at `path` held open while it is granted, shared for reading and writing but not
+ * for deleting: it can be neither renamed nor removed, nor its parents renamed, until the
+ * handle is closed. Its identity in `id`. INVALID_HANDLE_VALUE, with the error set, otherwise. */
+static HANDLE hold_directory(const wchar_t* path, dir_id_t* id) {
+    /* FILE_LIST_DIRECTORY: a handle with no data access is left out of the sharing check, and
+     * would not keep the directory itself from being renamed */
+    HANDLE h = CreateFileW(path, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h != INVALID_HANDLE_VALUE && !id_of(h, id)) {
+        DWORD e = GetLastError();
+        CloseHandle(h);
+        SetLastError(e);
+        return INVALID_HANDLE_VALUE;
+    }
+    return h;
+}
+
+/* Where the directory `id`, once at `was`, is now: its final path in `out`, 0 when it is gone.
+ * Found by its id, which only a local NTFS or ReFS volume opens: on a share, or once moved to
+ * another volume, a directory is not found again. */
 static int directory_now(const wchar_t* was, const dir_id_t* id, wchar_t* out, DWORD cap) {
     wchar_t volume[MAX_PATH];
     if (!GetVolumePathNameW(was, volume, MAX_PATH)) {
         return 0;
     }
-    HANDLE hv = CreateFileW(volume, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    HANDLE hv = open_directory(volume, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
     if (hv == INVALID_HANDLE_VALUE) {
         return 0;
     }
     FILE_ID_DESCRIPTOR d;
     ZeroMemory(&d, sizeof d);
     d.dwSize = sizeof d;
-    d.Type = FileIdType;
-    d.FileId.QuadPart = (LONGLONG)id->index;
+    d.Type = ExtendedFileIdType;
+    memcpy(d.ExtendedFileId.Identifier, id->id, 16);
     HANDLE h = OpenFileById(hv, &d, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                             FILE_FLAG_BACKUP_SEMANTICS);
     CloseHandle(hv);
     if (h == INVALID_HANDLE_VALUE) {
         return 0;
     }
-    BY_HANDLE_FILE_INFORMATION info;
-    DWORD n = 0;
-    if (GetFileInformationByHandle(h, &info) && info.dwVolumeSerialNumber == id->volume &&
-        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-        n = GetFinalPathNameByHandleW(h, out, cap, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    dir_id_t now;
+    DWORD attrs = 0;
+    FILE_BASIC_INFO basic;
+    if (GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof basic)) {
+        attrs = basic.FileAttributes;
+    }
+    int found = 0;
+    if (id_of(h, &now) && same_id(&now, id) && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        wchar_t* path = final_of(h);
+        if (path != NULL && wcslen(path) < cap) {
+            wcscpy_s(out, cap, path);
+            found = 1;
+        }
+        free(path);
     }
     CloseHandle(h);
-    if (n == 0 || n >= cap) {
-        return 0;
-    }
-    plain_form(out);
-    return 1;
+    return found;
 }
 
 /* ---- The command line kqvm receives -------------------------------------------------------- */
@@ -526,42 +610,69 @@ static void grant(FILE* record, const wchar_t* path, DWORD mask, const char* why
     if (fwprintf(record, L"%ls\n", path) < 0 || fflush(record) != 0) {
         refuse(403, "cannot record the directories it grants (%ls)", g_record);
     }
-    DWORD r = set_ace(path, g_sid, mask, GRANT_ACCESS);
-    if (r != ERROR_SUCCESS) {
-        refuse(403, "%s %ls: the container cannot be given access (Windows error %lu)", why, path, (unsigned long)r);
+    dir_id_t id, after;
+    HANDLE hold = hold_directory(path, &id);
+    if (hold == INVALID_HANDLE_VALUE) {
+        refuse(403, "%s %ls: the directory cannot be held while it is granted (Windows error %lu)", why, shown(path), GetLastError());
     }
-    g_granted[g_granted_count++] = (wchar_t*)path;
+    DWORD r = set_ace(path, g_sid, mask, GRANT_ACCESS);
+    g_granted[g_granted_count++] = (wchar_t*)path; /* undone on any way out, even half made */
+    int still = r == ERROR_SUCCESS && directory_id(path, &after) && same_id(&id, &after);
+    CloseHandle(hold);
+    if (r != ERROR_SUCCESS) {
+        refuse(403, "%s %ls: the container cannot be given access (Windows error %lu)", why, shown(path), (unsigned long)r);
+    }
+    if (!still) {
+        refuse(403, "%s %ls: another directory took its path while it was granted", why, shown(path));
+    }
 }
 
 /* ---- The capability of a directory it reads ----------------------------------------------- */
 
 typedef BOOL(WINAPI* derive_capability_fn)(LPCWSTR, PSID**, DWORD*, PSID**, DWORD*);
 
-/* The capability SID of the directory `path` (a final path), in `cap`: derived from its
- * path, upper-cased so that one directory has one capability whatever the case it is written
- * in. Freed with LocalFree. 0 when derived; else 401 (this Windows cannot, before Windows 10
- * 1607), 405 (a path too long for a capability's name) or 403 (Windows refused). */
-static int directory_capability(const wchar_t* path, PSID* cap) {
+static derive_capability_fn derive_capability(void) {
     static derive_capability_fn derive = NULL;
-    *cap = NULL;
     if (derive == NULL) {
         HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
         derive = kb != NULL ? (derive_capability_fn)(void (*)(void))GetProcAddress(kb, "DeriveCapabilitySidsFromName") : NULL;
-        if (derive == NULL) {
-            return 401;
-        }
     }
+    return derive;
+}
+
+static DWORD g_derive_error = 0; /* the Windows error of the last refused derivation */
+
+/* The capability SID of the directory `path` (a final path), in `cap`: derived from its plain
+ * form, upper-cased so that one directory has one capability whatever the case it is written
+ * in. Freed with LocalFree. 0 when derived; else 401 (this Windows cannot, before Windows 10
+ * 1607), 405 (a path too long for a capability's name) or 403 (Windows refused). */
+static int directory_capability(const wchar_t* path, PSID* cap) {
+    derive_capability_fn derive = derive_capability();
+    *cap = NULL;
+    if (derive == NULL) {
+        return 401;
+    }
+    static wchar_t plain[CMD_MAX];
     static wchar_t name[CMD_MAX + 32];
-    if (swprintf(name, CMD_MAX + 32, L"kqvm-confine read %ls", path) < 0) {
+    if (wcslen(path) >= CMD_MAX) {
         return 405;
     }
+    wcscpy_s(plain, CMD_MAX, path);
+    plain_form(plain);
+    /* a name is a UNICODE_STRING: 32,767 characters at most */
+    if (wcslen(plain) + wcslen(L"kqvm-confine read ") > 32767) {
+        return 405;
+    }
+    swprintf(name, CMD_MAX + 32, L"kqvm-confine read %ls", plain);
     if (LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, name, -1, name, CMD_MAX + 32, NULL, NULL, 0) == 0) {
+        g_derive_error = GetLastError();
         return 403;
     }
     PSID* groups = NULL;
     PSID* caps = NULL;
     DWORD group_count = 0, cap_count = 0;
     if (!derive(name, &groups, &group_count, &caps, &cap_count) || cap_count < 1) {
+        g_derive_error = GetLastError();
         return 403;
     }
     *cap = caps[0];
@@ -581,11 +692,12 @@ static PSID capability_of(const char* why, const wchar_t* path) {
     PSID cap = NULL;
     int r = directory_capability(path, &cap);
     if (r == 401) {
-        refuse(401, "%s %ls: this Windows cannot derive a directory's capability (Windows 10 1607 or later)", why, path);
+        refuse(401, "%s %ls: this Windows cannot derive a directory's capability (Windows 10 1607 or later)", why, shown(path));
     } else if (r == 405) {
-        refuse(405, "%s %ls: the path is too long to name a capability", why, path);
+        refuse(405, "%s %ls: the path is too long to name a capability", why, shown(path));
     } else if (r != 0) {
-        refuse(403, "%s %ls: Windows refused the directory's capability (Windows error %lu)", why, path, GetLastError());
+        refuse(403, "%s %ls: Windows refused the directory's capability (Windows error %lu)", why, shown(path),
+               (unsigned long)g_derive_error);
     }
     return cap;
 }
@@ -623,7 +735,7 @@ enum { KEPT_NONE, KEPT_GRANTING, KEPT_GRANTED };
 
 typedef struct {
     int state;
-    wchar_t path[CMD_MAX];
+    wchar_t path[CMD_MAX]; /* the system's form */
     dir_id_t id;
 } kept_t;
 
@@ -645,30 +757,61 @@ static int read_kept(const wchar_t* file, kept_t* k) {
     if (f == NULL) {
         return KEPT_NONE;
     }
-    wchar_t state[32], ids[64];
-    if (fgetws(state, 32, f) != NULL && fgetws(k->path, CMD_MAX, f) != NULL && fgetws(ids, 64, f) != NULL &&
-        swscanf(ids, L"%lx %llx", &k->id.volume, &k->id.index) == 2) {
+    wchar_t state[32], ids[96], hex[40];
+    if (fgetws(state, 32, f) != NULL && fgetws(k->path, CMD_MAX, f) != NULL && fgetws(ids, 96, f) != NULL &&
+        swscanf(ids, L"%llx %32[0-9a-f]", &k->id.volume, hex) == 2 && wcslen(hex) == 32) {
+        for (int i = 0; i < 16; i++) {
+            unsigned int b = 0;
+            swscanf(hex + 2 * i, L"%2x", &b);
+            k->id.id[i] = (unsigned char)b;
+        }
         k->path[wcscspn(k->path, L"\r\n")] = L'\0';
-        k->state = wcsncmp(state, L"granted", 7) == 0 ? KEPT_GRANTED : wcsncmp(state, L"granting", 8) == 0 ? KEPT_GRANTING : KEPT_NONE;
+        k->state = wcsncmp(state, L"granted\n", 8) == 0 ? KEPT_GRANTED : wcsncmp(state, L"granting\n", 9) == 0 ? KEPT_GRANTING : KEPT_NONE;
     }
     fclose(f);
     return k->state;
 }
 
+/* The record written whole or not at all: a file beside it, flushed to the disk, then put in
+ * its place. */
 static int write_kept(const wchar_t* file, const wchar_t* state, const wchar_t* path, const dir_id_t* id) {
-    FILE* f = _wfopen(file, L"w, ccs=UTF-8");
-    if (f == NULL) {
+    static wchar_t text[CMD_MAX + 128];
+    static char utf8[(CMD_MAX + 128) * 3];
+    wchar_t hex[33], tmp[MAX_PATH];
+    for (int i = 0; i < 16; i++) {
+        swprintf(hex + 2 * i, 3, L"%02x", id->id[i]);
+    }
+    if (swprintf(text, CMD_MAX + 128, L"%ls\n%ls\n%016llx %ls\n", state, path, id->volume, hex) < 0 ||
+        swprintf(tmp, MAX_PATH, L"%ls.new", file) < 0) {
         return 0;
     }
-    int ok = fwprintf(f, L"%ls\n%ls\n%lx %llx\n", state, path, id->volume, id->index) > 0;
-    return fclose(f) == 0 && ok;
+    int n = WideCharToMultiByte(CP_UTF8, 0, text, -1, utf8, (int)sizeof utf8, NULL, NULL);
+    if (n <= 1) {
+        return 0;
+    }
+    HANDLE h = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    DWORD wrote = 0;
+    int ok = WriteFile(h, utf8, (DWORD)(n - 1), &wrote, NULL) && wrote == (DWORD)(n - 1) && FlushFileBuffers(h);
+    CloseHandle(h);
+    ok = ok && MoveFileExW(tmp, file, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!ok) {
+        (void)DeleteFileW(tmp);
+    }
+    return ok;
 }
 
 /* The container is given reading `path`'s tree through the directory's capability: granted
  * by an ACE the first time, kept for the next launches. The record says "granting" while the
- * ACE spreads over the tree, "granted" once it has: a launch stopped halfway leaves a grant the
- * next one makes again. A grant kept for another directory once at that path, renamed or
- * moved since, is taken back from it first: its capability no longer names it. */
+ * ACE spreads over the tree, "granted" once it has: a launch stopped halfway, or a grant that
+ * failed inside the tree, leaves a grant the next launch makes again. (A file of the tree this
+ * account cannot change is passed over by Windows, which says nothing: it stays unreadable from
+ * the container.) A grant
+ * kept for another directory once at that path, renamed or moved since, is taken back from it
+ * first: its capability no longer names it. The directory is held open while it is granted, so
+ * that the ACE goes on the directory whose identity is recorded. */
 static void grant_kept(const wchar_t* path, const char* why) {
     PSID cap = capability_of(why, path);
     for (int i = 0; i < g_cap_count; i++) {
@@ -680,19 +823,22 @@ static void grant_kept(const wchar_t* path, const char* why) {
     g_caps[g_cap_count].Sid = cap; /* freed by undo() from here on */
     g_caps[g_cap_count].Attributes = SE_GROUP_ENABLED;
     g_cap_count++;
-    dir_id_t id;
+    dir_id_t id, after;
     wchar_t file[MAX_PATH];
-    if (!directory_id(path, &id)) {
-        refuse(403, "%s %ls: the directory cannot be opened (Windows error %lu)", why, path, GetLastError());
+    HANDLE hold = hold_directory(path, &id);
+    if (hold == INVALID_HANDLE_VALUE) {
+        refuse(403, "%s %ls: the directory cannot be held while it is granted (Windows error %lu)", why, shown(path), GetLastError());
     }
     if (!kept_file(cap, file, MAX_PATH)) {
-        refuse(403, "%s %ls: no record of its kept grant can be named", why, path);
+        CloseHandle(hold);
+        refuse(403, "%s %ls: no record of its kept grant can be named", why, shown(path));
     }
     static kept_t k;
     int state = read_kept(file, &k);
-    int same = state != KEPT_NONE && k.id.volume == id.volume && k.id.index == id.index;
+    int same = state != KEPT_NONE && same_id(&k.id, &id);
     /* the file rights themselves, not GENERIC_*: one ACE, which is what has_ace finds again */
     if (same && state == KEPT_GRANTED && has_ace(path, cap, READ_RIGHTS) == 1) {
+        CloseHandle(hold);
         return;
     }
     if (state != KEPT_NONE && !same) {
@@ -700,25 +846,41 @@ static void grant_kept(const wchar_t* path, const char* why) {
         if (directory_now(k.path, &k.id, now, CMD_MAX)) {
             DWORD r = set_ace(now, cap, 0, REVOKE_ACCESS);
             if (r != ERROR_SUCCESS) {
+                CloseHandle(hold);
                 refuse(403, "%s %ls: its kept grant followed the directory to %ls and cannot be taken back (Windows error %lu)",
-                       why, path, now, (unsigned long)r);
+                       why, shown(path), shown(now), (unsigned long)r);
             }
             fprintf(stderr, "kqvm-confine: %ls: the grant kept for this path is taken back from %ls, renamed or moved since\n",
-                    path, now);
+                    shown(path), shown(now));
         }
     }
     if (!write_kept(file, L"granting", path, &id)) {
-        refuse(403, "%s %ls: cannot record its grant (%ls)", why, path, file);
+        CloseHandle(hold);
+        refuse(403, "%s %ls: cannot record its grant (%ls)", why, shown(path), file);
     }
     DWORD r = set_ace(path, cap, READ_RIGHTS, GRANT_ACCESS);
     if (r != ERROR_SUCCESS) {
-        if (state == KEPT_NONE) {
-            (void)DeleteFileW(file); /* refused before anything changed: nothing to make again */
+        /* refused at the directory itself: nothing changed. Inside its tree: the directory and
+         * part of the tree have it, and the record stays "granting" for the next launch */
+        int inside = has_ace(path, cap, READ_RIGHTS) == 1;
+        if (!inside && state == KEPT_NONE) {
+            (void)DeleteFileW(file);
         }
-        refuse(403, "%s %ls: the container cannot be given access (Windows error %lu)", why, path, (unsigned long)r);
+        CloseHandle(hold);
+        if (inside) {
+            refuse(403, "%s %ls: the grant stopped inside its tree (Windows error %lu); the next launch makes it again",
+                   why, shown(path), (unsigned long)r);
+        }
+        refuse(403, "%s %ls: the container cannot be given access (Windows error %lu)", why, shown(path), (unsigned long)r);
     }
+    if (!directory_id(path, &after) || !same_id(&id, &after)) {
+        (void)set_ace(path, cap, 0, REVOKE_ACCESS);
+        CloseHandle(hold);
+        refuse(403, "%s %ls: another directory took its path while it was granted", why, shown(path));
+    }
+    CloseHandle(hold);
     if (!write_kept(file, L"granted", path, &id)) {
-        refuse(403, "%s %ls: cannot record its grant (%ls)", why, path, file);
+        refuse(403, "%s %ls: cannot record its grant (%ls)", why, shown(path), file);
     }
 }
 
@@ -727,68 +889,84 @@ static void grant_kept(const wchar_t* path, const char* why) {
 static void revoke_one(const wchar_t* dir, PSID cap) {
     DWORD r = set_ace(dir, cap, 0, REVOKE_ACCESS);
     if (r != ERROR_SUCCESS) {
-        refuse(403, "--revoke %ls: the grant cannot be taken back (Windows error %lu)", dir, (unsigned long)r);
+        refuse(403, "--revoke %ls: the grant cannot be taken back (Windows error %lu)", shown(dir), (unsigned long)r);
     }
 }
 
 /* Each record of a kept grant whose directory is `id` and whose capability is not `except`:
- * `fn` is given its file, its record and its capability. */
-static void each_kept_of(const dir_id_t* id, PSID except, void (*fn)(const wchar_t*, kept_t*, PSID, const wchar_t*), const wchar_t* dir) {
+ * its grant taken back from `dir`, its record removed. How many. */
+static int revoke_earlier_names(const dir_id_t* id, PSID except, const wchar_t* dir) {
     wchar_t pattern[MAX_PATH];
     swprintf(pattern, MAX_PATH, L"%ls\\kept-*.txt", g_records);
     WIN32_FIND_DATAW fd;
     HANDLE find = FindFirstFileW(pattern, &fd);
     if (find == INVALID_HANDLE_VALUE) {
-        return;
+        return 0;
     }
     static kept_t k;
+    int count = 0;
     do {
         wchar_t file[MAX_PATH], sid_text[256];
         PSID sid = NULL;
         swprintf(file, MAX_PATH, L"%ls\\%ls", g_records, fd.cFileName);
         if (swscanf(fd.cFileName, L"kept-%255[^.].txt", sid_text) == 1 && read_kept(file, &k) != KEPT_NONE &&
-            k.id.volume == id->volume && k.id.index == id->index && ConvertStringSidToSidW(sid_text, &sid)) {
+            same_id(&k.id, id) && ConvertStringSidToSidW(sid_text, &sid)) {
             if (!EqualSid(sid, except)) {
-                fn(file, &k, sid, dir);
+                revoke_one(dir, sid);
+                (void)DeleteFileW(file);
+                printf("kqvm-confine: %ls: revoked, granted as %ls\n", shown(dir), shown(k.path));
+                count++;
             }
             LocalFree(sid);
         }
     } while (FindNextFileW(find, &fd));
     FindClose(find);
+    return count;
 }
 
-static void revoke_earlier_name(const wchar_t* file, kept_t* k, PSID sid, const wchar_t* dir) {
-    revoke_one(dir, sid);
-    (void)DeleteFileW(file);
-    printf("kqvm-confine: %ls: revoked, granted as %ls\n", dir, k->path);
+/* `full` (an absolute path, plain) in the system's form, in `out`. */
+static void system_form(const wchar_t* full, wchar_t* out, size_t cap) {
+    if (wcsncmp(full, L"\\\\?\\", 4) == 0) {
+        swprintf(out, cap, L"%ls", full);
+    } else if (full[0] == L'\\' && full[1] == L'\\') {
+        swprintf(out, cap, L"\\\\?\\UNC\\%ls", full + 2);
+    } else {
+        swprintf(out, cap, L"\\\\?\\%ls", full);
+    }
+    trim_form(out);
 }
 
 /* --revoke: the ACE of each directory's capability removed, from the directory and its tree;
- * the grants kept for it under an earlier name too. Its record goes once its tree is clean, so
- * that a revocation stopped halfway is done by the next. A directory that is no longer there
- * forgets its record, and its grant is taken back from where it went, if it was moved. */
+ * the grants kept for it under an earlier name too. A record of this path whose directory is
+ * another one -- renamed or moved, a new one made at its name -- has its grant taken back from
+ * where that directory went. A record goes once its tree is clean, so that a revocation stopped
+ * halfway is done by the next. A directory that is no longer there forgets its record, and its
+ * grant is taken back from where it went, if it was moved. */
 static int revoke_all(const confine_options_t* o) {
     if (!record_directory(g_records, MAX_PATH)) {
         refuse(403, "no directory for the records of the kept grants (%%LOCALAPPDATA%%\\kqvm-confine)");
     }
     static kept_t k;
-    static wchar_t now[CMD_MAX], full[CMD_MAX];
+    static wchar_t now[CMD_MAX], full[CMD_MAX], sys[CMD_MAX + 8];
     for (int i = 0; i < o->revoke_count; i++) {
         DWORD n = GetFullPathNameW(o->revokes[i], CMD_MAX, full, NULL);
         DWORD attrs = n > 0 && n < CMD_MAX ? GetFileAttributesW(full) : INVALID_FILE_ATTRIBUTES;
         if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-            plain_form(full);
-            PSID cap = NULL;
+            if (n == 0 || n >= CMD_MAX) {
+                refuse(405, "--revoke %ls: not a directory", o->revokes[i]);
+            }
+            system_form(full, sys, CMD_MAX + 8);
+            PSID cap = capability_of("--revoke", sys);
             wchar_t file[MAX_PATH];
-            if (directory_capability(full, &cap) != 0 || !kept_file(cap, file, MAX_PATH) || read_kept(file, &k) == KEPT_NONE) {
+            if (!kept_file(cap, file, MAX_PATH) || read_kept(file, &k) == KEPT_NONE) {
                 LocalFree(cap);
                 refuse(405, "--revoke %ls: not a directory, nor one with a kept grant", o->revokes[i]);
             }
             if (directory_now(k.path, &k.id, now, CMD_MAX)) {
                 revoke_one(now, cap);
-                printf("kqvm-confine: %ls: revoked, from %ls where it went\n", full, now);
+                printf("kqvm-confine: %ls: revoked, from %ls where it went\n", shown(sys), shown(now));
             } else {
-                printf("kqvm-confine: %ls: no longer there: its kept grant forgotten\n", full);
+                printf("kqvm-confine: %ls: no longer there: its kept grant forgotten\n", shown(sys));
             }
             (void)DeleteFileW(file);
             LocalFree(cap);
@@ -798,17 +976,32 @@ static int revoke_all(const confine_options_t* o) {
         PSID cap = capability_of("--revoke", dir);
         dir_id_t id;
         if (!directory_id(dir, &id)) {
-            refuse(403, "--revoke %ls: the directory cannot be opened (Windows error %lu)", dir, GetLastError());
+            refuse(403, "--revoke %ls: the directory cannot be opened (Windows error %lu)", shown(dir), GetLastError());
         }
         wchar_t file[MAX_PATH];
         int recorded = kept_file(cap, file, MAX_PATH) && read_kept(file, &k) != KEPT_NONE;
-        int had = recorded || has_ace(dir, cap, 0) == 1;
+        int elsewhere = recorded && !same_id(&k.id, &id);
+        if (elsewhere) {
+            /* the directory granted at this path is another one, gone from it */
+            if (directory_now(k.path, &k.id, now, CMD_MAX)) {
+                revoke_one(now, cap);
+                printf("kqvm-confine: %ls: revoked from %ls, the directory granted at this path, moved since\n", shown(dir),
+                       shown(now));
+            } else {
+                printf("kqvm-confine: %ls: the directory granted at this path is gone: its grant forgotten\n", shown(dir));
+            }
+        }
+        int had = (recorded && !elsewhere) || has_ace(dir, cap, 0) == 1;
         revoke_one(dir, cap);
         if (recorded) {
             (void)DeleteFileW(file);
         }
-        printf("kqvm-confine: %ls: %s\n", dir, had ? "revoked" : "not granted");
-        each_kept_of(&id, cap, revoke_earlier_name, dir);
+        int earlier = revoke_earlier_names(&id, cap, dir);
+        if (had) {
+            printf("kqvm-confine: %ls: revoked\n", shown(dir));
+        } else if (!elsewhere && earlier == 0) {
+            printf("kqvm-confine: %ls: not granted\n", shown(dir));
+        }
         LocalFree(cap);
     }
     return 0;
@@ -837,15 +1030,14 @@ static void print_kept(void) {
             continue;
         }
         dir_id_t id;
-        int here = directory_id(k.path, &id) && id.volume == k.id.volume && id.index == k.id.index;
-        if (state == KEPT_GRANTING) {
-            printf("    %ls  (stopped halfway: the next launch grants it again)\n", k.path);
-        } else if (here) {
-            printf("    %ls\n", k.path);
+        int here = directory_id(k.path, &id) && same_id(&id, &k.id);
+        const char* halfway = state == KEPT_GRANTING ? "stopped halfway; " : "";
+        if (here) {
+            printf("    %ls%s\n", shown(k.path), state == KEPT_GRANTING ? "  (stopped halfway: the next launch grants it again)" : "");
         } else if (directory_now(k.path, &k.id, now, CMD_MAX)) {
-            printf("    %ls  (now %ls: renamed or moved; `--revoke` it there)\n", k.path, now);
+            printf("    %ls  (%snow %ls: renamed or moved; `--revoke` it there)\n", shown(k.path), halfway, shown(now));
         } else {
-            printf("    %ls  (no longer there; `--revoke` forgets it)\n", k.path);
+            printf("    %ls  (%sno longer there; `--revoke` forgets it)\n", shown(k.path), halfway);
         }
     } while (FindNextFileW(find, &fd));
     FindClose(find);
@@ -858,8 +1050,13 @@ static void print_check(const wchar_t* kqvm_dir, const wchar_t* const* reads, in
     printf("  --files      no: Windows bounds no process's handles (KQVM-E401)\n");
     printf("  --memory     yes: the memory the process may commit (the job's limit)\n");
     printf("  --cpu        yes: a hard cap of processor time (the job's rate)\n");
-    printf("  --read       yes: read, the tree, through a capability of the directory's own,\n");
-    printf("               granted once and kept (`kqvm-confine --revoke <dir>` takes it back)\n");
+    if (derive_capability() != NULL) {
+        printf("  --read       yes: read, the tree, through a capability of the directory's own,\n");
+        printf("               granted once and kept (`kqvm-confine --revoke <dir>` takes it back)\n");
+    } else {
+        printf("  --read       no: this Windows cannot derive a directory's capability, nor start kqvm,\n");
+        printf("               whose directory is read the same way (Windows 10 1607 or later; KQVM-E401)\n");
+    }
     printf("  --temp       yes: read and write, the tree; TEMP, TMP and TMPDIR point to it\n");
     printf("  --channel    yes: the inherited socket only; no other socket can connect, no network\n");
     printf("  --user       no: not on Windows yet (KQVM-E401)\n");
@@ -868,13 +1065,13 @@ static void print_check(const wchar_t* kqvm_dir, const wchar_t* const* reads, in
     printf("               the system's directories every application container reads (System32)\n");
     printf("  opened by kqvm-confine itself:\n");
     if (kqvm_dir != NULL) {
-        printf("    %-26s %ls  (kqvm and its DLLs, kept)\n", "read, the tree", kqvm_dir);
+        printf("    %-26s %ls  (kqvm and its DLLs, kept)\n", "read, the tree", shown(kqvm_dir));
     }
     for (int i = 0; i < read_count; i++) {
-        printf("    %-26s %ls  (--read, kept)\n", "read, the tree", reads[i]);
+        printf("    %-26s %ls  (--read, kept)\n", "read, the tree", shown(reads[i]));
     }
     if (temp != NULL) {
-        printf("    %-26s %ls  (--temp)\n", "read and write, the tree", temp);
+        printf("    %-26s %ls  (--temp)\n", "read and write, the tree", shown(temp));
     }
     print_kept();
 }
@@ -974,6 +1171,11 @@ int wmain(int argc, wchar_t** argv) {
     if (o.user != NULL) {
         refuse(401, "--user: not on Windows yet");
     }
+    /* kqvm's directory and the --read ones are read through capabilities: without them, the
+     * refusal comes before any job or container is made */
+    if (derive_capability() == NULL) {
+        refuse(401, "this Windows cannot derive a directory's capability, through which kqvm's directory and --read are read (Windows 10 1607 or later)");
+    }
 
     /* the command line, whole, before anything is made */
     static wchar_t cmd[CMD_MAX];
@@ -1054,9 +1256,12 @@ int wmain(int argc, wchar_t** argv) {
     }
     fclose(record);
     if (temp != NULL) {
-        SetEnvironmentVariableW(L"TEMP", temp);
-        SetEnvironmentVariableW(L"TMP", temp);
-        SetEnvironmentVariableW(L"TMPDIR", temp);
+        static wchar_t temp_plain[CMD_MAX];
+        wcscpy_s(temp_plain, CMD_MAX, temp);
+        plain_form(temp_plain); /* the form programs expect, without "\\?\" */
+        SetEnvironmentVariableW(L"TEMP", temp_plain);
+        SetEnvironmentVariableW(L"TMP", temp_plain);
+        SetEnvironmentVariableW(L"TMPDIR", temp_plain);
     }
 
     /* the handles it passes on, and the container */
