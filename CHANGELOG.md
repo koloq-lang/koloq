@@ -13,6 +13,14 @@ What the next published build brings, gathered here until it is cut.
   past when armed fire the oldest first, where they fired in the order they were armed. An
   instant a few milliseconds ahead when computed, past by the time the actor arms it, no longer
   comes before an older one.
+- **`fs.is_private(path)`: a file or a directory for its user alone**. Under POSIX the effective
+  user owns it and `mode & 0o077` is 0 (macOS extended ACLs, `chmod +a`, are not read); under
+  Windows the user, SYSTEM or the Administrators group owns it, and its access list allows only
+  them, CREATOR OWNER and OWNER RIGHTS. A path whose permissions cannot be read throws
+  `FsException`: under Windows, another user's private file. And under Windows, `fs.mkdir` and
+  `fs.mkdir_all` with a mode that gives nothing to the group and the others (0o700) now create each
+  directory with a protected access list for the user and SYSTEM alone, as POSIX does; before, the
+  mode was ignored and the directory took what its parent passed on. Guide chapters 69.2 and 69.3.
 - **koloq: a dependency built in the store is keyed on its own dependencies**. Its build entry
   is `<profile>-<toolchain>-std<s>-d<d>/`, `<d>` the SHA-256 of what it depends on, directly or
   not (name, version, checksum): the key follows the source checksums of the dependency
