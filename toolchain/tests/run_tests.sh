@@ -79,7 +79,7 @@ pkg_cli() {
         echo "$mode: $(tail -1 "$WORK/pkgcli-$mode.out")"
         grep -q " passed" <(tail -1 "$WORK/pkgcli-$mode.out") || status=1
     done
-    echo "   (expected: koloq-sweep: 72 passed (tests/pkg/programs) in each mode run: $modes)"
+    echo "   (expected: koloq-sweep: 73 passed (tests/pkg/programs) in each mode run: $modes)"
     return $status
 }
 

@@ -1,0 +1,123 @@
+/*
+A `path` dependency of a package taken from git is resolved in its repository, at the
+same commit (koloq spec 5.3 rule 5): a sibling of a monorepo builds, a path inside the
+package too, and both are locked as git sources, the same on every machine; a path that
+leaves the repository is refused.
+*/
+
+program git_path_dependencies
+
+import fs
+import io.file
+import os
+import encoding.toml
+import test
+import pkgkit
+
+/# The `[[package]]` of koloq.lock named `name`, `source` and `version` joined by a space; "" when none. #/
+fn locked(root : string, name : string) -> string {
+    var lock : encoding.toml.TomlValue = encoding.toml.parse(io.file.read_file(root + "/koloq.lock"))
+    if not lock.has("package") {
+        return ""
+    }
+    var packages : encoding.toml.TomlValue = lock.get("package")
+    var i : int32 = 0
+    while i < packages.len() {
+        if packages.at(i).get("name").as_string() == name {
+            return packages.at(i).get("source").as_string() + " " + packages.at(i).get("version").as_string()
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+/#
+A monorepo `base/mono`: `a/` (1.0.0, tagged `a/v1.0.0`) whose `f()` returns its
+dependency `dep`'s `v()` plus 1, that dependency declared by `path = dep_path`; the
+dependency's package written at `dep_dir`, relative to the repository, returning 41.
+@returns  The repository's commit.
+#/
+fn monorepo(base : string, dep_path : string, dep_dir : string) -> string {
+    var mono : string = base + "/mono"
+    fs.mkdir_all(mono)
+    _ = pkgkit.git(mono, ["init", "--quiet", "-b", "main"])
+    pkgkit.write_package(mono + "/a", "a", "1.0.0", "import dep\n\nexport fn f() -> int32 {{\n    return dep.v() + 1\n}}", "[\"kqs\"]", "\n[dependencies]\ndep = {{ path = \"" + dep_path + "\" }}\n")
+    if dep_dir.len() > 0 {
+        pkgkit.write_package(mono + "/" + dep_dir, "dep", "0.4.0", pkgkit.returning(41), "[\"kqs\"]", "")
+    }
+    _ = pkgkit.git(mono, ["add", "."])
+    _ = pkgkit.git(mono, ["commit", "--quiet", "-m", "a and dep"])
+    _ = pkgkit.git(mono, ["tag", "a/v1.0.0"])
+    return pkgkit.git(mono, ["rev-parse", "HEAD"])
+}
+
+/# An application `base/app` taking `a` from the monorepo with `subdir = "a"`, returning `a.f()`. #/
+fn app_of(base : string) -> string {
+    var app : string = base + "/app"
+    pkgkit.app_using(app, "app", "a = {{ git = \"" + pkgkit.file_url(base + "/mono") + "\", tag = \"a/v1.0.0\", subdir = \"a\" }}\n", ["a"], "return a.f()")
+    return app
+}
+
+fn test_a_sibling_of_a_git_package_builds() {
+    var base : string = pkgkit.tmp()
+    var commit : string = monorepo(base, "../b", "b")
+    var app : string = app_of(base)
+    _ = pkgkit.koloq_ok(["run", "-C", app], base + "/home", 42)
+    test.assert_eq<string>(locked(app, "dep"), "git+" + pkgkit.file_url(base + "/mono") + "?rev=" + commit + "&subdir=b&by=path 0.4.0")
+    // The monorepo was cloned once: the sibling is taken from the same clone.
+    var clones : array<string, 0> = []
+    var w : fs.Walker = fs.walk(base + "/home/git")
+    while w.next() {
+        if w.is_dir() and w.relative().ends_with(".git") {
+            clones.append(w.relative())
+        }
+    }
+    test.assert_eq<int32>(clones.len(), 1)
+    fs.remove_dir(base, true)
+}
+
+fn test_a_path_inside_the_git_package_is_locked_the_same_on_every_machine() {
+    var base : string = pkgkit.tmp()
+    var commit : string = monorepo(base, "vendor/v", "a/vendor/v")
+    var app : string = app_of(base)
+    _ = pkgkit.koloq_ok(["run", "-C", app], base + "/home", 42)
+    test.assert_eq<string>(locked(app, "dep"), "git+" + pkgkit.file_url(base + "/mono") + "?rev=" + commit + "&subdir=a/vendor/v&by=path 0.4.0")
+    test.assert_false(io.file.read_file(app + "/koloq.lock").contains("path+"), "no path source in the lock")
+    // Another machine (another home) builds from the same lock, which it does not change.
+    _ = pkgkit.koloq_ok(["build", "-C", app, "--locked"], base + "/other", 0)
+    fs.remove_dir(base, true)
+}
+
+fn test_a_path_that_leaves_the_repository_is_refused() {
+    var base : string = pkgkit.tmp()
+    _ = monorepo(base, "../../outside", "")
+    pkgkit.write_package(base + "/outside", "dep", "0.4.0", pkgkit.returning(41), "[\"kqs\"]", "")
+    var app : string = app_of(base)
+    var r : pkgkit.Run = pkgkit.koloq_ok(["build", "-C", app], base + "/home", 1)
+    var expected : string = "a 1.0.0: path dependency 'dep' = \"../../outside\" leaves the repository " + pkgkit.file_url(base + "/mono") + ": a path in a git package names a directory of its repository"
+    test.assert_true(r.err.contains(expected), r.both())
+    fs.remove_dir(base, true)
+}
+
+fn test_a_sibling_is_vendored_and_builds_offline_from_vendor() {
+    var base : string = pkgkit.tmp()
+    _ = monorepo(base, "../b", "b")
+    var app : string = app_of(base)
+    _ = pkgkit.koloq_ok(["lock", "-C", app], base + "/home", 0)
+    _ = pkgkit.koloq_ok(["vendor", "-C", app], base + "/home", 0)
+    test.assert_true(fs.is_file(app + "/vendor/dep/0.4.0/koloq.toml"), "the sibling vendored")
+    test.assert_true(fs.is_file(app + "/vendor/a/1.0.0/koloq.toml"), "its dependent vendored")
+    // A machine without the repository: everything from vendor/.
+    fs.remove_dir(base + "/mono", true)
+    _ = pkgkit.koloq_ok(["run", "-C", app, "--offline", "--locked"], base + "/fresh", 42)
+    fs.remove_dir(base, true)
+}
+
+fn main() {
+    var runner : test.TestRunner = test.TestRunner()
+    runner.add("test_a_sibling_of_a_git_package_builds", test_a_sibling_of_a_git_package_builds)
+    runner.add("test_a_path_inside_the_git_package_is_locked_the_same_on_every_machine", test_a_path_inside_the_git_package_is_locked_the_same_on_every_machine)
+    runner.add("test_a_path_that_leaves_the_repository_is_refused", test_a_path_that_leaves_the_repository_is_refused)
+    runner.add("test_a_sibling_is_vendored_and_builds_offline_from_vendor", test_a_sibling_is_vendored_and_builds_offline_from_vendor)
+    os.exit(runner.run_and_report())
+}
