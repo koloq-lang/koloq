@@ -482,6 +482,12 @@ proves the node and no user. The others -- `kind`, `package`, `application`, `na
 check them. A rule that trusts them trusts that node. `signer`, `level`, `application`, `user` and
 `user_namespace` are empty in this version.
 
+When the actor that sent it is bound, `self.sender()` is a reference to it, by its `actor_url` and
+the epoch it was bound at, through which the receiver can answer it: `cast<Client>(self.sender())`
+types it, and it is the reference `net.link.remote` gives for the same URL and epoch. Its URL is
+declared too: the reference goes by the link of the node that sent it, and reaches only what that
+node serves.
+
 ```koloq
 val who : struct lang.actor.CallOrigin = lang.actor.call_origin()
 io.println("{who.kind} '{who.actor_url}'")   // prints 2 ''

@@ -171,16 +171,16 @@ int kqvm_actor_mailbox_post_remote(kqvm_scheduler_t* sched, kqvm_actor_t* actor,
                                   uint32_t arg_count, kqvm_actor_msg_kind_t kind, uint64_t link,
                                   uint64_t remote_correlation, uint64_t deadline_ns, struct kqvm_cancel_token* token,
                                   struct kqvm_call_context* ctx, char* chain, char* caller, const uint8_t* call_id,
-                                  char* trace, uint32_t* retry_ms) {
+                                  char* trace, uint64_t sender_id, uint32_t* retry_ms) {
     if (sched == NULL) {
         return kqvm_actor_mailbox_post_remote_unscheduled(actor, method_id, args, arg_count, kind, link,
                                                          remote_correlation, deadline_ns, token, ctx, chain, caller,
-                                                         call_id, trace, retry_ms);
+                                                         call_id, trace, sender_id, retry_ms);
     }
     pal_mutex_lock(sched->mutex);
     int ok = kqvm_actor_mailbox_post_remote_unscheduled(actor, method_id, args, arg_count, kind, link,
                                                        remote_correlation, deadline_ns, token, ctx, chain, caller,
-                                                       call_id, trace, retry_ms);
+                                                       call_id, trace, sender_id, retry_ms);
     if (ok == 1) {
         sched->pending++;
         kqvm_scheduler_enqueue_locked(sched, actor);

@@ -2813,6 +2813,7 @@ L_CAST: {
         if (dd != NULL && dd->kind == KQVM_TDK_CLASS) {
             if (cpu->actor_registry != NULL && kqvm_actor_class_of(cpu->actor_registry, a->v.u, &spawned) &&
                 (spawned == t || kqvm_rtti_is_from(cpu->rtti, spawned, t))) NEXT();
+            if (kqvm_actor_cast_unchecked(cpu, a->v.u)) NEXT();
             {
                 char cast_why[300];
                 kqvm_actor_cast_refusal(cpu, a->v.u, t, cast_why, sizeof cast_why);
