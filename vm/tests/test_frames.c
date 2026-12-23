@@ -418,7 +418,7 @@ int main(void) {
         kqvm_frame_write_ack(&c, 77);
         kqvm_frame_write_not_here(&c, 78, "node-b", 6);
         kqvm_frame_write_cancel(&c, "c-123", 5);
-        kqvm_frame_write_refusal(&c, 79, KQVM_REFUSED_UNKNOWN_METHOD, "add", 3);
+        kqvm_frame_write_refusal(&c, 79, KQVM_REFUSED_UNKNOWN_METHOD, "add", 3, 700);
         kqvm_frame_write_close(&c);
         size_t at = 0;
         uint8_t kinds[5] = {0};
@@ -435,8 +435,15 @@ int main(void) {
             case 0: CHECK(kqvm_frame_read_ack(cb, bl, &f) == KQVM_FRAME_OK && f == 77, "ack"); break;
             case 1: CHECK(kqvm_frame_read_not_here(cb, bl, &f, &s) == KQVM_FRAME_OK && f == 78 && same(s, "node-b"), "not here"); break;
             case 2: CHECK(kqvm_frame_read_cancel(cb, bl, &s) == KQVM_FRAME_OK && same(s, "c-123"), "cancel"); break;
-            case 3: CHECK(kqvm_frame_read_refusal(cb, bl, &f, &reason, &s) == KQVM_FRAME_OK && f == 79 &&
-                          reason == KQVM_REFUSED_UNKNOWN_METHOD && same(s, "add"), "refusal"); break;
+            case 3: {
+                uint64_t retry = 0;
+                CHECK(kqvm_frame_read_refusal(cb, bl, &f, &reason, &s, &retry) == KQVM_FRAME_OK && f == 79 &&
+                          reason == KQVM_REFUSED_UNKNOWN_METHOD && same(s, "add") && retry == 700, "refusal");
+                /* a writer of an earlier version, without the delay: read as none */
+                CHECK(kqvm_frame_read_refusal(cb, bl - 8, &f, &reason, &s, &retry) == KQVM_FRAME_OK && retry == 0,
+                      "refusal without its delay");
+                break;
+            }
             default: CHECK(n == 5 && kinds[i] == KQVM_FRAME_CLOSE, "close"); break;
             }
             at += n;
@@ -444,15 +451,15 @@ int main(void) {
         CHECK(at == c.len, "five control frames, nothing more");
         kqvm_frame_buf_t r;
         kqvm_frame_buf_init(&r);
-        kqvm_frame_write_refusal(&r, 1, 9, "", 0);
+        kqvm_frame_write_refusal(&r, 1, 9, "", 0, 0);
         uint64_t f;
         uint8_t reason;
         kqvm_frame_str_t s;
-        CHECK(kqvm_frame_read_refusal(r.data + 5, r.len - 5, &f, &reason, &s) == KQVM_FRAME_MALFORMED, "a refusal reason 9");
+        CHECK(kqvm_frame_read_refusal(r.data + 5, r.len - 5, &f, &reason, &s, NULL) == KQVM_FRAME_MALFORMED, "a refusal reason 9");
         kqvm_frame_buf_free(&r);
         kqvm_frame_buf_init(&r);
-        kqvm_frame_write_refusal(&r, 2, KQVM_REFUSED_FROZEN_FULL, "full", 4);
-        CHECK(kqvm_frame_read_refusal(r.data + 5, r.len - 5, &f, &reason, &s) == KQVM_FRAME_OK && f == 2 &&
+        kqvm_frame_write_refusal(&r, 2, KQVM_REFUSED_FROZEN_FULL, "full", 4, 0);
+        CHECK(kqvm_frame_read_refusal(r.data + 5, r.len - 5, &f, &reason, &s, NULL) == KQVM_FRAME_OK && f == 2 &&
                   reason == KQVM_REFUSED_FROZEN_FULL && same(s, "full"), "a refusal reason 8: a frozen value finds no room");
         kqvm_frame_buf_free(&r);
         kqvm_frame_buf_free(&c);
