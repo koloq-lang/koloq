@@ -10,11 +10,13 @@ version are refused and must be rebuilt; builds of the same version share their 
 What the next published build brings, gathered here until it is cut.
 
 - **koloq: a dependency built in the store is keyed on its own dependencies**. Its build entry
-  is `<profile>-<toolchain>-std<s>-d<d>/`, `<d>` the SHA-256 of what it depends on (name,
-  version, checksum): when a path dependency's sources change, the packages that depend on it
-  are compiled again instead of being reused and refused by the linker
+  is `<profile>-<toolchain>-std<s>-d<d>/`, `<d>` the SHA-256 of what it depends on, directly or
+  not (name, version, checksum): the key follows the source checksums of the dependency
+  closure, not their API. When a path dependency's sources change, the packages that depend on
+  it are compiled again instead of being reused and refused by the linker
   (`KQL-E004: ... was compiled against another API`). What earlier builds put in the build
-  cache is compiled again once.
+  cache is compiled again once. `koloq gc` removes the flavours built against dependencies no
+  lock has any more, once every project's ref was written by this build.
 - **Under `[mailbox] when_full = "wait"`, an `await` that finds the mailbox full raises
   `MailboxFullException`** past its time limit (its `within`, else `call_wait_timeout`), and its
   message is taken back, as for an `async` and a call without a reply; it raised

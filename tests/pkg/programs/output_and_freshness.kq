@@ -8,6 +8,7 @@ program output_and_freshness
 
 import fs
 import io.file
+import encoding.json
 import os
 import test
 import pkgkit
@@ -178,6 +179,68 @@ fn test_a_store_dependency_is_rebuilt_when_its_path_dependency_api_changes() {
     fs.remove_dir(base, true)
 }
 
+// app -> top -> mid -> shape, all by path: an API change of shape compiles again every package
+// above it, though their own sources did not change.
+fn test_a_three_level_path_graph_is_rebuilt_from_the_changed_package_up() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    val box : string = "export class Box {{\n    var n : int32\n    fn init(n : int32) {{\n        self.n = n\n    }}\n    fn get() -> int32 {{\n        return self.n\n    }}\n}}"
+    pkgkit.write_local_package(base + "/shape", "shape", box, "[\"kqs\"]")
+    pkgkit.write_package(base + "/mid", "mid", "0.1.0", "import shape\n\nexport fn m() -> int32 {{\n    return shape.Box(4).get()\n}}", "[\"kqs\"]", "\n[dependencies]\nshape = {{ path = \"../shape\" }}\n")
+    pkgkit.write_package(base + "/top", "top", "0.1.0", "import mid\n\nexport fn t() -> int32 {{\n    return mid.m()\n}}", "[\"kqs\"]", "\n[dependencies]\nmid = {{ path = \"../mid\" }}\n")
+    var app : string = base + "/app"
+    pkgkit.app_using(app, "app", "top = {{ path = \"../top\" }}\n", ["top"], "return top.t()")
+    _ = pkgkit.koloq_ok(["run", "-C", app], home, 4)
+
+    pkgkit.write(base + "/shape/src/lib.kq", "module shape\n\n" + box.replace("    var n : int32\n", "    var n : int32\n    var spare : int32 = 0\n") + "\n")
+    var r : pkgkit.Run = pkgkit.koloq_ok(["run", "-C", app], home, 4)
+    var calls : array<string, 0> = pkgkit.compiled(r.err)
+    test.assert_true(pkgkit.has(calls, "shape") and pkgkit.has(calls, "mid") and pkgkit.has(calls, "top"), calls.join(","))
+    test.assert_false(r.err.contains("KQL-E004"), r.err)
+    // Nothing changed: nothing compiled.
+    r = pkgkit.koloq_ok(["run", "-C", app], home, 4)
+    test.assert_eq<int32>(pkgkit.compiled(r.err).len(), 0)
+    // `koloq metadata` reads from the lock alone where the build, from its graph, put them.
+    var libs : encoding.json.JsonValue = encoding.json.parse(pkgkit.koloq_ok(["metadata", "-C", app], home, 0).out).get("packages").at(0).get("libs")
+    test.assert_eq<int32>(libs.len(), 3)
+    var i : int32 = 0
+    while i < libs.len() {
+        test.assert_true(fs.is_file(libs.at(i).as_string()), "metadata names " + libs.at(i).as_string())
+        i = i + 1
+    }
+    fs.remove_dir(base, true)
+}
+
+// mid stops depending on extra: top, whose sources did not change, is compiled against another
+// graph, and `koloq gc` then removes the flavour it was built in before.
+fn test_a_removed_dependency_gives_its_dependents_a_new_flavour_and_gc_takes_the_old() {
+    var base : string = pkgkit.tmp()
+    var home : string = base + "/home"
+    pkgkit.write_local_package(base + "/extra", "extra", "export fn e() -> int32 {{\n    return 1\n}}", "[\"kqs\"]")
+    val with_extra : string = "\n[dependencies]\nextra = {{ path = \"../extra\" }}\n"
+    pkgkit.write_package(base + "/mid", "mid", "0.1.0", "export fn m() -> int32 {{\n    return 4\n}}", "[\"kqs\"]", with_extra)
+    pkgkit.write_package(base + "/top", "top", "0.1.0", "import mid\n\nexport fn t() -> int32 {{\n    return mid.m()\n}}", "[\"kqs\"]", "\n[dependencies]\nmid = {{ path = \"../mid\" }}\n")
+    var app : string = base + "/app"
+    pkgkit.app_using(app, "app", "top = {{ path = \"../top\" }}\n", ["top"], "return top.t()")
+    _ = pkgkit.koloq_ok(["run", "-C", app], home, 4)
+    var top_dirs : array<string> = fs.list_dir(home + "/build/top", false)
+    test.assert_eq<int32>(top_dirs.len(), 1)
+    var top_dir : string = home + "/build/top/" + top_dirs[0]
+    test.assert_eq<int32>(fs.list_dir(top_dir, false).len(), 1)
+
+    val manifest : string = base + "/mid/koloq.toml"
+    pkgkit.write(manifest, io.file.read_file(manifest).replace(with_extra, "\n"))
+    var r : pkgkit.Run = pkgkit.koloq_ok(["run", "-C", app], home, 4)
+    test.assert_true(pkgkit.has(pkgkit.compiled(r.err), "top"), r.err)
+    test.assert_eq<int32>(fs.list_dir(top_dir, false).len(), 2)
+
+    _ = pkgkit.koloq_ok(["gc"], home, 0)
+    test.assert_eq<int32>(fs.list_dir(top_dir, false).len(), 1)
+    r = pkgkit.koloq_ok(["run", "-C", app], home, 4)
+    test.assert_eq<int32>(pkgkit.compiled(r.err).len(), 0)
+    fs.remove_dir(base, true)
+}
+
 // A package of a library and a program (spec 6.11, rule 6): the library is all of src/
 // but main.kq, so a change to main.kq alone does not compile it again.
 fn test_a_change_to_main_only_rebuilds_the_program() {
@@ -216,6 +279,8 @@ fn main() {
     runner.add("test_workspace_member_rebuilds_only_when_its_closure_changes", test_workspace_member_rebuilds_only_when_its_closure_changes)
     runner.add("test_workspace_root_package_rebuilds_only_for_its_own_dependencies", test_workspace_root_package_rebuilds_only_for_its_own_dependencies)
     runner.add("test_a_store_dependency_is_rebuilt_when_its_path_dependency_api_changes", test_a_store_dependency_is_rebuilt_when_its_path_dependency_api_changes)
+    runner.add("test_a_three_level_path_graph_is_rebuilt_from_the_changed_package_up", test_a_three_level_path_graph_is_rebuilt_from_the_changed_package_up)
+    runner.add("test_a_removed_dependency_gives_its_dependents_a_new_flavour_and_gc_takes_the_old", test_a_removed_dependency_gives_its_dependents_a_new_flavour_and_gc_takes_the_old)
     runner.add("test_a_change_to_main_only_rebuilds_the_program", test_a_change_to_main_only_rebuilds_the_program)
     os.exit(runner.run_and_report())
 }

@@ -1946,7 +1946,8 @@ fetches nothing from the network (like `lock --check`, it may fill the store fro
 local clones of `~/.koloq/git`).
 
 **`koloq gc [--dry-run]`** removes from the store what no known project's lock uses any
-more: sources, compiled dependencies, built packages (`.kqp`), and the git and index clones
+more: sources, compiled dependencies (and a dependency's builds against dependencies no lock
+has any more), built packages (`.kqp`), and the git and index clones
 they came from, plus the API views koloq-lsp keeps as a cache. "Known" means a project in which koloq wrote a lock on this machine. With
 `--dry-run`, it only reports what it would remove.
 

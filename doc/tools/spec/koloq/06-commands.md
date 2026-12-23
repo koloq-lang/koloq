@@ -1055,18 +1055,21 @@ and the lock the ref records still exists; so does a built package of `kqp/`, it
 and its unpacked content (9.5 rule 5), for a package a lock names by `kqp`. A built
 package a build took from the index (9.5 rule 2) is in no lock: it is collected, its
 libraries staying in the build entry they seeded. A ref whose lock no longer exists is stale:
-it keeps nothing. A git or index clone stays while a ref names its URL; a ref of the
-older format keeps every clone.
+it keeps nothing. In a build entry kept, a flavour (`<profile>-<toolchain>-std<s>[-d<d>]/`,
+5.2) stays while a ref names its package with that `<d>` (none for a package without
+dependency): a flavour compiled against dependencies no lock has any more is collected. A git
+or index clone stays while a ref names its URL; a ref of the older format keeps every clone,
+and a ref written before refs named flavours keeps every flavour.
 
-**Steps.** Removes (with `--dry-run`, only lists): the source and build entries no ref keeps,
-the built packages no ref keeps (`  would remove kqp     <dir>`: the archive beside it
-goes with it), the clones no ref keeps, the API views of koloq-lsp (`tmp/kqlsp-api/<h>/`,
+**Steps.** Removes (with `--dry-run`, only lists): the source and build entries and the
+flavours no ref keeps, the built packages no ref keeps (`  would remove kqp     <dir>`:
+the archive beside it goes with it), the clones no ref keeps, the API views of koloq-lsp (`tmp/kqlsp-api/<h>/`,
 `  would remove view    <dir>`: a cache koloq-lsp writes again when needed, H.2), and the stale
 refs. Prints one line per item, then `Would remove <n> store entries, <k> project(s) still
 referenced (dry run: nothing removed)` with `--dry-run`, else `Removed …`; `<n>` counts the source, build
-and built-package entries. The rest of `tmp/` is not collected. Status 0.
+(flavours included) and built-package entries. The rest of `tmp/` is not collected. Status 0.
 
-**Tested by** `T/gc_clones`, `NT/gc_test.kq`.
+**Tested by** `T/gc_clones`, `NT/gc_test.kq`, `T/output_and_freshness`.
 
 ## 6.19 `koloq env` and `koloq env doctor`
 
