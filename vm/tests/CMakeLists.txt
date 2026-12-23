@@ -58,13 +58,6 @@ add_executable(test_frozen test_frozen.c)
 target_link_libraries(test_frozen PRIVATE kqvm_core)
 add_test(NAME frozen COMMAND test_frozen)
 
-# Keep assert() live for every test target, whatever the build type.
-#
-# These tests drive the VM from INSIDE the assertion -- the files here
-# open with `assert(kqvm_mem_init(&mem, 16384, 4096));` and
-# `assert(kqvm_rtti_init(&rtti, 16));`. A build that defines NDEBUG therefore
-# deletes the SETUP, not just the check: the test then runs against an
-# uninitialised kqvm_mem_t and takes SIGBUS before printing its first line.
 # The frame-register VM's tests: the bin/test_vm_* of `make test`, each against the
 # core its Makefile variant is built with.
 function(kqvm_vm_test name source core)
@@ -130,6 +123,14 @@ if(WIN32)
   add_test(NAME confine_win32 COMMAND test_confine_win32)
 endif()
 
+# Keep assert() live for every test target, whatever the build type.
+#
+# These tests drive the VM from INSIDE the assertion -- the files here
+# open with `assert(kqvm_mem_init(&mem, 16384, 4096));` and
+# `assert(kqvm_rtti_init(&rtti, 16));`. A build that defines NDEBUG therefore
+# deletes the SETUP, not just the check: the test then runs against an
+# uninitialised kqvm_mem_t and takes SIGBUS before printing its first line.
+#
 # `-DCMAKE_BUILD_TYPE=Release` defines NDEBUG, so every test binary this file
 # produces crashed on contact -- undetected until 2026-09-24, because cmake
 # was unavailable in the environment where this file was written and kept in
