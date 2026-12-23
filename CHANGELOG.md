@@ -9,6 +9,9 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **An actor's hooks see the sender of their message**: in `onBeforeMessage`, `onAfterMessage`,
+  `onError` and `onFailure`, `self.sender()` is the sender the handler sees, where it was `nil`.
+  A message from another node still has a `nil` sender; `lang.actor.call_origin()` names its node.
 - **`koloq doc` names no directory of the machine that built it**: each symbol's source is written
   relative to its package (`Source: src/lib.kq:7`), in the HTML and Markdown pages, where it was
   the absolute path; the same sources documented from two directories give the same bytes.

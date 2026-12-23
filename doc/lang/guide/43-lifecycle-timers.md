@@ -77,6 +77,12 @@ them may `await`, and the actor then waits with that message as it would in its 
 The next message starts only once `onAfterMessage` ended, and the caller of an `await` gets
 its reply after it.
 
+In each of these hooks, `self.sender()` is the sender of the message it serves, the one its
+handler sees: a hook can log who called, or refuse a caller before the handler runs. It is
+`nil` for a message no actor sent, and for a message from another node: there,
+`lang.actor.call_origin()` names the node it came from and, when the actor that sent it is
+bound, its URL ([88.8](88-lang.actor.md#888-who-a-message-comes-from)).
+
 `onFailure` runs for every message that fails -- an exception its handler does not catch,
 or a fault of the VM -- after `onError` and before the supervisor decides
 ([44.1](44-supervision-pools.md#when-a-message-handler-fails)). `method` names the message
@@ -133,7 +139,7 @@ catches it -- a way to refuse to wait, for instance once the actor is shutting d
 ```koloq no-check
 self()         -> Worker   // this actor's own reference, of its own class
 self.self()    -> Worker   // the same, written through `self`
-self.sender()  -> Actor    // the sender of the current message: nil when no actor sent it (a timer)
+self.sender()  -> Actor    // the sender of the current message: nil when no actor of this node sent it (a timer)
 self.stop()                // graceful self-stop
 ```
 
