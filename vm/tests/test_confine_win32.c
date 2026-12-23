@@ -684,6 +684,29 @@ int main(void) {
         RemoveDirectoryW(ro3);
     }
     {
+        /* granted, renamed, removed, a new directory made at its name: the old grant cannot be
+         * found, the launch is refused; --revoke of the name forgets it, and the launch goes */
+        wchar_t gone[MAX_PATH], gone_old[MAX_PATH], in_gone[MAX_PATH], in_gone_old[MAX_PATH];
+        swprintf(gone, MAX_PATH, L"%ls\\gone", g_dir);
+        swprintf(gone_old, MAX_PATH, L"%ls\\gone-old", g_dir);
+        swprintf(in_gone, MAX_PATH, L"%ls\\f.txt", gone);
+        swprintf(in_gone_old, MAX_PATH, L"%ls\\f.txt", gone_old);
+        CreateDirectoryW(gone, NULL);
+        write_text(in_gone, "gone\n");
+        const wchar_t* a[] = {L"--read", gone, L"--", g_probe, L"read", in_gone, NULL};
+        CHECK(confine0(a) == 0, "reading gone: %s", g_err);
+        CHECK(MoveFileW(gone, gone_old) && DeleteFileW(in_gone_old) && RemoveDirectoryW(gone_old), "renaming then removing gone");
+        CreateDirectoryW(gone, NULL);
+        write_text(in_gone, "new\n");
+        expect_refusal(a, "cannot be found", "a grant made for a directory that cannot be found");
+        const wchar_t* b[] = {L"--revoke", gone, NULL};
+        CHECK(confine0(b) == 0 && strstr(g_out, "cannot be found") != NULL, "--revoke of the name: %s %s", g_out, g_err);
+        CHECK(confine0(a) == 0, "the launch after --revoke forgot the grant: %s", g_err);
+        CHECK(confine0(b) == 0 && strstr(g_out, "revoked") != NULL, "--revoke of the new gone: %s %s", g_out, g_err);
+        DeleteFileW(in_gone);
+        RemoveDirectoryW(gone);
+    }
+    {
         /* granted, renamed, a new directory made at its name, then --revoke of that name: the
          * renamed one loses its grant too */
         wchar_t data[MAX_PATH], data_old[MAX_PATH], in_data[MAX_PATH], in_data_old[MAX_PATH];
@@ -761,7 +784,8 @@ int main(void) {
             const wchar_t* a[] = {L"--read", roots[i], L"--", g_probe, L"sleep", L"0", NULL};
             char what[96];
             snprintf(what, sizeof what, "--read of the root %ls", roots[i]);
-            expect_refusal(a, "a drive's root", what);
+            expect_refusal(a, "KQVM-E405", what);
+            CHECK(strstr(g_err, "a drive's root") != NULL, "%s: not refused as a drive's root: %s", what, g_err);
         }
     }
     /* the ACEs of a launch on --temp, removed at its end; those of a launch killed while kqvm

@@ -165,7 +165,20 @@ tree, and `granted` once it has: a launch stopped halfway (killed, the machine s
 grant that fails inside the tree, leaves a grant the next launch makes again, the root's ACE
 notwithstanding; `--check` says `stopped halfway`. The directory is held open while it is
 granted, shared for reading and writing but not for deleting: it cannot be renamed or removed,
-nor its parents renamed, until its ACE is set, and its id is read again after. `--revoke` always takes the
+nor its parents renamed, until its ACE is set. Once held, its final path is read again and
+must be the one resolved, and its id is read again after the ACE is set.
+
+What these guards leave:
+
+- the record is put in place by a rename (`MoveFileExW`), which fails while another launch
+  reads it: two launches reading the same directory at the same moment may see one refused
+  (`KQVM-E403`, cannot record its grant), and run again;
+- a final path longer than the system takes is refused as a directory that cannot be opened
+  (`KQVM-E403`), not as a path too long (`KQVM-E405`), which only a capability's name
+  reaches;
+- `--revoke` resolves a path, then revokes by that path: a directory renamed in between loses
+  nothing, and the one that took its path loses an ACE of that capability, which is removal
+  only. `--revoke` always takes the
 ACE back from the whole tree, even from a root that no longer has it, and removes the record
 only then: a revocation stopped halfway is finished by the next one. A directory renamed or
 moved on its volume keeps its ACE, granted under its old name: `--check` lists the kept grants
@@ -175,7 +188,11 @@ the old grant back from the directory that moved; `--revoke <its old name>` with
 directory there takes it back from the one that moved too. Revoking before renaming does the
 same at less cost. A directory is found again by its id only on a local NTFS or ReFS volume:
 one on a share, or moved to another volume, is not found, and the grant it took with it stays
-until `--revoke` of its new name. *(test_confine_win32: a revocation resumed; a grant stopped
+until `--revoke` of its new name. When a record names another directory than the one at its
+path and that directory cannot be found -- removed, or out of reach of its id -- whether it
+still holds the grant cannot be told: a launch reading that path is refused (`KQVM-E403`),
+and `--revoke <path>` forgets the record, saying so; a directory removed then made again at
+the same name needs that `--revoke` once. *(test_confine_win32: a revocation resumed; a grant stopped
 halfway, made again; a directory renamed, `--check`, then `--revoke`; a new directory at the
 old name, launched once, and revoked by that name)*
 

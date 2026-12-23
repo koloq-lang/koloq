@@ -293,9 +293,21 @@ static void plain_form(wchar_t* p) {
     }
 }
 
-/* `p` (the system's form) as a user is shown it: a drive's path without its "\\?\". */
+/* `p` (the system's form) as a user writes it: "C:\dir", "\\server\share\dir". Four buffers in
+ * turn, so that one message may show a few. */
 static const wchar_t* shown(const wchar_t* p) {
-    return wcsncmp(p, L"\\\\?\\", 4) == 0 && p[4] != L'\0' && p[5] == L':' ? p + 4 : p;
+    if (wcsncmp(p, L"\\\\?\\", 4) == 0 && p[4] != L'\0' && p[5] == L':') {
+        return p + 4;
+    }
+    if (wcsncmp(p, L"\\\\?\\UNC\\", 8) == 0) {
+        static wchar_t buf[4][CMD_MAX];
+        static int next = 0;
+        wchar_t* out = buf[next];
+        next = (next + 1) % 4;
+        swprintf(out, CMD_MAX, L"\\\\%ls", p + 8);
+        return out;
+    }
+    return p;
 }
 
 /* `p` (the system's form), its last backslashes taken off but a drive's own. */
@@ -443,6 +455,14 @@ static HANDLE hold_directory(const wchar_t* path, dir_id_t* id) {
         return INVALID_HANDLE_VALUE;
     }
     return h;
+}
+
+/* Whether the directory held as `h` is still the one at `path`: its final path the same. */
+static int held_at(HANDLE h, const wchar_t* path) {
+    wchar_t* now = final_of(h);
+    int same = now != NULL && _wcsicmp(now, path) == 0;
+    free(now);
+    return same;
 }
 
 /* Where the directory `id`, once at `was`, is now: its final path in `out`, 0 when it is gone.
@@ -614,6 +634,10 @@ static void grant(FILE* record, const wchar_t* path, DWORD mask, const char* why
     HANDLE hold = hold_directory(path, &id);
     if (hold == INVALID_HANDLE_VALUE) {
         refuse(403, "%s %ls: the directory cannot be held while it is granted (Windows error %lu)", why, shown(path), GetLastError());
+    }
+    if (!held_at(hold, path)) {
+        CloseHandle(hold);
+        refuse(403, "%s %ls: another directory took its path before it was held", why, shown(path));
     }
     DWORD r = set_ace(path, g_sid, mask, GRANT_ACCESS);
     g_granted[g_granted_count++] = (wchar_t*)path; /* undone on any way out, even half made */
@@ -829,6 +853,10 @@ static void grant_kept(const wchar_t* path, const char* why) {
     if (hold == INVALID_HANDLE_VALUE) {
         refuse(403, "%s %ls: the directory cannot be held while it is granted (Windows error %lu)", why, shown(path), GetLastError());
     }
+    if (!held_at(hold, path)) {
+        CloseHandle(hold);
+        refuse(403, "%s %ls: another directory took its path before it was held", why, shown(path));
+    }
     if (!kept_file(cap, file, MAX_PATH)) {
         CloseHandle(hold);
         refuse(403, "%s %ls: no record of its kept grant can be named", why, shown(path));
@@ -852,6 +880,15 @@ static void grant_kept(const wchar_t* path, const char* why) {
             }
             fprintf(stderr, "kqvm-confine: %ls: the grant kept for this path is taken back from %ls, renamed or moved since\n",
                     shown(path), shown(now));
+        } else {
+            /* removed, or out of reach of its id (a share, another volume): whether it still
+             * holds the grant cannot be told, and its record is not written over */
+            CloseHandle(hold);
+            refuse(403,
+                   "%s %ls: its kept grant was made for another directory at this path, which cannot be found (removed, or "
+                   "moved where its id is not opened: a share, another volume); if it still exists, `kqvm-confine --revoke` "
+                   "of where it is takes the grant back; then `kqvm-confine --revoke %ls` forgets that grant",
+                   why, shown(path), shown(path));
         }
     }
     if (!write_kept(file, L"granting", path, &id)) {
@@ -868,7 +905,9 @@ static void grant_kept(const wchar_t* path, const char* why) {
         }
         CloseHandle(hold);
         if (inside) {
-            refuse(403, "%s %ls: the grant stopped inside its tree (Windows error %lu); the next launch makes it again",
+            refuse(403,
+                   "%s %ls: Windows failed after the directory itself had the ACE (Windows error %lu): its tree may have it "
+                   "in part; the record says \"granting\", and the next launch makes the grant again",
                    why, shown(path), (unsigned long)r);
         }
         refuse(403, "%s %ls: the container cannot be given access (Windows error %lu)", why, shown(path), (unsigned long)r);
@@ -966,7 +1005,10 @@ static int revoke_all(const confine_options_t* o) {
                 revoke_one(now, cap);
                 printf("kqvm-confine: %ls: revoked, from %ls where it went\n", shown(sys), shown(now));
             } else {
-                printf("kqvm-confine: %ls: no longer there: its kept grant forgotten\n", shown(sys));
+                printf("kqvm-confine: %ls: no longer there, and the directory granted there cannot be found (removed, or "
+                       "moved to a share or another volume): its record forgotten; if that directory still exists, its ACE "
+                       "stays until `--revoke` of where it is\n",
+                       shown(sys));
             }
             (void)DeleteFileW(file);
             LocalFree(cap);
@@ -988,7 +1030,10 @@ static int revoke_all(const confine_options_t* o) {
                 printf("kqvm-confine: %ls: revoked from %ls, the directory granted at this path, moved since\n", shown(dir),
                        shown(now));
             } else {
-                printf("kqvm-confine: %ls: the directory granted at this path is gone: its grant forgotten\n", shown(dir));
+                printf("kqvm-confine: %ls: the directory granted at this path cannot be found (removed, or moved to a share "
+                       "or another volume): its record forgotten; if it still exists, its ACE stays until `--revoke` of where "
+                       "it is\n",
+                       shown(dir));
             }
         }
         int had = (recorded && !elsewhere) || has_ace(dir, cap, 0) == 1;
