@@ -190,7 +190,11 @@ int kqvm_link_queued(uint64_t link, size_t* bytes, size_t* frames);
 /* CLOSE written on the control lane, then both connections shut: the link is lost, KQVM_LINK_CLOSED. */
 void kqvm_link_close(uint64_t link);
 
-/* Every link closed and its threads joined: at the end of the process. */
+/* Every link closed and its threads joined, at the end of the process: no watcher (kqvm_link_watch)
+ * and no handler (kqvm_link_set_frame_handler, kqvm_link_set_lost_handler) is called once it
+ * returned, and no link opens any more (kqvm_link_open refuses, "the process is ending"). The
+ * threads of a link call them: it is called while what they reach -- the actors, their registry and
+ * their schedulers -- is still there. A second call does nothing more. */
 void kqvm_link_shutdown(void);
 
 /* What the links of this process did since it started (lang.vm.metrics): the MESSAGEs and REPLYs

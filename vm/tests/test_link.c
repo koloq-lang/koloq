@@ -657,6 +657,34 @@ static void test_liveness(void) {
     kqvm_link_set_heartbeat(0, 0);
 }
 
+/* The shutdown: a link still open is closed and its watcher is not told, then or when its peer
+ * closes; no link opens after it. Run last: the links stay shut down. */
+static void test_shutdown(void) {
+    printf("the shutdown tells nobody, and no link opens after it\n");
+    pairs_t p;
+    uint64_t h = open_link(&p);
+    kqvm_link_shutdown();
+    CHECK(!kqvm_link_is_open(h), "closed by the shutdown");
+    CHECK(kqvm_link_status(h) == KQVM_LINK_CLOSED, "status closed");
+    pairs_close_peer(&p);
+    pal_mutex_lock(g_mutex);
+    int lost = g_lost_count, frames = g_frames;
+    pal_mutex_unlock(g_mutex);
+    CHECK(lost == 0, "the watcher is not told: %d", lost);
+    CHECK(frames == 0, "no frame is given: %d", frames);
+
+    pairs_open(&p);
+    peer_t q;
+    peer_init(&q, &p, "node-b");
+    int status = -1;
+    char reason[KQVM_LINK_REASON_MAX];
+    uint64_t again = open_with(&q, "node-b", &status, reason, sizeof reason);
+    CHECK(again == 0, "no link opens after the shutdown");
+    CHECK(strcmp(reason, "the process is ending") == 0, "why: '%s'", reason);
+    pairs_close_peer(&p);
+    kqvm_link_shutdown();   /* a second one does nothing more */
+}
+
 int main(void) {
     pal_runtime_init();   /* SIGPIPE ignored, as in kqvm: a write to a closed peer fails */
     pal_net_init();
@@ -670,7 +698,7 @@ int main(void) {
     test_coming_in();
     test_going_out();
     test_liveness();
-    kqvm_link_shutdown();
+    test_shutdown();
     if (failures == 0) {
         printf("PASS\n");
         return 0;
