@@ -12,6 +12,10 @@ What the next published build brings, gathered here until it is cut.
 - **`kqvm-confine` on Windows creates `kqvm` in its job**: a `kqvm-confine` killed between
   `kqvm`'s creation and its entry in the job left `kqvm` suspended, in no job, for good. Born in
   the job, `kqvm` ends with it. Spec kqvm-confine §4.
+- **`scheduleAt` instants already past fire in their own order**: two timers whose instants are
+  past when armed fire the oldest first, where they fired in the order they were armed. An
+  instant a few milliseconds ahead when computed, past by the time the actor arms it, no longer
+  comes before an older one.
 - **`kqvm-confine` on Windows keeps the grant of a directory it reads**, and
   `kqvm-confine --revoke <dir>` takes it back. A `--read` directory and `kqvm`'s are read through a
   capability of the directory's own, granted once by an ACE and kept, rather than an ACE for each
