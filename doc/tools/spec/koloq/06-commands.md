@@ -810,7 +810,10 @@ the `PATH`).
    not.
 3. Each package is documented into `<target>/doc/<name>/`, with its `doc/` directory as
    extra pages; `--private` includes non-exported declarations. In HTML, the packages
-   link to one another.
+   link to one another. Each symbol's source is written relative to its package's
+   directory (`src/lib.kq:7`, koloq-doc `--source-root`): the documentation names no
+   directory of the machine that built it, and the same sources give the same bytes
+   wherever they are.
 4. Writes an index, `<target>/doc/index.html` or `index.md`, listing the packages,
    members and dependencies; a package without documented symbols is listed without a
    link. Under a package whose actor descriptors need services or external dependencies
@@ -818,7 +821,7 @@ the `PATH`).
    external ext:pgsql` (each list sorted, a part absent when empty).
 5. Prints one line per package on stderr, and the index's path on stdout. Status 0.
 
-**Tested by** `T/doc` (`test_the_index_shows_what_a_package_needs`, its needs).
+**Tested by** `T/doc` (`test_the_index_shows_what_a_package_needs`, its needs; `test_the_documentation_names_no_build_directory`, rule 3's paths).
 
 ## 6.15 `koloq release`
 
