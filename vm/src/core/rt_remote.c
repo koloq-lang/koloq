@@ -1644,6 +1644,8 @@ static void on_message(uint64_t link, const uint8_t* body, size_t len) {
      * cancelled call runs as a call cancelled here: its handling sees it at its next await */
     const char* unready = NULL;   /* why the message is refused before it is posted, NULL: it is not */
     uint8_t reason = KQVM_REFUSED_UNREADABLE;
+    /* defensive past the frame's reader, which refuses a text past 256 bytes already: an empty key
+     * is the one it lets through */
     for (uint8_t i = 0; i < m->value_count && unready == NULL; i++) {
         if (m->keys[i].len == 0 || m->keys[i].len > KQVM_CALL_CONTEXT_BYTES || m->values[i].len > KQVM_CALL_CONTEXT_BYTES) {
             unready = "a value of the call context cannot be read";
