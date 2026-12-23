@@ -451,7 +451,7 @@ static void refuse_too_large(kqvm_link_t* l, uint64_t number) {
     static const char text[] = "the message is larger than this node reads";
     kqvm_frame_buf_t b;
     kqvm_frame_buf_init(&b);
-    kqvm_frame_write_refusal(&b, number, KQVM_REFUSED_TOO_LARGE, text, sizeof text - 1);
+    kqvm_frame_write_refusal(&b, number, KQVM_REFUSED_TOO_LARGE, text, sizeof text - 1, 0);
     if (!b.failed) (void)kqvm_link_send(l->handle, b.data, b.len);
     kqvm_frame_buf_free(&b);
 }

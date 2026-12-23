@@ -457,11 +457,13 @@ void kqvm_frame_write_cancel(kqvm_frame_buf_t* b, const char* call_id, size_t ca
     frame_end(b, at);
 }
 
-void kqvm_frame_write_refusal(kqvm_frame_buf_t* b, uint64_t frame, uint8_t reason, const char* text, size_t text_len) {
+void kqvm_frame_write_refusal(kqvm_frame_buf_t* b, uint64_t frame, uint8_t reason, const char* text, size_t text_len,
+                              uint64_t retry_after_ms) {
     size_t at = frame_begin(b, KQVM_FRAME_REFUSAL);
     put_le(b, frame, 8);
     put_u8(b, reason);
     put_str(b, text, text_len);
+    put_le(b, retry_after_ms, 8);
     frame_end(b, at);
 }
 
@@ -495,10 +497,14 @@ kqvm_frame_status_t kqvm_frame_read_cancel(const uint8_t* body, size_t body_len,
 }
 
 kqvm_frame_status_t kqvm_frame_read_refusal(const uint8_t* body, size_t body_len, uint64_t* frame, uint8_t* reason,
-                                          kqvm_frame_str_t* text) {
+                                          kqvm_frame_str_t* text, uint64_t* retry_after_ms) {
     rd_t r = {body, body_len, 0};
     *frame = get_le(&r, 8);
     *reason = (uint8_t)get_le(&r, 1);
     *text = get_str(&r);
+    /* the delay advised, a minor version's addition: 0 from a writer of an earlier one */
+    uint64_t retry = 0;
+    if (!r.bad && r.left >= 8) retry = get_le(&r, 8);
+    if (retry_after_ms != NULL) *retry_after_ms = retry;
     return r.bad || *reason < KQVM_REFUSED_RIGHT || *reason > KQVM_REFUSED_FROZEN_FULL ? KQVM_FRAME_MALFORMED : KQVM_FRAME_OK;
 }
