@@ -3,6 +3,7 @@
 /* The call context and its cancellation token (call_context.h). */
 #include "kqvm/call_context.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "kqvm/pal.h"
@@ -179,4 +180,123 @@ kqvm_call_context_t* kqvm_call_context_with(const kqvm_call_context_t* ctx, cons
     c->values[i].value = val;
     c->values[i].value_len = (uint16_t)value_len;
     return c;
+}
+
+/* ---- The call id and the trace of a message ---------------------------------------------------- */
+
+static const char kqvm_hex_digits[] = "0123456789abcdef";
+
+static int kqvm_hex_value(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;   /* an upper-case digit too: the forms are lower case */
+}
+
+/* 1 when `s` holds `n` lowercase hexadecimal digits, not all zeros when `nonzero`. */
+static int kqvm_hex_run(const char* s, size_t n, int nonzero) {
+    int any = 0;
+    for (size_t i = 0; i < n; i++) {
+        int v = kqvm_hex_value(s[i]);
+        if (v < 0) return 0;
+        any |= v;
+    }
+    return !nonzero || any != 0;
+}
+
+static void kqvm_hex_write(const uint8_t* bytes, size_t n, char* out) {
+    for (size_t i = 0; i < n; i++) {
+        out[2 * i] = kqvm_hex_digits[bytes[i] >> 4];
+        out[2 * i + 1] = kqvm_hex_digits[bytes[i] & 0x0Fu];
+    }
+}
+
+int kqvm_call_id_draw(uint8_t id[KQVM_CALL_ID_BYTES]) {
+    return pal_random_bytes(id, KQVM_CALL_ID_BYTES) ? 1 : 0;
+}
+
+void kqvm_call_id_hex(const uint8_t id[KQVM_CALL_ID_BYTES], char out[KQVM_CALL_ID_HEX + 1]) {
+    kqvm_hex_write(id, KQVM_CALL_ID_BYTES, out);
+    out[KQVM_CALL_ID_HEX] = '\0';
+}
+
+int kqvm_call_id_parse(const char* s, size_t len, uint8_t id[KQVM_CALL_ID_BYTES]) {
+    if (s == NULL || len != KQVM_CALL_ID_HEX || !kqvm_hex_run(s, len, 0)) return 0;
+    for (size_t i = 0; i < KQVM_CALL_ID_BYTES; i++) {
+        id[i] = (uint8_t)((kqvm_hex_value(s[2 * i]) << 4) | kqvm_hex_value(s[2 * i + 1]));
+    }
+    return 1;
+}
+
+int kqvm_traceparent_valid(const char* s, size_t len) {
+    /* 00-<32>-<16>-<2>: version, trace id, parent id, flags */
+    return s != NULL && len == KQVM_TRACEPARENT_LEN && s[0] == '0' && s[1] == '0' && s[2] == '-' &&
+           kqvm_hex_run(s + 3, 32, 1) && s[35] == '-' && kqvm_hex_run(s + 36, 16, 1) && s[52] == '-' &&
+           kqvm_hex_run(s + 53, 2, 0);
+}
+
+char* kqvm_trace_make(const char* traceparent, size_t traceparent_len, const char* tracestate, size_t tracestate_len) {
+    if (!kqvm_traceparent_valid(traceparent, traceparent_len)) return NULL;
+    int keep = tracestate != NULL && tracestate_len <= KQVM_TRACESTATE_MAX;
+    for (size_t i = 0; keep && i < tracestate_len; i++) {
+        unsigned char c = (unsigned char)tracestate[i];
+        if (c < 0x20u || c > 0x7Eu) keep = 0;
+    }
+    size_t state_len = keep ? tracestate_len : 0;
+    char* trace = (char*)malloc(KQVM_TRACEPARENT_LEN + 1u + state_len + 1u);
+    if (trace == NULL) return NULL;
+    memcpy(trace, traceparent, KQVM_TRACEPARENT_LEN);
+    trace[KQVM_TRACEPARENT_LEN] = '\n';
+    if (state_len > 0) memcpy(trace + KQVM_TRACEPARENT_LEN + 1u, tracestate, state_len);
+    trace[KQVM_TRACEPARENT_LEN + 1u + state_len] = '\0';
+    return trace;
+}
+
+/* A span's parent id needs to be unique, not secret: each thread draws it from its own generator
+ * (splitmix64), seeded once from the system's secure one -- a call id still comes from that one,
+ * at each call. */
+#if defined(_MSC_VER)
+#define KQVM_SPAN_THREAD_LOCAL __declspec(thread)
+#else
+#define KQVM_SPAN_THREAD_LOCAL __thread
+#endif
+static KQVM_SPAN_THREAD_LOCAL uint64_t kqvm_span_state;
+static KQVM_SPAN_THREAD_LOCAL uint8_t kqvm_span_seeded;
+
+static int kqvm_span_draw(uint8_t span[8]) {
+    if (!kqvm_span_seeded) {
+        if (!pal_random_bytes(&kqvm_span_state, sizeof kqvm_span_state)) return 0;
+        kqvm_span_seeded = 1;
+    }
+    uint64_t z;
+    do {
+        kqvm_span_state += 0x9E3779B97F4A7C15u;
+        z = kqvm_span_state;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBu;
+        z ^= z >> 31;
+    } while (z == 0);
+    for (int i = 0; i < 8; i++) span[i] = (uint8_t)(z >> (8 * i));
+    return 1;
+}
+
+char* kqvm_trace_child(const char* trace) {
+    if (trace == NULL) return NULL;
+    uint8_t span[8];
+    if (!kqvm_span_draw(span)) return NULL;
+    size_t len = strlen(trace);
+    char* child = (char*)malloc(len + 1u);
+    if (child == NULL) return NULL;
+    memcpy(child, trace, len + 1u);
+    kqvm_hex_write(span, sizeof span, child + 36);   /* the parent id, between the trace id and the flags */
+    return child;
+}
+
+const char* kqvm_trace_state(const char* trace, size_t* tracestate_len) {
+    if (trace == NULL) {
+        *tracestate_len = 0;
+        return "";
+    }
+    const char* state = trace + KQVM_TRACEPARENT_LEN + 1u;
+    *tracestate_len = strlen(state);
+    return state;
 }

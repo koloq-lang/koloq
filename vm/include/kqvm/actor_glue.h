@@ -75,6 +75,15 @@ extern kqvm_vm_actor_hooks_t kqvm_actor_vm_hooks;
 void kqvm_vm_actor_setup_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor, const kqvm_actor_message_t* msg);
 /* Runs the actor's VM until the message returns to the sentinel, yields or faults. */
 void kqvm_vm_actor_run(kqvm_actor_t* actor);
+/* Lays hook `target` out above the handler's frame the message set up, `args` (values of
+ * this heap) after `self`: a callinfo entry whose return is the message sentinel, so the
+ * hook returns as a message does and leaves the handler's frame as it found it. 0 when the
+ * hook is not found or its frame does not fit. */
+int kqvm_vm_actor_push_hook(kqvm_actor_t* actor, uint64_t target, const kqvm_val_t* args, uint32_t n);
+/* Whether the message already ended as it was laid out (an argument refused): no handler runs. */
+int kqvm_vm_actor_handler_done(const kqvm_actor_t* actor);
+/* After a hook pushed above it returned: the handler runs from its first word, unless `done`. */
+void kqvm_vm_actor_enter_handler(kqvm_actor_t* actor, int done);
 /* The reply of the message that just returned (kqvm_val_none when it has none). */
 kqvm_val_t kqvm_vm_actor_reply(kqvm_actor_t* actor);
 /* After a wait completed: copies the opened reply in `actor->cpu.r[dest]` into
@@ -169,5 +178,8 @@ int kqvm_actor_throw_uncrossable(struct kqvm_cpu* cpu, uint8_t opcode);
 /* "wait": the message of `token` taken back out of the target's overflow queue, its sender no
  * longer waiting -- 1, or 0 when it already entered the mailbox. */
 int kqvm_actor_withdraw_queued(struct kqvm_actor_registry* reg, uint64_t target_id, uint64_t token);
+/* "wait": the message of an `await` whose reply is `correlation`, still waiting for room in
+ * `target_id`'s mailbox, taken back -- 1, or 0 when it entered the mailbox (or no such actor). */
+int kqvm_actor_withdraw_queued_call(struct kqvm_actor_registry* reg, uint64_t target_id, uint64_t correlation);
 
 #endif /* KQVM_ACTOR_GLUE_H */

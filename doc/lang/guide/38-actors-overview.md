@@ -84,7 +84,8 @@ compile-time rules enforced by `kqc`:
 
 > **Execution model.** Actors run in one process, on its worker threads. Actor references
 > are *opaque handles*, never raw pointers, so the same syntax reaches an actor of another
-> process: in a node started with `kqvm --host --node NAME`, `net.link` holds the links to
+> process: in a node started with `kqvm --host --node NAME`, or a program that called
+> `net.link.participate`, `net.link` holds the links to
 > the other nodes, and a reference typed by a contract (`remote<I>`) sends its messages
 > there, with the three call forms unchanged
 > ([chapter 141](141-net.link.md#1413-actors-by-their-identity)). The full runtime

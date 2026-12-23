@@ -84,6 +84,7 @@ max_delay        = "30s"
 [mailbox]
 limit     = 1000                   # optional: no bound when absent — see below
 when_full = "reject"               # reject (default), wait, drop-oldest
+expired   = "run"                  # run (default), drop -- see below
 ```
 
 ### Restart policy
@@ -186,7 +187,7 @@ mailbox full meets:
 | `when_full` | An `await` or an `async` call | A call without a reply | For |
 |---|---|---|---|
 | `"reject"` (default) | throws `MailboxFullException` when it is made: the message was not handled | dropped and counted | the general case: the caller knows at once |
-| `"wait"` | waits for room, then goes on; past its time limit (`[actor].call_wait_timeout`, else `runtime.toml`'s), `MailboxFullException` and the message is taken back | the same | slowing a producer down to its consumer's pace |
+| `"wait"` | waits for room, then goes on; past its time limit (an `await`'s `within`, else `[actor].call_wait_timeout`, else `runtime.toml`'s), `MailboxFullException` and the message is taken back | the same | slowing a producer down to its consumer's pace |
 | `"drop-oldest"` | accepted: the oldest waiting message of a method is dropped, and its own `await` or `async` caller receives `MailboxFullException` | accepted the same way; a dropped one is lost silently | measures, states that replace each other: only the latest counts |
 
 A timer that fires into a full mailbox is dropped and counted. Under `"wait"`, an actor
@@ -197,6 +198,34 @@ a deadlock, refused with `ActorDeadlockException`, as a cycle of `await` is
 `await`. `MailboxFullException` extends `ActorException`: a handler of the latter catches
 it too. `lang.actor.info_of(a).mailbox_size()` and `.dropped()` give the messages waiting
 and those dropped so far ([chapter 88](88-lang.actor.md)).
+
+A call from another node ([chapter 141](141-net.link.md)) that finds the mailbox full is
+refused as it arrives, whatever `when_full` says: the node does not hold the link to wait for
+room, and `"drop-oldest"` never drops a message of another node (when only such messages wait,
+a new local one is dropped and counted instead). Its caller's
+`MailboxFullException` then says how long to wait before calling again, in `retry_after_ms`:
+the mean time the actor took to handle a message times the messages waiting, from 100 ms to
+30 s (1 s while it handled none). A `MailboxFullException` raised on the caller's own node has
+`retry_after_ms` 0. The messages of another node count under the bound as the others do.
+
+### A call past its deadline
+
+An `await ... within` gives the call its deadline (`lang.actor.remaining_ms()` counts it down
+in the callee), and so does the deadline of a chain of callers. When the call's message only
+begins once its deadline has passed -- behind a slow message, in a busy mailbox -- its caller
+has given up already: its `await` raised `ActorTimeoutException`. `[mailbox].expired` says what
+becomes of the message:
+
+| `expired` | The message | For |
+|---|---|---|
+| `"run"` (default) | runs, with no time left: `remaining_ms()` is `0`, and its own `await`s end at once | a handling whose effect must happen once it was asked for |
+| `"drop"` | does not run, and is counted in `lang.actor.info_of(a).expired()` | a handling worth nothing late: a quote, a lookup, a refresh |
+
+A call without a reply has no deadline: it always runs. A call whose deadline was given by its
+chain of callers is dropped under either value, as a call from another node past its deadline
+is, and a future that still waits for it -- the one a reply call (`replyto`) receives --
+fails with `ActorTimeoutException` (`call expired before it began`). No `onError` runs and
+supervision does not see it, as for a message a full mailbox drops.
 
 ```koloq no-check
 // needs runtime/ingest.actor: [mailbox] limit = 100, when_full = "reject"

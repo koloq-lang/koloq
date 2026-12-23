@@ -98,6 +98,7 @@ export class ActorInfo {
     fn pool() -> string              // owning pool name ("actors": the default pool)
     fn mailbox_size() -> int32       // messages waiting, those waiting for room included
     fn dropped() -> int64            // messages dropped because the mailbox was full
+    fn expired() -> int64            // calls dropped because their deadline passed before they began
     fn mailbox_limit() -> int32      // the mailbox's bound, 0 when it has none
     fn waiting_for_room() -> int32   // senders blocked by a full mailbox under "block"
     fn last_served() -> int64        // when it last began a message, ms since the epoch (0: never)
@@ -123,7 +124,8 @@ program turns actors over. A message sent to a stopped actor still fails with an
 ([chapter 44](44-supervision-pools.md#a-bounded-mailbox)): the messages waiting when the
 snapshot was taken, and those dropped since the actor was spawned — calls without a reply
 refused, the oldest replaced under `"drop-oldest"`, timer firings. Both are 0 for an actor
-whose mailbox has no bound.
+whose mailbox has no bound. `expired()` counts the calls dropped because their deadline passed
+before they began ([chapter 44](44-supervision-pools.md#a-call-past-its-deadline)).
 
 `mailbox_limit()` is the bound itself, and `waiting_for_room()` the senders a full mailbox
 holds back under `"block"`: a count that grows while the actor falls behind. `last_served()`
@@ -360,7 +362,8 @@ class CancelledException extends ActorException           // in root
 A message carries a **call context**: a few values -- a request id, a user, a trace -- that
 travel with the messages it sends, from actor to actor, without being passed as arguments.
 `context_set` sets one for the messages the current one sends from then on; the actors they
-reach read it with `context_get`, and carry it on to the messages they send in turn. The
+reach read it with `context_get`, and carry it on to the messages they send in turn -- to an
+actor of another node too ([chapter 141](141-net.link.md)), with its cancellation. The
 context holds 8 values at most, each key and each value of 256 bytes at most, and takes no
 empty key nor empty value: `""` is what `context_get` gets for a key it does not have, so
 `context_has` and the default of `context_get` tell an absent key apart. A value refused
@@ -440,6 +443,99 @@ lang.actor.refuse_arrivals(noisy, db, 5000) // noisy may not call db for 5 s
 
 The four functions are of the class `process` of a mask ([88.5](#885-limited-actors)): a
 limited actor cannot change the node's policy (`CapabilityException`).
+
+## 88.8 Who a Message Comes From
+
+```koloq no-check
+lang.actor.call_origin() -> struct lang.actor.CallOrigin
+struct lang.actor.CallOrigin {
+    kind : int32            // 1 actor, 2 program, 3 client, 4 operator, 5 runtime
+    package : string        // the package of the code that sent it
+    application : string    // its application, "<namespace>/<application>"
+    signer : string         // the signer of that package
+    level : string          // its level of trust
+    namespace : string      // the namespace of the sender
+    node : string           // the node it left from
+    actor_url : string      // the URL of the actor that sent it, when bound to one
+    principal : string      // the user a link proved
+    user : string           // the end user it acts for
+    user_namespace : string // that user's namespace
+}
+```
+
+`call_origin()` says who the current message comes from, as the runtime established it: the code of
+the program does not write it. A message the program sends from its main code comes from the program
+(`2`); one an actor sends, from that actor (`1`), with its URL when it is bound to one
+([`net.link.bind`](141-net.link.md#1413-actors-by-their-identity)); a timer's firing, the news of a
+watch, `init` and `onStart` come from the runtime (`5`). In `onBeforeMessage` and
+`onAfterMessage`, it is the caller of the message they run around; outside any message, the
+program. Its `package` and `namespace` are what the program gave once with
+[`net.link.identity`](141-net.link.md#1415-a-participant), empty before; its `node` is the node's
+or the participant's identity.
+
+A call from another node keeps the caller its node wrote. Two of its fields are **proven** by the
+link: `node`, which must be the link's peer, and `principal`, the user the link proved, never what
+the other node wrote -- on a link between two programs of one machine, the user of the system the
+other runs as (its number on POSIX, its SID on Windows); under TLS, empty, since the certificate
+proves the node and no user. The others -- `kind`, `package`, `application`, `namespace`,
+`actor_url` -- are what the other node **declares**: its runtime writes them, but this node cannot
+check them. A rule that trusts them trusts that node. `signer`, `level`, `application`, `user` and
+`user_namespace` are empty in this version.
+
+When the actor that sent it is bound, `self.sender()` is a reference to it, by its `actor_url` and
+the epoch it was bound at, through which the receiver can answer it: `cast<Client>(self.sender())`
+types it, and it is the reference `net.link.remote` gives for the same URL and epoch. Its URL is
+declared too: the reference goes by the link of the node that sent it, and reaches only what that
+node serves.
+
+```koloq
+val who : struct lang.actor.CallOrigin = lang.actor.call_origin()
+io.println("{who.kind} '{who.actor_url}'")   // prints 2 ''
+```
+
+## 88.9 The Call Id and the Trace of a Message
+
+```koloq no-check
+lang.actor.message_id() -> string
+lang.actor.trace_id() -> string
+lang.actor.trace_begin(traceparent : string, tracestate : string) -> bool
+```
+
+`message_id()` is the **call id** of the current message: 128 bits written as 32 lowercase
+hexadecimal digits, which no other call shares. Every call has one, a call without a reply too; a
+call from another node keeps the one its sender drew, even when it was sent again after the actor
+moved, and a call is never given the id of the message it was sent from. A handling that has an
+effect outside the program -- a payment, a mail -- keys it on the call id and the caller together
+(`call_origin()`), so that a call sent twice has its effect once: the call id alone is what the
+caller says, and two callers may give the same. In `onBeforeMessage` and `onAfterMessage`, it is
+the id of the message they run around. It is `""` outside a message, for a signal and for a
+lifecycle message (`init`, `onStart`, `onStop`, `onRestart`).
+
+`trace_id()` is the trace the current message belongs to, as W3C Trace Context names it: the 32
+digits of its trace id, `""` outside any trace. The runtime never begins a trace. The program's main
+code takes one with `trace_begin` -- the trace an entry receives from its client, for instance --
+and every call it sends from then on carries it, under a span of its own, and so do the calls those
+make, in the program and over links to other nodes. A timer's firing and a signal carry none.
+`trace_begin` returns `false` in an actor -- a handling never sets the trace of what it sends --
+and for a `traceparent` that is not of the form `00-<32 hex>-<16 hex>-<2 hex>`, in lower case and
+with neither id all zeros; the trace held before stays then.
+
+```koloq
+io.println("'{lang.actor.message_id()}' '{lang.actor.trace_id()}'")   // prints '' ''
+val taken : bool = lang.actor.trace_begin("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "")
+io.println("{taken} {lang.actor.trace_id()}")   // prints true 4bf92f3577b34da6a3ce929d0e0e4736
+```
+
+An `await ... within` also gives its callee a **deadline**: `remaining_ms()` there counts down from
+the limit, or from what is left of the caller's own deadline when that ends sooner -- a nested call's
+deadline only shortens. A plain `await` passes on the caller's deadline alone, and a call without a
+reply none; `within 0` gives a deadline of 1 ms. A message whose caller stopped waiting
+before it began still runs (41.5), with no time left: `remaining_ms()` is `0`, and its own `await`s
+end at once.
+
+An image in progress of an actor (the image format's section 7) does not hold the call id or the
+trace of the message the actor was parked in: an actor made again from it finishes that message
+under a new call id, drawn when first read, and outside any trace.
 
 ---
 

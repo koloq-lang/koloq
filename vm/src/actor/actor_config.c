@@ -253,6 +253,8 @@ static void kqvm_supervision_toml_parse(const uint8_t* data, size_t size, kqvm_s
                 } else {
                     cfg->when_full = KQVM_MAILBOX_REJECT;
                 }
+            } else if (kqvm_toml_slice_eq(key, key_len, "expired") && is_string) {
+                cfg->expired_drop = kqvm_toml_slice_eq(str_val, str_val_len, "drop") ? 1 : 0;
             }
         } else if (section == KQVM_TOML_SECTION_STREAM) {
             /* Checked when the file was indexed (kqvm_runtime_dir_read). */
@@ -524,6 +526,7 @@ static const kqvm_desc_key_t g_desc_keys[] = {
     {"mailbox", "limit", KQVM_DESC_INT, 1, {NULL}, "an integer from 1 to 2147483647"},
     {"mailbox", "when_full", KQVM_DESC_CHOICE, 0, {"reject", "wait", "drop-oldest"},
      "\"reject\", \"wait\" or \"drop-oldest\""},
+    {"mailbox", "expired", KQVM_DESC_CHOICE, 0, {"run", "drop"}, "\"run\" or \"drop\""},
     {"stream", "credits", KQVM_DESC_INT, 1, {NULL}, "an integer from 1 to 2147483647"},
     {"stream", "when_full", KQVM_DESC_CHOICE, 0, {"wait", "drop-oldest"}, "\"wait\" or \"drop-oldest\""},
 };
@@ -953,6 +956,9 @@ typedef struct {
 
 static struct {
     uint32_t call_wait_timeout_ms;
+    uint32_t remote_timeout_ms;          /* [runtime].remote_timeout; 0: not given */
+    uint32_t heartbeat_ms;               /* [membership].heartbeat; 0: not given */
+    uint32_t retired_after_ms;           /* [membership].retired_after; 0: not given */
     int call_timeouts_disabled;
     kqvm_runtime_pool_t pools[KQVM_RUNTIME_MAX_POOLS];
     size_t pool_count;
@@ -1003,7 +1009,7 @@ static int kqvm_runtime_positive_int(const char* s, size_t len, uint32_t* out) {
 
 static char* kqvm_runtime_config_parse(const char* path, const uint8_t* data, size_t size) {
     /* The section being read: none yet, [runtime], or one pool (its index). */
-    enum { SECTION_NONE, SECTION_RUNTIME, SECTION_POOL } section = SECTION_NONE;
+    enum { SECTION_NONE, SECTION_RUNTIME, SECTION_POOL, SECTION_MEMBERSHIP } section = SECTION_NONE;
     size_t pool = 0;
     char section_name[KQVM_RUNTIME_MAX_POOL_NAME + 32] = "";
     size_t i = 0, number = 0;
@@ -1035,6 +1041,8 @@ static char* kqvm_runtime_config_parse(const char* path, const uint8_t* data, si
             size_t prefix_len = sizeof(pools_prefix) - 1;
             if (kqvm_toml_slice_eq(name, name_len, "runtime")) {
                 section = SECTION_RUNTIME;
+            } else if (kqvm_toml_slice_eq(name, name_len, "membership")) {
+                section = SECTION_MEMBERSHIP;
             } else if (name_len > prefix_len && memcmp(name, pools_prefix, prefix_len) == 0 &&
                        kqvm_runtime_is_bare_key(name + prefix_len, name_len - prefix_len)) {
                 const char* pool_name = name + prefix_len;
@@ -1093,6 +1101,23 @@ static char* kqvm_runtime_config_parse(const char* path, const uint8_t* data, si
             } else {
                 msg = kqvm_runtime_line_error(path, number, "%s must be " KQVM_DESC_SPAN_TEXT("1ms") ": %s", key_text, text);
             }
+        } else if (section == SECTION_RUNTIME && kqvm_toml_slice_eq(key, key_len, "remote_timeout")) {
+            if (kqvm_config_span_ms(val, val_len, 1, &value)) {
+                g_runtime_config.remote_timeout_ms = value;
+            } else {
+                msg = kqvm_runtime_line_error(path, number, "%s must be " KQVM_DESC_SPAN_TEXT("1ms") ": %s", key_text, text);
+            }
+        } else if (section == SECTION_MEMBERSHIP && (kqvm_toml_slice_eq(key, key_len, "heartbeat") ||
+                                                  kqvm_toml_slice_eq(key, key_len, "retired_after"))) {
+            if (kqvm_config_span_ms(val, val_len, 1, &value)) {
+                if (key_len == 9) {
+                    g_runtime_config.heartbeat_ms = value;
+                } else {
+                    g_runtime_config.retired_after_ms = value;
+                }
+            } else {
+                msg = kqvm_runtime_line_error(path, number, "%s must be " KQVM_DESC_SPAN_TEXT("1ms") ": %s", key_text, text);
+            }
         } else if (section == SECTION_RUNTIME && kqvm_toml_slice_eq(key, key_len, "call_wait_timeout_ms")) {
             msg = kqvm_runtime_line_error(path, number, "%s " KQVM_DESC_RENAMED_TEXT("call_wait_timeout", "30s") ": %s",
                                          key_text, text);
@@ -1115,6 +1140,11 @@ static char* kqvm_runtime_config_parse(const char* path, const uint8_t* data, si
         if (msg != NULL) {
             return msg;
         }
+    }
+    if (g_runtime_config.heartbeat_ms != 0 && g_runtime_config.retired_after_ms != 0 &&
+        g_runtime_config.retired_after_ms <= g_runtime_config.heartbeat_ms) {
+        /* a link would be lost between two heartbeats; one key alone moves the other's default */
+        return kqvm_runtime_dir_format("%s: [membership] retired_after must be longer than heartbeat", path, NULL, NULL);
     }
     return NULL;
 }
@@ -1178,6 +1208,45 @@ uint32_t kqvm_runtime_config_call_wait_timeout_ms(uint32_t callee_ms) {
         return 0;
     }
     return callee_ms != 0 ? callee_ms : g_runtime_config.call_wait_timeout_ms;
+}
+
+/* `kqvm --remote-timeout`, kept apart from g_runtime_config, which a load resets; 0: not given */
+static uint32_t g_remote_timeout_option_ms;
+
+void kqvm_runtime_config_set_remote_timeout_ms(uint32_t ms) {
+    g_remote_timeout_option_ms = ms;
+}
+
+uint32_t kqvm_runtime_config_remote_timeout_ms(void) {
+    if (g_runtime_config.call_timeouts_disabled) {
+        return 0;
+    }
+    if (g_remote_timeout_option_ms != 0) {
+        return g_remote_timeout_option_ms;
+    }
+    return g_runtime_config.remote_timeout_ms != 0 ? g_runtime_config.remote_timeout_ms : KQVM_REMOTE_TIMEOUT_DEFAULT_MS;
+}
+
+uint32_t kqvm_runtime_config_heartbeat_ms(void) {
+    uint32_t given = g_runtime_config.heartbeat_ms, retired = g_runtime_config.retired_after_ms;
+    if (given != 0) {
+        return given;
+    }
+    if (retired != 0 && retired / 2u < KQVM_MEMBERSHIP_HEARTBEAT_DEFAULT_MS) {
+        return retired / 2u != 0 ? retired / 2u : 1u;   /* two heartbeats at least before a peer is silent */
+    }
+    return KQVM_MEMBERSHIP_HEARTBEAT_DEFAULT_MS;
+}
+
+uint32_t kqvm_runtime_config_retired_after_ms(void) {
+    uint32_t given = g_runtime_config.retired_after_ms, beat = g_runtime_config.heartbeat_ms;
+    if (given != 0) {
+        return given;
+    }
+    if (beat > KQVM_MEMBERSHIP_RETIRED_AFTER_DEFAULT_MS / 2u) {
+        return beat <= 0x3FFFFFFFu ? beat * 2u : 0x7FFFFFFFu;
+    }
+    return KQVM_MEMBERSHIP_RETIRED_AFTER_DEFAULT_MS;
 }
 
 void kqvm_runtime_config_disable_call_timeouts(void) {
@@ -1278,6 +1347,7 @@ kqvm_supervision_config_t* kqvm_actor_registry_resolve_supervision_config(kqvm_a
             cfg->heap_size = 0;
             cfg->stack_size = 0;
             cfg->when_full = KQVM_MAILBOX_REJECT;
+            cfg->expired_drop = 0;
             cfg->stream_credits = 0;
             cfg->stream_drop_oldest = 0;
             kqvm_supervision_toml_parse(data, size, cfg, &actor_name, &actor_name_len);
@@ -1446,6 +1516,9 @@ void kqvm_runtime_print_keys(FILE* out) {
     /* runtime.toml, as kqvm_runtime_config_parse reads it */
     fprintf(out, "runtime-config runtime.call_wait_timeout span min=1ms max=2147483647ms\n");
     fprintf(out, "runtime-config runtime.call_wait_timeout_ms renamed call_wait_timeout\n");
+    fprintf(out, "runtime-config runtime.remote_timeout span min=1ms max=2147483647ms\n");
+    fprintf(out, "runtime-config membership.heartbeat span min=1ms max=2147483647ms\n");
+    fprintf(out, "runtime-config membership.retired_after span min=1ms max=2147483647ms above=heartbeat\n");
     fprintf(out, "runtime-config runtime.pools.* pools max=%d name=[A-Za-z0-9_-]{1,%d}\n", KQVM_RUNTIME_MAX_POOLS,
             KQVM_RUNTIME_MAX_POOL_NAME);
     fprintf(out, "runtime-config runtime.pools.*.threads int min=1 max=2147483647\n");

@@ -32,6 +32,12 @@ KQ_TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"   # toolchain/te
 KQ_TOOLCHAIN_DIR="$(cd "$KQ_TESTS_DIR/.." && pwd)"                     # toolchain
 KQ_REPO_ROOT="$(cd "$KQ_TOOLCHAIN_DIR/.." && pwd)"
 KQ_CACHE="${KOLOQ_TEST_CACHE:-${TMPDIR:-/tmp}/koloq-test-cache}"
+# Git's automatic maintenance off for every git the tests run: since Git 2.47 a commit or a
+# fetch starts it detached, and it creates and removes its lock in the repository while a
+# test may already be removing the fixture's directory, which then fails now and then.
+KQ_GIT_N="${GIT_CONFIG_COUNT:-0}"
+export "GIT_CONFIG_KEY_$KQ_GIT_N=maintenance.auto" "GIT_CONFIG_VALUE_$KQ_GIT_N=false"
+export GIT_CONFIG_COUNT=$((KQ_GIT_N + 1))
 # The C VM of the tree first on PATH: the tools' launchers look for kqvm beside them,
 # then on PATH, where another `kqvm` may come first. A
 # link beside the launchers (`ln -s`) is a copy without `.exe` nor the VM's DLLs under

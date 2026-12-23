@@ -377,6 +377,19 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    does not override them costs nothing per message. An `onBeforeMessage` that raises
    fails the message as its handler would have (the handler does not run, `onError`
    and `onAfterMessage(method, false)` do); an `onAfterMessage` that raises is ignored.
+   **A hook is part of its message** (11.3 rule 2): `onBeforeMessage`, `onAfterMessage`,
+   `onError` and `onFailure` run inside the message they serve, and an `await` in one of
+   them waits as the handler's would -- the actor stays busy with that message, the next
+   one waits in its mailbox, and the caller of an `await` gets its reply once
+   `onAfterMessage` ended. *(tested by
+   `regression/actors__a_hook_that_awaits_is_part_of_its_message`,
+   `regression/actors__a_hook_that_awaits_fails_or_raises`,
+   `regression/actors__a_hook_that_awaits_and_a_stop`)*
+
+   **A hook sees its message's sender**: in `onBeforeMessage`, `onAfterMessage`, `onError`
+   and `onFailure`, `self.sender()` is the sender the handler sees (rule 2), `nil` for a
+   message no actor sent, the actor of another node that sent it for a message from there.
+   *(tested by `modules/net.link/sender_in_hooks`)*
 
    **`onFailure`** runs for a message that fails -- an exception its handler does not
    catch, or a fault of the VM -- after `onError` and before the supervision decides
@@ -401,6 +414,18 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    and the timer operations of rule 5. Calling one on another reference is a
    compile-time error. *(tested by `core/actor_builtins`,
    `vmlang/286_actor_self_reference`, `vmlang/375_nil_actor_reference`)*
+
+   **The sender of a message from another node** is a reference to the actor that sent it
+   when that actor is bound to an identity (`net.link.bind`): the reference by that identity
+   and the epoch it was bound at, made when the message arrives, which goes by the link the
+   message came by. It is the reference `net.link.remote` gives for the same identity and
+   epoch (`==` is true), and it behaves as any reference to an actor of another node: typed by
+   `cast` (11.9 rule 1), a call through it goes by the link open to that node, a call without
+   a reply is dropped and counted when there is none, and an `await` raises
+   `ActorUnreachableException`. A message sent from another node's program, or by an actor
+   bound to no identity, has a `nil` sender. The identity is the one the other node wrote;
+   the link proves only the node (`lang.actor.call_origin().node`): a sender never names an
+   actor of this node. *(tested by `modules/net.link/remote_sender`)*
 3. **Stopping.** `self.stop()` lets the running handler finish and deliver its reply;
    then the actor's timers are cancelled, the messages waiting in its mailbox are
    dropped (a sender waiting for one gets `ActorStoppedException`, an `ActorException`),
@@ -423,11 +448,12 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    actor can run it. `self.scheduleAt(name, atMs)` arms a single timer at the instant
    `atMs`, milliseconds since 1970-01-01 00:00:00 UTC: the instant becomes a delay when the
    timer is armed, so a later change of the wall clock does not move it, and an instant
-   already past fires at once. Its name is a string literal too. The instant of a text
+   already past fires at once; timers due together fire in the order of their instants,
+   whatever order they were armed in. Its name is a string literal too. The instant of a text
    comes from `datetime.instant` (`"tomorrow 09:00 Europe/Paris"`), the next instant of a
    calendar event from `datetime.CalendarEvent.next_after`; a recurring event is armed
    again in `onTimer` (`self.scheduleAt("report", event.next_after(now))`), the VM keeps no
-   calendar. *(tested by `vmlang/386_timers_int64_and_at`)*
+   calendar. *(tested by `vmlang/386_timers_int64_and_at`, `vmlang/401_timers_at_past_in_instant_order`)*
 6. **Stopping from outside.** `lang.actor.stop(a)` stops the actor `a` from any code
    that holds its reference, `main` included, and returns `false` when `a` is already
    stopped or already asked to stop, else `true`. It does not wait for the running
@@ -496,7 +522,7 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    that runs under a deadline inherited from its chain of callers (a call from another node)
    waits no longer than it: the shorter of the two limits ends every wait, and the exception
    says so (`inherited()`, `origin()`, `chain()`; the guide, 48). Without either, an `await` waits
-   without limit. `all_responses` and `first_response` given a timeout raise
+   without limit, but for an actor of another node (rule 6). `all_responses` and `first_response` given a timeout raise
    `ActorTimeoutException` too when it passes. *(tested by
    `vm/runtime_without_a_limit_a_call_waits`, `vmlang/122_actor_await_timeout`,
    `vmlang/381_actor_typed_exceptions`)*
@@ -521,13 +547,18 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    `await` of a future the one `runtime.toml` gives, and each waits without limit only
    when none is given. Past it, the `await` raises
    `ActorTimeoutException` (`call timed out after 500 ms (its own limit); chain: ...`): a call's late reply is dropped;
-   a future stays valid, and a later `await` of it gives its value. `0` takes only a reply
+   a future stays valid, and a later `await` of it gives its value. The limit is the callee's
+   deadline too (`lang.actor.remaining_ms()`), or what is left of the caller's own when that ends
+   sooner. A call whose message begins past it still runs, with no time left -- unless the
+   called class's descriptor says `[mailbox] expired = "drop"`: it does not run then, and is
+   counted (`ActorInfo.expired()`). A call whose deadline its chain of callers gave is dropped
+   under either, and a future still waiting for it fails with `ActorTimeoutException`. `0` takes only a reply
    already there. A negative constant is `KQC-E335`; a negative value raises
    `ActorException` (`within: a negative time limit`). `within` after an `async` that is not a reply call (its
    future is bounded where it is awaited; a reply call: rule 5), after `all_responses` or `first_response` (they
    take their own time limit), or with a value that is not an integer is `KQC-E335`.
    `within` is a reserved word (1.3). *(tested by `vmlang/385_actor_within`,
-   `vm/runtime_within`, `regression/lc6_within__after_async`,
+   `vm/runtime_within`, `vm/mailbox_expired`, `lang.actor/message_id`, `regression/lc6_within__after_async`,
    `regression/lc6_within__after_all_responses`,
    `regression/lc6_within__a_limit_that_is_not_an_integer`,
    `regression/lc6_within__a_negative_limit`, `regression/lc6_within__a_reserved_word`)*
@@ -536,6 +567,24 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    (`call timed out after <ms> ms`), and the reply that comes later is dropped; the message
    already sent still runs. The limit is checked as in rule 4 (a negative value raises
    `ActorException` when the call is made). *(tested by `regression/lc12_replyto__within_expires`)*
+6. **An `await` of an actor of another node is never without a limit.** In a node (`kqvm --host
+   --node`), an `await` whose call or future goes to an actor of another node (a reference of
+   `net.link`, guide 141), and that neither `within` (rule 4), nor a `call_wait_timeout` (rule
+   2), nor the deadline of its chain bounds, ends at the remote default: `kqvm --remote-timeout`,
+   else `[runtime].remote_timeout`, else 30 seconds; a duration of at least 1 ms, never 0 nor
+   without limit. Past it, the `await` raises `ActorTimeoutException` (`call timed out after
+   30000 ms (the remote default); chain: ...`), and the late reply is dropped. A handling that
+   runs under a deadline inherited from its chain of callers takes no default: that deadline
+   bounds its waits, longer than the default or shorter (rule 2). The default is the delay
+   its message carries: the actor called on the other node handles it under that deadline, and
+   a wait of its own that the deadline ends raises `ActorTimeoutException` with
+   `inherited()` true (`call timed out after <n> ms: a deadline inherited from <caller> (within
+   30000 ms); chain: ...`). `all_responses` and `first_response` without a time limit take no
+   default: their wait has no limit, futures of another node's actors included. Under the
+   debugger no limit applies. When the link to that node is lost, a call waiting for its reply
+   through it raises `ActorUnreachableException` at once: whether it was handled is not known,
+   and it is not sent again; the reference stays valid, and its next call goes by the link open
+   then to the same node. *(tested by `modules/net.link/reconnect`)*
 
 ## 11.9 Actor references
 
@@ -546,7 +595,11 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    when the actor's class implements `I`, as `lang.actor.find<I>` checks it (rule 6), and
    raises `TypeCastException` otherwise; a value of a class that implements `I` converts to
    `I` without a cast. The exception's message names the actor's class and `C` or `I`.
-   *(tested by `vmlang/293_actor_type_tests`, `regression/actor_values__cast_to_an_actor_interface`)*
+   A reference to an actor of another node, whose class this node does not know, is cast to
+   any actor class or interface unchecked: its node refuses a method the actor does not have
+   when it is called, as for a reference `net.link.remote` made.
+   *(tested by `vmlang/293_actor_type_tests`, `regression/actor_values__cast_to_an_actor_interface`,
+   `modules/net.link/remote_sender`)*
 2. An actor reference may itself be sent in a message without `mov` or `clone`: it
    carries no mutable state.
 3. Two actor classes may name each other in the types of their handlers. *(tested by
@@ -629,6 +682,17 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
 6. The bound and the policy never change what a program computes when the mailbox is
    never full. *(ten thousand actors with a bounded mailbox, spawned, called and stopped:
    `vm/actor_ten_thousand`)*
+7. A call from another node (`net.link`, guide 141) that finds the mailbox full is refused as it
+   arrives, whatever `when_full` says: its node never waits for room, and `"drop-oldest"` never
+   drops a message of another node: when every message waiting came from another node, the new
+   one is dropped and counted in their place, so that the mailbox never goes past its bound. A
+   call that waits for its reply raises `MailboxFullException` on the caller's node, whose
+   `retry_after_ms` advises how long to wait before calling again: the mean time the actor took to handle a message times the messages waiting, from 100 to 30000 ms,
+   1000 ms while it handled none. A message sent without waiting is dropped and counted, and
+   nothing comes back. The messages of another node the mailbox holds count under the bound as
+   the others do. A `MailboxFullException` raised on the node itself has `retry_after_ms` 0.
+   *(tested by `net.link/mailbox_full_remote`, `net.link/mailbox_full_bound`,
+   `net.link/mailbox_full_oldest`)*
 
 ## 11.12 Watching an actor
 
@@ -638,11 +702,11 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    `ActorStoppedException` (11.6), and a failure its supervision does not restart (11.7) --
    `w.gone(event)` is called with a `lang.actor.Gone`: `actor` is `t`, `mark` the mark,
    `reason` `STOPPED` or `FAILED` (`lang.actor.GoneReason`), `detail` empty. A restart by the
-   supervision is not a going. `GoneReason` has three more values, which Koloq never gives
-   and a system that manages actors outside the process gives, with its own `detail`:
-   `DESTROYED` (the actor will never exist again), `DETACHED` (it left the system that made it
-   reachable), `LOST` (the place it ran on disappeared, with no takeover). A program that reads
-   a reason provides for them, or has a default branch. *(tested by `vmlang/382_actor_watch`,
+   supervision is not a going. `GoneReason` has three more values: `LOST` (the place it ran on
+   disappeared, with no takeover), which Koloq gives for an actor of another node (rule 6), and
+   `DESTROYED` (the actor will never exist again) and `DETACHED` (it left the system that made it
+   reachable), which the control plane of Actor Mesh gives, each with its own `detail`. A
+   program that reads a reason provides for them, or has a default branch. *(tested by `vmlang/382_actor_watch`,
    `vm/actor_watch_failed`; the values by `vm/remote_actor_exceptions`)*
 2. **Once, surely.** `gone` arrives once per watch, after every message `t` sent `w`, and
    whatever the bound of `w`'s mailbox (11.11): it is never refused nor dropped for room. In
@@ -660,6 +724,16 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
 5. A watcher's class may be in a library, static or dynamic. *(tested by
    `regression/lc6_watch__a_watcher_of_a_static_library`,
    `regression/lc6_watch__a_watcher_of_a_dynamic_library`)*
+6. **An actor of another node** (a reference `net.link.remote` made) is watched on this node.
+   A link cut alone tells nothing: the reference stays valid (11.8). The watch is told `LOST`
+   when the actor's node is **declared lost** -- by `net.link.declare_lost(node, cause)`, or
+   when its link was lost and no link to it opened again within `[membership] retired_after`
+   (30 s by default, runtime-config.md section 3.2); `detail` is "node '<node>' lost: <cause>".
+   A watch made after its node was declared lost is told at once, through any reference to the
+   same identity at the same epoch. Koloq alone tells neither `STOPPED` nor `FAILED` for an
+   actor of another node: its node knows it is gone and does not say so to the watching node,
+   where a call through the reference raises the exception that node gives. *(tested by `net.link/node_lost`; the
+   heartbeat and a silent peer by `test_link`)*
 
 ## 11.13 Signals
 

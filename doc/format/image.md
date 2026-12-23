@@ -183,9 +183,10 @@ of a message. A caller's kind out of 1 to 5, a context with more than 8 values, 
 `cancelled`, or a key or value longer than 256 bytes is refused (reason 2). A message whose
 deadline has passed when it is read is dropped, as one already expired when it arrived.
 
-The VM holds no caller, deadline, call id or trace of a message yet: it writes the caller by
+The image holds no caller, deadline, call id or trace of a message yet: it writes the caller by
 the message's sender -- the program, another actor, or the runtime for a message without one --
-with every text empty, and those other fields empty or 0. It writes the message's call context
+with every text empty, and those other fields empty or 0. A caller a call from another node came
+with (frames.md) is not written: the message read again has its sender's. It writes the message's call context
 (kqvm.md section 11): its values, and `cancelled` when its call was cancelled; read again, a
 message keeps them, and a call a future waits for in this process can still be cancelled. It notes the first
 arrival of every message: a timer's firing, its deadline; any other, when it was made, on the
@@ -224,7 +225,8 @@ owes         u8      1 when its message owes its caller a reply, then:
 An actor reference a frame holds untyped is written by the shape of its actor's class (`24`),
 then the reference. The capture refuses, naming it, what an image in progress does not hold: a
 wait on several replies (`awaitAll`, `awaitAny`), a wait on a future, a wait inside a `finally`,
-and a frame that holds an address inside an object or a `future`.
+a wait inside a lifecycle hook (`onBeforeMessage`, `onAfterMessage`, `onError`), and a frame that
+holds an address inside an object or a `future`.
 
 `__image_stack_report()` writes the stack record of its caller -- each frame of the actor, or of
 the program, with every value the frame holds at that point, as the collector reads them: each

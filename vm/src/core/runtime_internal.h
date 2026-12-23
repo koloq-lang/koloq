@@ -47,6 +47,10 @@ int kqvm_cast_value(kqvm_cpu_t* cpu, kqvm_val_t src, kqvm_type_id_t dst_type, kq
 /* Why the actor `actor_id` is refused as `target` by a cast, into `out`: its class and the class
  * or actor interface it is not -- the TypeCastException's message. */
 void kqvm_actor_cast_refusal(kqvm_cpu_t* cpu, uint64_t actor_id, kqvm_type_id_t target, char* out, size_t cap);
+/* Whether a cast takes the actor `actor_id` as any actor class or interface unchecked: a proxy, an
+ * actor of another node whose class this node does not know -- its node refuses a method it does
+ * not have when it is called, as for a reference by identity (net.link.remote). */
+int kqvm_actor_cast_unchecked(kqvm_cpu_t* cpu, uint64_t actor_id);
 int kqvm_composites_structurally_equal(kqvm_cpu_t* cpu, const kqvm_type_desc_t* ad, const kqvm_type_desc_t* bd, uint64_t a_addr, uint64_t b_addr, int depth);
 size_t kqvm_cpu_stack_push_composite_aware(kqvm_cpu_t* cpu, size_t sp, kqvm_val_t v);
 size_t kqvm_cpu_stack_reserve_composite_aware(kqvm_cpu_t* cpu, size_t sp, kqvm_type_id_t reserved_type);
@@ -112,12 +116,24 @@ static inline int kqvm_desc_is_variant(const kqvm_type_desc_t* d) {
 }
 
 void kqvm_actor_finish_stop(kqvm_actor_registry_t* reg, kqvm_actor_t* actor);
-void kqvm_actor_invoke_on_error(kqvm_actor_registry_t* reg, kqvm_actor_t* actor);
-void kqvm_actor_invoke_on_failure(kqvm_actor_registry_t* reg, kqvm_actor_t* actor);
+/* What a message does once a hook of its own that waited ends (kqvm_actor_t.hook_wait): its
+ * handler (onBeforeMessage), or the rest of its end (kqvm_actor_t.msg_end). */
+#define KQVM_HOOK_STEP_HANDLER 1u
+#define KQVM_HOOK_STEP_END 2u
+/* Each of the following returns 1 when its hook waits: the message waits with it. */
+int kqvm_actor_invoke_on_error(kqvm_actor_registry_t* reg, kqvm_actor_t* actor);
+int kqvm_actor_invoke_on_failure(kqvm_actor_registry_t* reg, kqvm_actor_t* actor);
+/* Ends the hook of the in-flight message that ran or waited, the message's state given back:
+ * 1 when it completed, 0 when it raised or faulted (its exception in *out_exc). */
+int kqvm_actor_hook_end(kqvm_actor_t* actor, uint64_t* out_exc);
+/* The deterministic mode's fault `kill` (determinism.h), as the message's handler is about to run:
+ * the message fails as it starts, as if its handler had raised -- onError, the caller's exception
+ * or supervision. Called once onBeforeMessage is done, whether it waited or not. */
+void kqvm_actor_det_fault_kill(kqvm_actor_t* actor);
 /* onBeforeAwait's target for `actor`, KQVM_ACTOR_NO_HOOK when its class does not override it. */
 uint64_t kqvm_actor_before_await_target(kqvm_actor_t* actor);
 int kqvm_actor_lifecycle_target(const kqvm_rtti_table_t* rtti, const kqvm_mem_t* actor_mem, uint64_t vtable_addr, kqvm_type_id_t class_id, const char* hook, uint64_t* out_target);
-void kqvm_actor_run_after_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor, int ok);
+int kqvm_actor_run_after_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor, int ok);
 int kqvm_exec_syscall(kqvm_cpu_t* cpu, uint64_t function, uint64_t arg1, uint64_t arg2);
 int kqvm_exec_syscall_admin(kqvm_cpu_t* cpu, uint64_t function, uint64_t arg1, uint64_t arg2);
 void kqvm_scheduler_enqueue_locked(kqvm_scheduler_t* sched, kqvm_actor_t* actor);

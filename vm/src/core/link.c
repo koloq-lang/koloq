@@ -19,6 +19,12 @@
  * that, two nodes writing to each other at once with full buffers would each hold the lock their
  * own reader needs to drain the other.
  *
+ * LIVENESS. A peer that stops without closing its sockets -- a machine down, a process frozen --
+ * leaves its link open for ever unless something is heard: the control lane's reader writes a
+ * HEARTBEAT when nothing was written there for a while, and loses the link when the peer wrote
+ * nothing there for longer (kqvm_link_set_heartbeat). The data lane is not watched: a frame stuck
+ * behind a slow reader is not a silence.
+ *
  * THE END OF A LINK. Lost once (`lose`): the reason kept, both sockets shut -- which wakes both
  * readers --, the writer woken, and the watcher told. The last of the three threads out closes the
  * sockets and frees the sessions and the queues, holding both lanes' locks, so that no writer is
@@ -69,6 +75,9 @@ typedef struct kqvm_link_in {
 typedef struct kqvm_link {
     uint64_t handle;
     char peer[KQVM_LINK_NODE_MAX + 1];
+    /* the user of the system the peer runs as, proven on both lanes of a local link; empty under
+     * TLS, where the certificate proves the node and no user */
+    char peer_user[KQVM_LINK_USER_MAX + 1];
     uint8_t id[KQVM_LINK_ID_SIZE];
     uint32_t peer_max_frame;
     kqvm_link_lane_t lanes[2];    /* [0] control, [1] data */
@@ -82,6 +91,7 @@ typedef struct kqvm_link {
     int closing;                 /* `close` here: CLOSE written, the peer's end of the stream waited for */
     int threads;                 /* the readers and the writer still running */
     int released;                /* the connections closed */
+    uint64_t control_written_ns; /* when a frame was last written on the control lane, under `mutex` */
     /* going out, under `mutex` */
     pal_cond_t* out_cond;        /* a frame queued or acknowledged, the link lost */
     kqvm_link_out_t* out_head;    /* in the order of their numbers */
@@ -107,6 +117,8 @@ static size_t g_link_count = 0, g_link_cap = 0;
 static kqvm_link_frame_fn g_on_frame = NULL;
 static void* g_on_frame_arg = NULL;
 static size_t g_queue_limit = KQVM_LINK_QUEUE_DEFAULT;
+static uint32_t g_heartbeat_ms = 0;          /* kqvm_link_set_heartbeat: 0, no HEARTBEAT */
+static uint32_t g_silent_ms = 0;             /* 0: a silent peer is waited for */
 static kqvm_link_lost_fn g_on_lost = NULL;   /* told of every loss, after the watcher */
 static void* g_on_lost_arg = NULL;
 static pal_mutex_t* g_counts_mutex = NULL;   /* g_counts alone: taken last, under any other lock */
@@ -116,9 +128,40 @@ void kqvm_link_set_queue_limit(size_t bytes) {
     g_queue_limit = bytes;
 }
 
+void kqvm_link_set_heartbeat(uint32_t heartbeat_ms, uint32_t silent_ms) {
+    g_heartbeat_ms = heartbeat_ms;
+    g_silent_ms = silent_ms;
+}
+
 void kqvm_link_set_tls_ops(const kqvm_link_tls_ops_t* ops) {
     g_tls_ops = ops;
 }
+
+/* A participant's state: 0 none, 1 being made (its identity written), 2 made. Claimed by a
+ * compare-and-swap, so that two actors asking at once make one participant; published once the
+ * identity is written, so that whoever sees it made reads the whole identity. */
+#if defined(_MSC_VER)
+#include <intrin.h>
+static volatile long g_participant = 0;
+#define KQVM_LINK_CLAIM(p) (_InterlockedCompareExchange((p), 1, 0) == 0)
+#define KQVM_LINK_PUBLISH(p) ((void)_InterlockedExchange((p), 2))
+#define KQVM_LINK_RELEASE(p) ((void)_InterlockedExchange((p), 0))
+#define KQVM_LINK_STATE(p) _InterlockedCompareExchange((p), 0, 0)
+#else
+static long g_participant = 0;
+static int kqvm_link_claim(long* p) {
+    long expected = 0;
+    return __atomic_compare_exchange_n(p, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+#define KQVM_LINK_CLAIM(p) kqvm_link_claim(p)
+#define KQVM_LINK_PUBLISH(p) __atomic_store_n((p), 2, __ATOMIC_RELEASE)
+#define KQVM_LINK_RELEASE(p) __atomic_store_n((p), 0, __ATOMIC_RELEASE)
+#define KQVM_LINK_STATE(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#endif
+
+/* The identity a participant gave itself: written once, before its state is published; read only by
+ * whoever saw it published. `g_node` is `--node`'s, written before any other thread runs. */
+static char g_given[KQVM_LINK_NODE_MAX + 1];
 
 void kqvm_link_set_node(const char* node) {
     if (node == NULL) {
@@ -132,7 +175,61 @@ void kqvm_link_set_node(const char* node) {
 }
 
 const char* kqvm_link_node(void) {
-    return g_node;
+    return KQVM_LINK_STATE(&g_participant) == 2 ? g_given : g_node;
+}
+
+int kqvm_link_participate(const char* name) {
+    size_t n = name != NULL ? strlen(name) : 0;
+    if (n == 0 || n > KQVM_LINK_NODE_MAX || strchr(name, 0x1F) != NULL) return KQVM_LINK_PARTICIPATE_INVALID;
+    if (!KQVM_LINK_CLAIM(&g_participant)) return KQVM_LINK_PARTICIPATE_AGAIN;
+    /* claimed: no other call writes the identity now; `--node` wrote its own before any thread ran */
+    if (g_node[0] != '\0' && strcmp(g_node, name) != 0) {
+        KQVM_LINK_RELEASE(&g_participant);
+        return KQVM_LINK_PARTICIPATE_OTHER_NAME;
+    }
+    /* written apart, then published: a reader of kqvm_link_node sees `--node`'s identity, or this one
+     * whole, never one half written */
+    memcpy(g_given, name, n);
+    g_given[n] = '\0';
+    KQVM_LINK_PUBLISH(&g_participant);
+    return KQVM_LINK_PARTICIPATE_OK;
+}
+
+int kqvm_link_is_participant(void) {
+    return KQVM_LINK_STATE(&g_participant) == 2;
+}
+
+/* What this program writes as the package and the namespace of the messages it sends: given once,
+ * claimed and published as a participant is. */
+#if defined(_MSC_VER)
+static volatile long g_identity = 0;
+#else
+static long g_identity = 0;
+#endif
+static char g_package[KQVM_LINK_NAME_MAX + 1];
+static char g_namespace[KQVM_LINK_NAME_MAX + 1];
+
+/* Whether `s` may be a part of a caller: KQVM_LINK_NAME_MAX bytes at most, without a unit separator
+ * (U+001F), which parts a caller's text (lang.actor.call_origin). */
+static int caller_part_ok(const char* s) {
+    return s != NULL && strlen(s) <= KQVM_LINK_NAME_MAX && strchr(s, 0x1F) == NULL;
+}
+
+int kqvm_link_set_identity(const char* package, const char* namespace_) {
+    if (!caller_part_ok(package) || !caller_part_ok(namespace_)) return KQVM_LINK_PARTICIPATE_INVALID;
+    if (!KQVM_LINK_CLAIM(&g_identity)) return KQVM_LINK_PARTICIPATE_AGAIN;
+    snprintf(g_package, sizeof g_package, "%s", package);
+    snprintf(g_namespace, sizeof g_namespace, "%s", namespace_);
+    KQVM_LINK_PUBLISH(&g_identity);
+    return KQVM_LINK_PARTICIPATE_OK;
+}
+
+const char* kqvm_link_package(void) {
+    return KQVM_LINK_STATE(&g_identity) == 2 ? g_package : "";
+}
+
+const char* kqvm_link_namespace(void) {
+    return KQVM_LINK_STATE(&g_identity) == 2 ? g_namespace : "";
 }
 
 static void links_init(void) {
@@ -354,7 +451,7 @@ static void refuse_too_large(kqvm_link_t* l, uint64_t number) {
     static const char text[] = "the message is larger than this node reads";
     kqvm_frame_buf_t b;
     kqvm_frame_buf_init(&b);
-    kqvm_frame_write_refusal(&b, number, KQVM_REFUSED_TOO_LARGE, text, sizeof text - 1);
+    kqvm_frame_write_refusal(&b, number, KQVM_REFUSED_TOO_LARGE, text, sizeof text - 1, 0);
     if (!b.failed) (void)kqvm_link_send(l->handle, b.data, b.len);
     kqvm_frame_buf_free(&b);
 }
@@ -541,6 +638,8 @@ static int lane_deliver(kqvm_link_t* l, int lane, char* why, size_t cap) {
             }
             if (lane == KQVM_LANE_DATA) {
                 if (!in_frame(l, kind, body, body_len, why, cap)) return 0;
+            } else if (kind == KQVM_FRAME_HEARTBEAT) {
+                /* nothing to give: that it came is what the reader notes */
             } else if (kind == KQVM_FRAME_ACK) {
                 uint64_t number = 0;
                 if (kqvm_frame_read_ack(body, body_len, &number) != KQVM_FRAME_OK || !out_ack(l, number)) {
@@ -683,12 +782,48 @@ static void link_reader(void* raw) {
     char why[KQVM_LINK_REASON_MAX];
     int status = KQVM_LINK_LOST;
     int ok = lane_deliver(l, lane, why, sizeof why);   /* what came with the handshake */
+    /* the control lane's reader keeps the link alive: it writes a HEARTBEAT when nothing was
+     * written there for g_heartbeat_ms, and loses the link when nothing was read for g_silent_ms */
+    uint32_t beat_ms = lane == KQVM_LANE_CONTROL ? g_heartbeat_ms : 0;
+    uint32_t silent_ms = lane == KQVM_LANE_CONTROL ? g_silent_ms : 0;
+    uint64_t heard_ns = pal_time_monotonic_ns();
     while (ok == 1) {
-        long n = lane_read(ln, chunk, sizeof chunk, 0, NULL);
+        uint64_t written_ns = 0;
+        uint64_t deadline_ns = 0;
+        if (beat_ms != 0 || silent_ms != 0) {
+            pal_mutex_lock(l->mutex);
+            written_ns = l->control_written_ns;
+            pal_mutex_unlock(l->mutex);
+            if (silent_ms != 0) deadline_ns = heard_ns + (uint64_t)silent_ms * 1000000u;
+            uint64_t beat_at = written_ns + (uint64_t)beat_ms * 1000000u;
+            if (beat_ms != 0 && (deadline_ns == 0 || beat_at < deadline_ns)) deadline_ns = beat_at;
+        }
+        long n = lane_read(ln, chunk, sizeof chunk, deadline_ns, NULL);
         pal_mutex_lock(l->mutex);
         int open = l->open;
         pal_mutex_unlock(l->mutex);
         if (!open) break;
+        if (n == -2) {
+            uint64_t now = pal_time_monotonic_ns();
+            if (silent_ms != 0 && now - heard_ns >= (uint64_t)silent_ms * 1000000u) {
+                if (silent_ms % 1000u == 0) {
+                    snprintf(why, sizeof why, "the peer is silent for %u s", (unsigned)(silent_ms / 1000u));
+                } else {
+                    snprintf(why, sizeof why, "the peer is silent for %u ms", (unsigned)silent_ms);
+                }
+                ok = 0;
+                break;
+            }
+            if (beat_ms != 0 && now - written_ns >= (uint64_t)beat_ms * 1000000u) {
+                kqvm_frame_buf_t b;
+                kqvm_frame_buf_init(&b);
+                kqvm_frame_write_heartbeat(&b);
+                if (!b.failed) (void)kqvm_link_send(l->handle, b.data, b.len);   /* a failure loses the link */
+                kqvm_frame_buf_free(&b);
+            }
+            continue;
+        }
+        heard_ns = pal_time_monotonic_ns();
         if (n <= 0) {
             snprintf(why, sizeof why, "the %s lane %s", lane_name(lane), n == 0 ? "was closed" : "failed");
             ok = 0;
@@ -724,8 +859,9 @@ static int hello_send(kqvm_link_lane_t* ln, int lane, const uint8_t id[KQVM_LINK
     h.major = KQVM_LINK_MAJOR;
     h.minor = KQVM_LINK_MINOR;
     h.lane = (uint8_t)lane;
-    h.node.bytes = g_node;
-    h.node.len = (uint32_t)strlen(g_node);
+    const char* self = kqvm_link_node();
+    h.node.bytes = self;
+    h.node.len = (uint32_t)strlen(self);
     h.max_frame = KQVM_LINK_MAX_FRAME;
     memcpy(h.link, id, KQVM_LINK_ID_SIZE);
     kqvm_frame_buf_t b;
@@ -796,7 +932,7 @@ static int same_peer(kqvm_link_t* l, char* why, size_t cap) {
         }
         return 1;
     }
-    char ua[128], ub[128];
+    char ua[KQVM_LINK_USER_MAX + 1], ub[KQVM_LINK_USER_MAX + 1];
     int64_t pa = -1, pb = -1;
     if (!pal_socket_peer_identity(c->fd, ua, sizeof ua, &pa) || !pal_socket_peer_identity(d->fd, ub, sizeof ub, &pb)) {
         snprintf(why, cap, "the system does not say who the peer is (not a local socket)");
@@ -806,6 +942,7 @@ static int same_peer(kqvm_link_t* l, char* why, size_t cap) {
         snprintf(why, cap, "the two lanes come from two users");
         return 0;
     }
+    snprintf(l->peer_user, sizeof l->peer_user, "%s", ua);
     return 1;
 }
 
@@ -852,7 +989,7 @@ static int handshake(kqvm_link_t* l, char* why, size_t cap) {
             return 0;
         }
     }
-    int order = strcmp(g_node, node);
+    int order = strcmp(kqvm_link_node(), node);
     if (order == 0) {
         snprintf(why, cap, "the peer has this node's identity");
         return 0;
@@ -915,6 +1052,7 @@ static kqvm_link_t* link_new(const char* peer, kqvm_link_conn_t control, kqvm_li
     l->in_bytes = 0;
     l->in_done = 0;
     l->in_acked = 0;
+    l->control_written_ns = pal_time_monotonic_ns();   /* its hello */
     for (int i = 0; i < 2; i++) {
         l->lanes[i].write = pal_mutex_create();
         l->lanes[i].tls = l->lanes[i].conn.tls != NULL ? pal_mutex_create() : NULL;
@@ -982,7 +1120,7 @@ uint64_t kqvm_link_open(const char* peer, kqvm_link_conn_t control, kqvm_link_co
                        int* status) {
     *status = KQVM_LINK_REFUSED;
     const char* refusal = NULL;
-    if (g_node[0] == '\0') {
+    if (kqvm_link_node()[0] == '\0') {
         *status = KQVM_LINK_UNAVAILABLE;
         refusal = "this node has no identity";
     } else if ((control.tls != NULL || data.tls != NULL) && g_tls_ops == NULL) {
@@ -1104,16 +1242,35 @@ int kqvm_link_peer(uint64_t link, char* peer, size_t cap) {
     return 1;
 }
 
+int kqvm_link_peer_user(uint64_t link, char* user, size_t cap) {
+    kqvm_link_t* l = link_at(link);
+    if (l == NULL) return 0;
+    snprintf(user, cap, "%s", l->peer_user);
+    return 1;
+}
+
 uint64_t kqvm_link_to(const char* peer) {
     if (g_links_mutex == NULL || peer == NULL || peer[0] == '\0') return 0;
-    uint64_t found = 0;
-    pal_mutex_lock(g_links_mutex);
-    for (size_t i = g_link_count; i-- > 0 && found == 0;) {   /* the latest first */
-        kqvm_link_t* l = g_links[i];
-        if (l != NULL && strcmp(l->peer, peer) == 0) found = (uint64_t)(i + 1u);
+    /* the latest link of that peer that is open: a later one refused or closed does not hide an
+     * earlier one still open. Whether one is open is read with the table unlocked (link_at takes
+     * it), from the latest down. */
+    size_t next = SIZE_MAX;   /* the index below which to look */
+    for (;;) {
+        uint64_t candidate = 0;
+        pal_mutex_lock(g_links_mutex);
+        if (next == SIZE_MAX || next > g_link_count) next = g_link_count;
+        for (size_t i = next; i-- > 0;) {
+            kqvm_link_t* l = g_links[i];
+            if (l != NULL && strcmp(l->peer, peer) == 0) {
+                candidate = (uint64_t)(i + 1u);
+                next = i;
+                break;
+            }
+        }
+        pal_mutex_unlock(g_links_mutex);
+        if (candidate == 0) return 0;
+        if (kqvm_link_is_open(candidate)) return candidate;
     }
-    pal_mutex_unlock(g_links_mutex);
-    return found != 0 && kqvm_link_is_open(found) ? found : 0;
 }
 
 int kqvm_link_reason(uint64_t link, char* reason, size_t cap) {
@@ -1134,6 +1291,7 @@ int kqvm_link_send(uint64_t link, const uint8_t* bytes, size_t len) {
     pal_mutex_lock(ln->write);
     pal_mutex_lock(l->mutex);
     int open = l->open && !l->released;
+    if (open && lane == KQVM_LANE_CONTROL) l->control_written_ns = pal_time_monotonic_ns();
     pal_mutex_unlock(l->mutex);
     /* a REFUSAL's reason follows its head (5 bytes) and the number of the frame it refuses:
      * counted before it is written, so that the peer never sees it before it is counted */

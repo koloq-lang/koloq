@@ -20,14 +20,12 @@
  *
  * Counter: n : int64; init(v) { n = v }; get() -> int64 { return n }; sum(x) -> int64 { return n + x }.
  */
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include "blake3.h"
+#include "kqvm/call_context.h"
 #include "kqvm/actor.h"
 #include "kqvm/actor_glue.h"
 #include "kqvm/cpu.h"
@@ -40,6 +38,7 @@
 #include "kqvm/pal.h"
 #include "kqvm/remote.h"
 #include "kqvm/vm.h"
+#include "test_socketpair.h"
 
 static int failures = 0;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; printf("  FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -101,23 +100,23 @@ static kqvm_prog_t prog;
 /* ---- The other node, by hand ---------------------------------------------------------------------- */
 
 typedef struct {
-    int control[2], data[2];   /* [0] the link's end, [1] the peer's */
+    pal_socket_t control[2], data[2];   /* [0] the link's end, [1] the peer's */
 } pairs_t;
 
 static const char* g_peer = "node-b";   /* the node the test plays */
 
-static void write_all(int fd, const uint8_t* b, size_t n) {
+static void write_all(pal_socket_t fd, const uint8_t* b, size_t n) {
     while (n > 0) {
-        ssize_t w = write(fd, b, n);
+        long w = pal_socket_send(fd, b, n);
         if (w <= 0) return;
         b += w;
         n -= (size_t)w;
     }
 }
 
-static int read_exact(int fd, uint8_t* b, size_t n) {
+static int read_exact(pal_socket_t fd, uint8_t* b, size_t n) {
     while (n > 0) {
-        ssize_t r = read(fd, b, n);
+        long r = pal_socket_recv(fd, b, n);
         if (r <= 0) return 0;
         b += r;
         n -= (size_t)r;
@@ -125,7 +124,7 @@ static int read_exact(int fd, uint8_t* b, size_t n) {
     return 1;
 }
 
-static void hello(int fd, int lane, const uint8_t* id) {
+static void hello(pal_socket_t fd, int lane, const uint8_t* id) {
     kqvm_link_hello_t h;
     memset(&h, 0, sizeof h);
     h.major = KQVM_LINK_MAJOR;
@@ -141,20 +140,20 @@ static void hello(int fd, int lane, const uint8_t* id) {
     kqvm_frame_buf_free(&b);
 }
 
-static int read_hello(int fd) {
+static int read_hello(pal_socket_t fd) {
     uint8_t store[1024];
     size_t len = 0;
     kqvm_link_hello_t h;
     for (;;) {
         size_t used = 0;
         if (kqvm_link_hello_read(store, len, &h, &used) == KQVM_FRAME_OK) return 1;
-        ssize_t r = read(fd, store + len, sizeof store - len);
+        long r = pal_socket_recv(fd, store + len, sizeof store - len);
         if (r <= 0) return 0;
         len += (size_t)r;
     }
 }
 
-static void* peer_handshake(void* raw) {
+static void peer_handshake(void* raw) {
     pairs_t* p = (pairs_t*)raw;
     uint8_t id[KQVM_LINK_ID_SIZE];
     for (unsigned i = 0; i < KQVM_LINK_ID_SIZE; i++) id[i] = (uint8_t)(0xB0 + i);
@@ -162,31 +161,28 @@ static void* peer_handshake(void* raw) {
     read_hello(p->control[1]);
     hello(p->data[1], KQVM_LANE_DATA, id);   /* "node-b" > "node-a": its identifier is the link's */
     read_hello(p->data[1]);
-    return NULL;
 }
 
 static uint64_t open_link(pairs_t* p) {
-    socketpair(AF_UNIX, SOCK_STREAM, 0, p->control);
-    socketpair(AF_UNIX, SOCK_STREAM, 0, p->data);
-    pthread_t t;
-    pthread_create(&t, NULL, peer_handshake, p);
+    CHECK(test_socketpair(p->control) && test_socketpair(p->data), "two pairs of local sockets");
+    pal_thread_t* t = pal_thread_create(peer_handshake, p);
     kqvm_link_conn_t c = {p->control[0], NULL};
     kqvm_link_conn_t d = {p->data[0], NULL};
     char reason[KQVM_LINK_REASON_MAX];
     int status = 0;
     uint64_t h = kqvm_link_open(g_peer, c, d, reason, sizeof reason, &status);
-    pthread_join(t, NULL);
+    pal_thread_join(t);
     CHECK(h != 0, "the link opens: %s", reason);
     return h;
 }
 
 static void close_peer(pairs_t* p) {
-    close(p->control[1]);
-    close(p->data[1]);
+    pal_socket_close(p->control[1]);
+    pal_socket_close(p->data[1]);
 }
 
 /* One frame read whole from `fd`: malloc'd, its length in *len; NULL at the end. */
-static uint8_t* read_frame(int fd, size_t* len) {
+static uint8_t* read_frame(pal_socket_t fd, size_t* len) {
     uint8_t head[4];
     if (!read_exact(fd, head, 4)) return NULL;
     size_t n = (size_t)head[0] | ((size_t)head[1] << 8) | ((size_t)head[2] << 16) | ((size_t)head[3] << 24);
@@ -267,14 +263,14 @@ typedef struct {
     char headline[256];
 } run_t;
 
-static void* run_main(void* raw) {
+static void run_main(void* raw) {
     run_t* r = (run_t*)raw;
     kqvm_vm_t vm;
     prog.entry = r->entry;
     r->status = KQVM_STATUS_FAULTED;
     r->halt = -1;
     r->headline[0] = '\0';
-    if (!kqvm_vm_init(&vm, &cpu, &prog)) return NULL;
+    if (!kqvm_vm_init(&vm, &cpu, &prog)) return;
     cpu.halt_code = -1;
     cpu.status = KQVM_STATUS_RUNNING;
     cpu.last_uncaught_exc_addr = 0;
@@ -287,15 +283,12 @@ static void* run_main(void* raw) {
         kqvm_cpu_exception_headline(&cpu, cpu.last_uncaught_exc_addr, r->headline, sizeof r->headline);
     }
     kqvm_vm_free(&vm);
-    return NULL;
 }
 
 /* The program's main `entry` started on a thread of its own: the test plays the peer meanwhile. */
-static pthread_t start_main(run_t* r, uint32_t entry) {
-    pthread_t t;
+static pal_thread_t* start_main(run_t* r, uint32_t entry) {
     r->entry = entry;
-    pthread_create(&t, NULL, run_main, r);
-    return t;
+    return pal_thread_create(run_main, r);
 }
 
 /* The MESSAGE the program wrote, read on the peer's data lane: 1, its frame in *frame (free it). */
@@ -322,12 +315,23 @@ static void fingerprint(const char* sig, uint8_t out[16]) {
 }
 
 static void test_going_out(uint64_t proxy, pairs_t* p) {
-    printf("going out: a MESSAGE, its REPLY\n");
+    printf("going out: a MESSAGE, its REPLY; its call id, its trace under a span of its own\n");
     run_t r;
-    pthread_t t = start_main(&r, 1);   /* await p.sum(7) */
+    static const char parent[] = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    cpu.msg_trace = kqvm_trace_make(parent, sizeof parent - 1, "vendor=1", 8);   /* the program's trace */
+    CHECK(cpu.msg_trace != NULL, "a trace for the program");
+    pal_thread_t* t = start_main(&r, 1);   /* await p.sum(7) */
     kqvm_frame_message_t m;
     uint8_t* frame = NULL;
     CHECK(read_message(p, &m, &frame), "a MESSAGE on the data lane");
+    uint8_t id_bytes[KQVM_CALL_ID_BYTES];
+    CHECK(kqvm_call_id_parse(m.call_id.bytes, m.call_id.len, id_bytes), "its call id, 32 lowercase hex digits: %.*s",
+          (int)m.call_id.len, m.call_id.bytes);
+    CHECK(m.traceparent.len == 55 && memcmp(m.traceparent.bytes, parent, 36) == 0 &&
+              memcmp(m.traceparent.bytes + 36, parent + 36, 16) != 0 && memcmp(m.traceparent.bytes + 52, parent + 52, 3) == 0 &&
+              kqvm_traceparent_valid(m.traceparent.bytes, m.traceparent.len) && str_is(m.tracestate, "vendor=1"),
+          "its trace: the same trace id and flags, a parent id of its own, the state: %.*s %.*s", (int)m.traceparent.len,
+          m.traceparent.bytes, (int)m.tracestate.len, m.tracestate.bytes);
     CHECK(m.frame == 1 && str_is(m.target, "cnx://node-b/counter") && m.target_epoch == 3, "its target and epoch");
     CHECK(str_is(m.type, "Counter") && str_is(m.method, "sum"), "its method by type and name: %.*s %.*s",
           (int)m.type.len, m.type.bytes, (int)m.method.len, m.method.bytes);
@@ -343,8 +347,10 @@ static void test_going_out(uint64_t proxy, pairs_t* p) {
     uint8_t* value = int_value(49, &vlen);
     send_reply(p, m.correlation, 0, "", "", value, vlen);
     pal_free(value);
+    free(cpu.msg_trace);
+    cpu.msg_trace = NULL;
     free(frame);
-    pthread_join(t, NULL);
+    pal_thread_join(t);
     CHECK(r.status == KQVM_STATUS_HALTED && r.halt == 49, "the reply's value: status %d halt %d %s", (int)r.status,
           r.halt, r.headline);
 
@@ -358,7 +364,7 @@ static void test_going_out(uint64_t proxy, pairs_t* p) {
     send_ack(p, m.frame);
     send_reply(p, m.correlation, 1, "shop.OutOfStock", "no more", NULL, 0);
     free(frame);
-    pthread_join(t, NULL);
+    pal_thread_join(t);
     CHECK(r.status == KQVM_STATUS_FAULTED && strstr(r.headline, "RemoteFailureException") != NULL &&
           strstr(r.headline, "no more") != NULL, "RemoteFailureException with its text: %s", r.headline);
 
@@ -368,30 +374,31 @@ static void test_going_out(uint64_t proxy, pairs_t* p) {
     send_ack(p, m.frame);
     kqvm_frame_buf_t b;
     kqvm_frame_buf_init(&b);
-    kqvm_frame_write_refusal(&b, m.frame, KQVM_REFUSED_UNKNOWN_METHOD, "no such method", 14);
+    kqvm_frame_write_refusal(&b, m.frame, KQVM_REFUSED_UNKNOWN_METHOD, "no such method", 14, 0);
     write_all(p->control[1], b.data, b.len);
     kqvm_frame_buf_free(&b);
     free(frame);
-    pthread_join(t, NULL);
+    pal_thread_join(t);
     CHECK(r.status == KQVM_STATUS_FAULTED && strstr(r.headline, "UnknownMessageException") != NULL,
           "UnknownMessageException: %s", r.headline);
 
     printf("going out: the delay and the call id; a CANCEL when the delay ends\n");
-    char conf[] = "/tmp/test_vm_remote_XXXXXX";
-    int fd = mkstemp(conf);
+    char tmp[1024], conf[1100];
+    FILE* cf = pal_fs_default_temp_dir(tmp, sizeof tmp) ? pal_fs_mkstemp(tmp, "test_vm_remote_", ".toml", conf, sizeof conf) : NULL;
     static const char toml[] = "[runtime]\ncall_wait_timeout = \"200ms\"\n";
-    CHECK(fd >= 0 && write(fd, toml, sizeof toml - 1) == (ssize_t)(sizeof toml - 1), "a runtime.toml");
-    if (fd >= 0) close(fd);
-    setenv("KOLOQ_RUNTIME_CONFIG", conf, 1);
+    CHECK(cf != NULL && fwrite(toml, 1, sizeof toml - 1, cf) == sizeof toml - 1, "a runtime.toml");
+    if (cf != NULL) fclose(cf);
+    pal_env_set("KOLOQ_RUNTIME_CONFIG", conf);
     char* error = NULL;
     CHECK(kqvm_runtime_config_load(&error), "a limit of 200 ms: %s", error != NULL ? error : "");
     free(error);
     t = start_main(&r, 0);   /* await p.get(), never answered */
     CHECK(read_message(p, &m, &frame), "a MESSAGE");
     char id[64];
-    snprintf(id, sizeof id, "node-a#%llu", (unsigned long long)m.correlation);
-    CHECK(m.delay_ms == 200 && str_is(m.call_id, id), "its delay, 200 ms, and its call id %s: %llu %.*s", id,
-          (unsigned long long)m.delay_ms, (int)m.call_id.len, m.call_id.bytes);
+    snprintf(id, sizeof id, "%.*s", (int)m.call_id.len, m.call_id.bytes);
+    CHECK(m.delay_ms == 200 && kqvm_call_id_parse(m.call_id.bytes, m.call_id.len, id_bytes) &&
+              m.traceparent.len == 0 && m.tracestate.len == 0,
+          "its delay, 200 ms, a call id of its own, no trace: %llu %s", (unsigned long long)m.delay_ms, id);
     send_ack(p, m.frame);
     free(frame);
     size_t clen = 0;
@@ -400,11 +407,11 @@ static void test_going_out(uint64_t proxy, pairs_t* p) {
     CHECK(f != NULL && f[4] == KQVM_FRAME_CANCEL && kqvm_frame_read_cancel(f + 5, clen - 5, &cancelled) == KQVM_FRAME_OK &&
           str_is(cancelled, id), "a CANCEL of that call id");
     free(f);
-    pthread_join(t, NULL);
+    pal_thread_join(t);
     CHECK(r.status == KQVM_STATUS_FAULTED, "the caller's delay ended: its await failed (%s; this program has no "
           "ActorTimeoutException class)", r.headline);
-    unsetenv("KOLOQ_RUNTIME_CONFIG");
-    unlink(conf);
+    pal_env_unset("KOLOQ_RUNTIME_CONFIG");
+    remove(conf);
     kqvm_runtime_config_reset();
 
     printf("going out: the deadline of the chain of callers bounds the delay\n");
@@ -426,7 +433,7 @@ static void test_going_out(uint64_t proxy, pairs_t* p) {
     send_reply(p, m.correlation, 0, "", "", value, vlen);
     pal_free(value);
     free(frame);
-    pthread_join(t, NULL);
+    pal_thread_join(t);
     CHECK(r.status == KQVM_STATUS_HALTED && r.halt == 5, "answered in time: %d", r.halt);
     cpu.call_deadline_ns = 0;
 
@@ -442,6 +449,7 @@ static void test_going_out(uint64_t proxy, pairs_t* p) {
     t = start_main(&r, 0);   /* await p.get() */
     CHECK(read_message(p, &m, &frame), "a MESSAGE to node-b");
     uint64_t correlation = m.correlation;
+    snprintf(id, sizeof id, "%.*s", (int)m.call_id.len, m.call_id.bytes);
     send_ack(p, m.frame);
     kqvm_frame_buf_init(&b);
     kqvm_frame_write_not_here(&b, m.frame, "node-c", 6);
@@ -449,15 +457,16 @@ static void test_going_out(uint64_t proxy, pairs_t* p) {
     kqvm_frame_buf_free(&b);
     free(frame);
     CHECK(read_message(&q, &m, &frame), "the same MESSAGE again, to node-c");
-    CHECK(m.correlation == correlation && str_is(m.method, "get") && str_is(m.target, "cnx://node-b/counter"),
-          "its correlation, its method and its target kept");
+    CHECK(m.correlation == correlation && str_is(m.method, "get") && str_is(m.target, "cnx://node-b/counter") &&
+              str_is(m.call_id, id),
+          "its correlation, its method, its target and its call id kept");
     send_ack(&q, m.frame);
     value = int_value(77, &vlen);
     g_number = 0;
     send_reply(&q, m.correlation, 0, "", "", value, vlen);
     pal_free(value);
     free(frame);
-    pthread_join(t, NULL);
+    pal_thread_join(t);
     CHECK(r.status == KQVM_STATUS_HALTED && r.halt == 77, "answered from node-c: %d %s", r.halt, r.headline);
     uint64_t now_link = 0;
     CHECK(kqvm_actor_proxy_route(cpu.actor_registry, proxy, &now_link, where, where, sizeof where, &(uint64_t){0}) &&
@@ -474,13 +483,13 @@ static void test_lost_and_saturated(kqvm_actor_registry_t* reg, uint64_t proxy) 
     uint64_t link = open_link(&p);
     kqvm_actor_proxy_set_link(reg, proxy, link);
     run_t r;
-    pthread_t t = start_main(&r, 0);
+    pal_thread_t* t = start_main(&r, 0);
     kqvm_frame_message_t m;
     uint8_t* frame = NULL;
     CHECK(read_message(&p, &m, &frame), "a MESSAGE");
     free(frame);
     close_peer(&p);
-    pthread_join(t, NULL);
+    pal_thread_join(t);
     CHECK(r.status == KQVM_STATUS_FAULTED && strstr(r.headline, "ActorUnreachableException") != NULL,
           "ActorUnreachableException: %s", r.headline);
 
@@ -490,7 +499,7 @@ static void test_lost_and_saturated(kqvm_actor_registry_t* reg, uint64_t proxy) 
     kqvm_link_set_queue_limit(KQVM_LINK_QUEUE_DEFAULT);
     kqvm_actor_proxy_set_link(reg, proxy, link);
     t = start_main(&r, 0);
-    pthread_join(t, NULL);
+    pal_thread_join(t);
     CHECK(r.status == KQVM_STATUS_FAULTED && strstr(r.headline, "LinkSaturatedException") != NULL,
           "LinkSaturatedException: %s", r.headline);
     size_t frames = 9;
@@ -516,8 +525,8 @@ static void test_isolated(kqvm_actor_registry_t* reg, uint64_t proxy) {
     kqvm_set_audit_hook(heard);
     g_heard[0] = '\0';
     run_t r;
-    pthread_t t = start_main(&r, 0);
-    pthread_join(t, NULL);
+    pal_thread_t* t = start_main(&r, 0);
+    pal_thread_join(t);
     kqvm_isolated = 0;
     kqvm_set_audit_hook(NULL);
     CHECK(r.status == KQVM_STATUS_FAULTED && strstr(r.headline, "the message to cnx://node-b/counter is intercepted") != NULL,
@@ -528,9 +537,27 @@ static void test_isolated(kqvm_actor_registry_t* reg, uint64_t proxy) {
     close_peer(&p);
 }
 
+/* The messages `actor` handled to their end (kqvm_actor_t.busy_messages), read as another thread
+ * writes it. */
+static uint64_t handled_by(const kqvm_actor_t* actor) {
+#if defined(_MSC_VER)
+    return *(volatile const uint64_t*)&actor->busy_messages;
+#else
+    return __atomic_load_n(&actor->busy_messages, __ATOMIC_ACQUIRE);
+#endif
+}
+
 /* A MESSAGE from the peer: to `target`, `method` with `arg` (none when < 0). */
-static const char* g_call_id = NULL;   /* the next MESSAGEs' call id (NULL: none) and delay */
+/* the next MESSAGEs' call id (NULL: one of every call) and delay */
+static const char* g_call_id = NULL;
+#define CALL_ID_ANY "0123456789abcdef0123456789abcdef"
+#define CALL_ID_90 "90909090909090909090909090909090"
+#define CALL_ID_91 "91919191919191919191919191919191"
 static uint64_t g_delay_ms = 0;
+static const char* g_caller_package = NULL;   /* the next MESSAGEs' caller package, `g_caller_package_len` bytes */
+static uint32_t g_caller_package_len = 0;
+static const char* g_ctx_key = NULL;          /* the next MESSAGEs' one context value, NULL: none */
+static const char* g_ctx_value = NULL;
 
 static void send_message(pairs_t* p, const char* target, const char* node, const char* method, const uint8_t sig[16],
                          int64_t arg, uint64_t sequence, uint64_t correlation) {
@@ -552,11 +579,20 @@ static void send_message(pairs_t* p, const char* target, const char* node, const
     m.call_kind = 2;
     m.correlation = correlation;
     m.caller.kind = 1;
+    m.caller.package.bytes = g_caller_package != NULL ? g_caller_package : "";
+    m.caller.package.len = g_caller_package != NULL ? g_caller_package_len : 0;
     m.caller.node.bytes = node;
     m.caller.node.len = (uint32_t)strlen(node);
-    m.call_id.bytes = g_call_id != NULL ? g_call_id : "";
+    m.call_id.bytes = g_call_id != NULL ? g_call_id : CALL_ID_ANY;
     m.call_id.len = (uint32_t)strlen(m.call_id.bytes);
     m.delay_ms = g_delay_ms;
+    if (g_ctx_key != NULL) {
+        m.value_count = 1;
+        m.keys[0].bytes = g_ctx_key;
+        m.keys[0].len = (uint32_t)strlen(g_ctx_key);
+        m.values[0].bytes = g_ctx_value;
+        m.values[0].len = (uint32_t)strlen(g_ctx_value);
+    }
     uint8_t* args = NULL;
     size_t args_len = 0;
     if (arg >= 0) {
@@ -579,8 +615,8 @@ static void send_message(pairs_t* p, const char* target, const char* node, const
 static uint64_t test_coming_in(kqvm_actor_registry_t* reg) {
     printf("coming in: a MESSAGE to an actor of this node, its REPLY\n");
     run_t r;
-    pthread_t t = start_main(&r, 2);   /* c = spawn Counter(5) */
-    pthread_join(t, NULL);
+    pal_thread_t* t = start_main(&r, 2);   /* c = spawn Counter(5) */
+    pal_thread_join(t);
     uint64_t counter = (uint64_t)r.halt;
     CHECK(r.status == KQVM_STATUS_HALTED && counter != 0, "a Counter spawned: %d", r.halt);
     CHECK(kqvm_remote_bind(reg, counter, "cnx://node-a/counter", 1, 1), "bound to its identity");
@@ -595,7 +631,8 @@ static uint64_t test_coming_in(kqvm_actor_registry_t* reg) {
     CHECK(f != NULL && f[4] == KQVM_FRAME_REPLY && kqvm_frame_read_reply(f + 5, len - 5, &reply) == KQVM_FRAME_OK,
           "a REPLY on the data lane");
     if (f != NULL && f[4] == KQVM_FRAME_REPLY) {
-        CHECK(reply.correlation == 77 && reply.outcome == 0, "under the caller's correlation, a value");
+        CHECK(reply.correlation == 77 && reply.outcome == 0 && str_is(reply.call_id, CALL_ID_ANY),
+              "under the caller's correlation and its call id, a value");
         CHECK(int_read(reply.value, reply.value_len, 1) == 15, "5 + 10");
         send_ack(&p, reply.frame);
     }
@@ -611,63 +648,126 @@ static uint64_t test_coming_in(kqvm_actor_registry_t* reg) {
     uint64_t frame = 0;
     uint8_t reason = 0;
     kqvm_frame_str_t text;
-    CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text) ==
+    CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text, NULL) ==
           KQVM_FRAME_OK && reason == KQVM_REFUSED_RIGHT, "a caller not of the link's node: refused, reason %u", reason);
     free(f);
+    /* a caller whose strings hold a unit separator or a NUL, which part its text: refused */
+    static const char* const bad_packages[2] = {"sh\x1fop", "sh\0op"};
+    for (int i = 0; i < 2; i++) {
+        g_caller_package = bad_packages[i];
+        g_caller_package_len = 5;
+        send_message(&p, "cnx://node-a/counter", "node-b", "sum", g_sig_sum, 1, 2, 79);
+        f = read_control(&p, &len);
+        CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text, NULL) ==
+              KQVM_FRAME_OK && reason == KQVM_REFUSED_UNREADABLE, "a caller holding %s: refused, reason %u",
+              i == 0 ? "U+001F" : "a NUL", reason);
+        free(f);
+    }
+    g_caller_package = NULL;
+    g_caller_package_len = 0;
+    /* a call id that is not 32 lowercase hexadecimal digits: refused (A.9 r. 18) */
+    static const char* const bad_ids[3] = {"", "0123456789ABCDEF0123456789abcdef", "node-b#79"};
+    for (int i = 0; i < 3; i++) {
+        g_call_id = bad_ids[i];
+        send_message(&p, "cnx://node-a/counter", "node-b", "sum", g_sig_sum, 1, 2, 79);
+        f = read_control(&p, &len);
+        CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text, NULL) ==
+              KQVM_FRAME_OK && reason == KQVM_REFUSED_UNREADABLE, "a call id '%s': refused, reason %u", bad_ids[i], reason);
+        free(f);
+    }
+    g_call_id = NULL;
     send_message(&p, "cnx://node-a/counter", "node-b", "nothing", g_sig_sum, 1, 3, 80);
     f = read_control(&p, &len);
-    CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text) ==
+    CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text, NULL) ==
           KQVM_FRAME_OK && reason == KQVM_REFUSED_UNKNOWN_METHOD, "an unknown method: refused, reason %u", reason);
     free(f);
     send_message(&p, "cnx://node-a/counter", "node-b", "sum", g_sig_get, 1, 3, 80);   /* sum under get's signature */
     f = read_control(&p, &len);
-    CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text) ==
+    CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text, NULL) ==
           KQVM_FRAME_OK && reason == KQVM_REFUSED_UNKNOWN_METHOD, "a method of another signature: refused, reason %u", reason);
     free(f);
+    /* a call context that cannot be read, each under its own sequence: a value past 256 bytes, which
+     * the frame's reader refuses first (frame.c: the message cannot be read), and an empty key, which
+     * the frame carries and the node refuses before it keeps the values. Neither is posted: the
+     * Counter handles one message only, the next call's, which answers first. */
+    static char long_value[KQVM_CALL_CONTEXT_BYTES + 2];
+    memset(long_value, 'v', KQVM_CALL_CONTEXT_BYTES + 1);
+    static const char* const bad_keys[2] = {"tenant", ""};
+    const char* const bad_values[2] = {long_value, "acme"};
+    static const char* const bad_texts[2] = {"the message cannot be read", "a value of the call context cannot be read"};
+    kqvm_actor_t* held = kqvm_actor_lookup(reg, counter);
+    uint64_t handled = held != NULL ? handled_by(held) : 0;
+    for (int i = 0; i < 2; i++) {
+        g_ctx_key = bad_keys[i];
+        g_ctx_value = bad_values[i];
+        send_message(&p, "cnx://node-a/counter", "node-b", "get", g_sig_get, -1, 4 + (uint64_t)i, 84 + (uint64_t)i);
+        f = read_control(&p, &len);
+        CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text, NULL) ==
+              KQVM_FRAME_OK && reason == KQVM_REFUSED_UNREADABLE && str_is(text, bad_texts[i]),
+              "a context %s: refused, reason %u, '%.*s'", i == 0 ? "with a value of 257 bytes (by the frame's reader)"
+                                                                : "with an empty key (by the node)",
+              reason, f != NULL ? (int)text.len : 0, f != NULL ? text.bytes : "");
+        free(f);
+    }
+    g_ctx_key = NULL;
+    g_ctx_value = NULL;
+    send_message(&p, "cnx://node-a/counter", "node-b", "get", g_sig_get, -1, 6, 86);
+    f = read_frame(p.data[1], &len);
+    CHECK(f != NULL && f[4] == KQVM_FRAME_REPLY && kqvm_frame_read_reply(f + 5, len - 5, &reply) == KQVM_FRAME_OK &&
+          reply.correlation == 86, "the next reply is the next call's (%llu)", (unsigned long long)reply.correlation);
+    free(f);
+    for (int i = 0; i < 200 && held != NULL && handled_by(held) == handled; i++) {
+        pal_sleep_ms(10);   /* its handling counted as it ends, after its reply went */
+    }
+    CHECK(held != NULL && handled_by(held) == handled + 1,
+          "one message handled: the two refused were never posted (%llu)",
+          (unsigned long long)(held != NULL ? handled_by(held) - handled : 0));
     uint64_t late = kqvm_remote_late_dropped();
     send_message(&p, "cnx://node-a/counter", "node-b", "sum", g_sig_sum, 1, 1, 81);   /* sequence 1 again */
     f = read_control(&p, &len);
     CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL, "a late message refused");
     free(f);
     CHECK(kqvm_remote_late_dropped() == late + 1, "and counted");
-    send_message(&p, "cnx://node-a/counter", "node-b", "fut", g_sig_fut, -1, 4, 83);   /* its reply has no writing */
+    send_message(&p, "cnx://node-a/counter", "node-b", "fut", g_sig_fut, -1, 7, 83);   /* its reply has no writing */
     f = read_frame(p.data[1], &len);
     CHECK(f != NULL && f[4] == KQVM_FRAME_REPLY && kqvm_frame_read_reply(f + 5, len - 5, &reply) == KQVM_FRAME_OK &&
           reply.correlation == 83 && reply.outcome == 1 && str_is(reply.class_name, "root_RemoteFailureException"),
           "a reply that holds a future: RemoteFailureException");
     free(f);
-    send_message(&p, "cnx://node-a/counter", "node-b", "get", g_sig_get, -1, 5, 82);
+    send_message(&p, "cnx://node-a/counter", "node-b", "get", g_sig_get, -1, 8, 82);
     f = read_frame(p.data[1], &len);
     CHECK(f != NULL && f[4] == KQVM_FRAME_REPLY && kqvm_frame_read_reply(f + 5, len - 5, &reply) == KQVM_FRAME_OK &&
           reply.correlation == 82 && int_read(reply.value, reply.value_len, 1) == 5, "the next one in order runs");
     free(f);
 
     printf("coming in: a call id and a delay; a CANCEL before its MESSAGE; a delay ended\n");
-    g_call_id = "node-b#90";
+    g_call_id = CALL_ID_90;
     g_delay_ms = 5000;
-    send_message(&p, "cnx://node-a/counter", "node-b", "sum", g_sig_sum, 2, 6, 90);
+    send_message(&p, "cnx://node-a/counter", "node-b", "sum", g_sig_sum, 2, 9, 90);
     f = read_frame(p.data[1], &len);
     CHECK(f != NULL && f[4] == KQVM_FRAME_REPLY && kqvm_frame_read_reply(f + 5, len - 5, &reply) == KQVM_FRAME_OK &&
           reply.correlation == 90 && int_read(reply.value, reply.value_len, 1) == 7, "with a call id and a delay: run");
     free(f);
     kqvm_frame_buf_t cb;
     kqvm_frame_buf_init(&cb);
-    kqvm_frame_write_cancel(&cb, "node-b#91", 9);
+    kqvm_frame_write_cancel(&cb, CALL_ID_91, 32);
     write_all(p.control[1], cb.data, cb.len);
     kqvm_frame_buf_free(&cb);
-    usleep(100000);   /* the CANCEL taken before the MESSAGE comes, by the other lane */
-    g_call_id = "node-b#91";
-    send_message(&p, "cnx://node-a/counter", "node-b", "get", g_sig_get, -1, 7, 91);
+    pal_sleep_ms(100);   /* the CANCEL taken before the MESSAGE comes, by the other lane */
+    g_call_id = CALL_ID_91;
+    send_message(&p, "cnx://node-a/counter", "node-b", "get", g_sig_get, -1, 10, 91);
     g_call_id = NULL;
     g_delay_ms = 0;
     kqvm_actor_t* actor = kqvm_actor_lookup(reg, counter);
     uint64_t expired = kqvm_remote_expired_dropped();
     CHECK(actor != NULL && kqvm_actor_mailbox_post_remote(kqvm_actor_dispatch_scheduler(reg, actor), actor, k[2].v.u,
-                                                         NULL, 0, KQVM_ACTOR_MSG_WAIT, link, 93, 1, NULL, NULL),
+                                                         NULL, 0, KQVM_ACTOR_MSG_WAIT, link, 93, 1, NULL, NULL, NULL,
+                                                         NULL, (const uint8_t*)CALL_ID_ANY, NULL,
+                                                         KQVM_ACTOR_NO_SENDER, NULL) == 1,
           "a call whose delay ended before it runs");
-    for (int i = 0; i < 200 && kqvm_remote_expired_dropped() == expired; i++) usleep(10000);
+    for (int i = 0; i < 200 && kqvm_remote_expired_dropped() == expired; i++) pal_sleep_ms(10);
     CHECK(kqvm_remote_expired_dropped() == expired + 1, "not run, counted");
-    send_message(&p, "cnx://node-a/counter", "node-b", "get", g_sig_get, -1, 8, 92);
+    send_message(&p, "cnx://node-a/counter", "node-b", "get", g_sig_get, -1, 11, 92);
     f = read_frame(p.data[1], &len);
     CHECK(f != NULL && f[4] == KQVM_FRAME_REPLY && kqvm_frame_read_reply(f + 5, len - 5, &reply) == KQVM_FRAME_OK &&
           reply.correlation == 92, "the next reply is the next call's: the cancelled one and the late one never ran (%llu)",
@@ -702,15 +802,22 @@ static void test_references(kqvm_actor_registry_t* reg, uint64_t counter) {
     CHECK(kqvm_actor_proxy_route(reg, known, &link, url, contract, sizeof url, &epoch) && link == 7 && epoch == 2,
           "it goes by the link the reference came by, when it had none: %llu", (unsigned long long)link);
     CHECK(kqvm_actor_proxy_set_link(reg, known, 9) && ref_crossed(known, 7, why, sizeof why) == known &&
-          kqvm_actor_proxy_route(reg, known, &link, url, contract, sizeof url, &epoch) && link == 9,
-          "a proxy that has a link keeps it");
+          kqvm_actor_proxy_route(reg, known, &link, url, contract, sizeof url, &epoch) && link == 7,
+          "a proxy whose link is not open goes by the link the reference came by: %llu", (unsigned long long)link);
+    pairs_t kept;
+    uint64_t open = open_link(&kept);
+    CHECK(kqvm_actor_proxy_set_link(reg, known, open) && ref_crossed(known, 7, why, sizeof why) == known &&
+          kqvm_actor_proxy_route(reg, known, &link, url, contract, sizeof url, &epoch) && link == open,
+          "a proxy whose link is open keeps it: %llu", (unsigned long long)link);
+    kqvm_link_close(open);
+    close_peer(&kept);
     uint64_t gone = kqvm_actor_proxy_open(reg, "cnx://node-c/gone", 5, "Counter");
     kqvm_actor_proxy_close(reg, gone);
     uint64_t made = ref_crossed(gone, 7, why, sizeof why);
     CHECK(made == 0, "a proxy forgotten has no identity any more: %s", why);
     run_t r;
-    pthread_t t = start_main(&r, 2);   /* c = spawn Counter(5), never bound */
-    pthread_join(t, NULL);
+    pal_thread_t* t = start_main(&r, 2);   /* c = spawn Counter(5), never bound */
+    pal_thread_join(t);
     CHECK(r.status == KQVM_STATUS_HALTED && r.halt != 0, "a Counter spawned");
     why[0] = '\0';
     CHECK(ref_crossed((uint64_t)r.halt, 7, why, sizeof why) == 0 && strstr(why, "without an identity") != NULL,
@@ -736,6 +843,7 @@ static void test_references(kqvm_actor_registry_t* reg, uint64_t counter) {
 
 int main(void) {
     pal_runtime_init();
+    pal_net_init();
     setvbuf(stdout, NULL, _IONBF, 0);   /* each line out at once: a hang shows where it is */
     kqvm_mem_t mem;
     kqvm_rtti_table_t rtti;

@@ -2813,6 +2813,7 @@ L_CAST: {
         if (dd != NULL && dd->kind == KQVM_TDK_CLASS) {
             if (cpu->actor_registry != NULL && kqvm_actor_class_of(cpu->actor_registry, a->v.u, &spawned) &&
                 (spawned == t || kqvm_rtti_is_from(cpu->rtti, spawned, t))) NEXT();
+            if (kqvm_actor_cast_unchecked(cpu, a->v.u)) NEXT();
             {
                 char cast_why[300];
                 kqvm_actor_cast_refusal(cpu, a->v.u, t, cast_why, sizeof cast_why);
@@ -3483,6 +3484,10 @@ B_ACALLW: {
     uint32_t callee_timeout_ms = 0;                                   /* the target class's [actor].call_wait_timeout */
     kqvm_wait_cycle_t cycle;
     cpu->post_own_ms = kqvm_runtime_config_call_wait_timeout_ms(0);   /* a proxy's: no class here */
+    if (cpu->post_own_ms == 0 && cpu->call_deadline_ns == 0 && (RA.v.u & KQVM_ACTOR_REMOTE_BIT) != 0) {
+        /* never without a limit: the remote default, when no deadline of the chain bounds it */
+        cpu->post_own_ms = kqvm_runtime_config_remote_timeout_ms();
+    }
     cpu->post_delay_ms = kqvm_cpu_call_limit_ms(cpu, cpu->post_own_ms);
     int posted = kqvm_vm_actor_post(vm, RA.v.u, m, &RA + 1, n, KQVM_ACTOR_MSG_WAIT, &correlation, &callee_timeout_ms, &cycle,
                                    NULL);
@@ -3538,8 +3543,10 @@ B_ACALLWW: {                                   /* as actor_call_wait, at most R[
     kqvm_wait_cycle_t cycle;
     cpu->post_own_ms = within_ms;
     cpu->post_delay_ms = kqvm_cpu_call_limit_ms(cpu, within_ms);
+    cpu->post_within = 1;
     int posted = kqvm_vm_actor_post(vm, RA.v.u, m, &RA + 1, n, KQVM_ACTOR_MSG_WAIT, &correlation, &callee_timeout_ms, &cycle,
                                    NULL);
+    cpu->post_within = 0;
     cpu->post_delay_ms = 0;
     if (posted != KQVM_POST_DONE) kqvm_cpu_settle_lent(cpu);       /* not sent: its loans taken back */
     if (posted == KQVM_POST_UNCROSSABLE) {

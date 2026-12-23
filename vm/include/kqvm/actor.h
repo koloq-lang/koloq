@@ -93,6 +93,7 @@ typedef struct kqvm_actor_message {
     uint64_t gone_mark;
     uint64_t gone_actor;
     uint8_t gone_reason;
+    char* gone_detail;   /* its `detail` (malloc'd; NULL: empty) */
     /* a signal (`emit`): the type that declares it and its rank among that type's signals;
      * is_signal 0 for every other message */
     int is_signal;
@@ -122,9 +123,32 @@ typedef struct kqvm_actor_message {
      * call from another node, or the one its sender ran under; the awaits of its handling end by it
      * at the latest, and a call from another node past it does not run */
     uint64_t deadline_ns;
+    /* when it is past running (monotonic ns; 0 for never): dropped, counted, if it has not begun by then
+     * -- the deadline of a call from another node, or the one its chain of callers runs under. An
+     * `await ... within` of this process shortens `deadline_ns` alone: its message, already sent,
+     * still runs once its caller gave up (the language's 11.8 r. 4, 5). */
+    uint64_t expire_ns;
     /* the wait chain a call from another node came with (3.5 r. 20): its keys, each ended by '\n'
      * (malloc'd; NULL for none) */
     char* chain;
+    /* the caller a call from another node came with (lang.actor.call_origin): its kind, a digit, then
+     * the ten strings of the caller, each after a U+001F (malloc'd; NULL for a message of this
+     * process, whose caller is its sender) */
+    char* caller;
+    /* a message a hook (onBeforeMessage, onAfterMessage) runs in: the caller stays its message's */
+    uint8_t is_hook;
+    /* `caller` given to the actor that runs it (kqvm_actor_t.msg_caller) */
+    uint8_t caller_given;
+    /* its call id (frames.md, "The delay, the call id and CANCEL"): the one a call from another node came with (`has_call_id`); a
+     * message of this process has none until its handling reads it, which draws it then -- nobody
+     * else sees it, and it is never sent again */
+    uint8_t call_id[16];
+    uint8_t has_call_id;
+    /* its trace (call_context.h): `traceparent` '\n' `tracestate` (malloc'd; NULL for none), its
+     * sender's under a span of its own */
+    char* trace;
+    /* its call id and its trace given to the CPU that runs it (kqvm_cpu_t.msg_call_id, msg_trace) */
+    uint8_t context_given;
 
     struct kqvm_actor_message* next; /* intrusive singly-linked FIFO */
 } kqvm_actor_message_t;
@@ -134,6 +158,7 @@ typedef struct kqvm_actor_message {
  * unsupervised failure, a restart budget exhausted). */
 #define KQVM_GONE_STOPPED 1u
 #define KQVM_GONE_FAILED 2u
+#define KQVM_GONE_LOST 5u      /* the node of a watched actor of another node was declared lost */
 
 /* A watcher of an actor (lang.actor.watch), in the watched actor's list: who watches, under
  * which mark, and the function of its class's `gone`. */
@@ -162,6 +187,8 @@ typedef struct kqvm_watch_mark {
     uint64_t mark;
     uint64_t watcher_id;
     uint64_t target_id;
+    uint64_t gone_target;                /* a watch of an actor of another node (a proxy): the
+                                          * watcher's `gone`, told from here; 0 otherwise */
 } kqvm_watch_mark_t;
 
 typedef enum {
@@ -242,6 +269,9 @@ typedef struct kqvm_actor {
      * admitted in order as the mailbox empties. */
     size_t mailbox_counted;
     uint64_t mailbox_dropped;
+    /* The messages dropped because their deadline passed before they began (lang.actor's
+     * `expired()`), under mailbox_mutex. */
+    uint64_t mailbox_expired;
     kqvm_actor_message_t* overflow_head;
     kqvm_actor_message_t* overflow_tail;
     size_t overflow_count;
@@ -347,6 +377,12 @@ typedef struct kqvm_actor {
     /* the wait chain of the in-flight message from another node, as it came (malloc'd; NULL for
      * none): set and read under the lock of rt_remote.c (kqvm_remote_set_chain) */
     char* msg_chain;
+    /* the caller of the in-flight message (lang.actor.call_origin): its sender (KQVM_ACTOR_NO_SENDER
+     * for the runtime), and the text a call from another node came with, which its message gave
+     * (malloc'd, owned here; NULL for a message of this process); a hook's message keeps those of the
+     * message it runs within */
+    uint64_t msg_caller_sender;
+    char* msg_caller;
     /* the in-flight message is a signal): the type that declares it and its rank (what the
      * debugger names); written with msg_expects_reply */
     int msg_is_signal;
@@ -380,6 +416,12 @@ typedef struct kqvm_actor {
      * served is the first a node puts to sleep. Written by the worker that runs it, read by the
      * administration, both relaxed. */
     uint64_t last_served_ns;
+    /* The time its worker spent running its messages, and how many it ended: their mean is the
+     * time of a handling, which a refusal for a full mailbox advises to wait times the queue
+     * (kqvm_actor_advised_delay_ms). Written by the worker that runs it, read by a link's reader,
+     * both relaxed. */
+    uint64_t busy_ns;
+    uint64_t busy_messages;
     /* The start of the message the watchdog already flagged (cpu.message_started_ns), so that one
      * message is flagged once; the watchdog's alone. */
     uint64_t deadline_flagged_ns;
@@ -398,6 +440,48 @@ typedef struct kqvm_actor {
     /* onFailure's target, resolved with the others: a failed message of a class that does not
      * override it costs no lookup and no string. */
     uint64_t hook_failure;
+    /* A hook of the in-flight message (onBeforeMessage, onError, onFailure, onAfterMessage) that
+     * waits on an `await`: the message waits with it, and nothing of the mailbox runs meanwhile.
+     * `step` is what the message does once the hook ends (KQVM_HOOK_STEP_*, 0: no hook waits);
+     * the rest is the message's own state the hook's frame stands in for, given back then, and
+     * the roots the hook's run holds (-1: none). */
+    struct {
+        uint8_t step;
+        uint8_t handler_done;   /* onBeforeMessage: the message ended before its handler (refused) */
+        int name_slot;
+        int exc_slot;
+        kqvm_status_t status;
+        uint8_t fault_opcode;
+        uint64_t sender;
+        uint64_t exc;
+        int expects_reply;
+        int is_signal;
+        kqvm_type_id_t signal_type;
+        uint32_t signal_rank;
+        kqvm_type_id_t return_type;
+        size_t reply_slot_addr;
+        uint64_t correlation_id;
+        uint64_t remote_link;
+        uint64_t remote_correlation;
+        int is_lifecycle;
+        uint32_t fn_name_idx;
+        const kqvm_rtti_table_t* fn_names;
+    } hook_wait;
+    /* What the end of the in-flight message prepared before its hooks run, kept here so that a
+     * hook that waits finds it again: the failure a caller gets, the reply (a transfer), the
+     * frame of a reply to another node and its link, the caller held for its reply, and the
+     * step the end goes on from (KQVM_END_*, rt_admin.c). */
+    struct {
+        uint8_t step;
+        uint8_t remote;
+        kqvm_value_transfer_t* failure;
+        kqvm_val_t reply;
+        uint8_t* remote_frame;
+        size_t remote_len;
+        uint64_t remote_link;
+        struct kqvm_actor* held;              /* a caller held while its reply is copied into its heap */
+        struct kqvm_scheduler* held_sched;
+    } msg_end;
 
     /* NULL (the common case): this actor's messages dispatch on the
      * registry's own DEFAULT scheduler (`reg->scheduler`) -- ordinary
@@ -643,6 +727,10 @@ typedef struct kqvm_supervision_config {
     /* `[mailbox] limit` (0: no bound) and `when_full`. */
     uint32_t mailbox_limit;
     kqvm_mailbox_full_t when_full;
+    /* `[mailbox] expired = "drop"`: a message of this process whose deadline passed before it began
+     * does not run (kqvm_actor_message_t.expire_ns takes its deadline); "run", 0, the default: it runs
+     * with no time left, past the `within` of a caller that gave up. */
+    uint8_t expired_drop;
 
     /* `[stream] credits` (0: KQVM_STREAM_CREDITS_DEFAULT) and `when_full` ("wait", the producer
      * waits for room; "drop-oldest"): the streams its methods give (`yield`). */
@@ -814,6 +902,8 @@ typedef struct kqvm_actor_proxy {
     char* contract;                      /* the canonical name of the class or actor interface it is held by */
     uint64_t link;                       /* the link to the actor's node (link.h); 0 while there is none */
     uint64_t dropped;                    /* calls without a reply that could not leave, counted */
+    char* lost_detail;                   /* its node declared lost: the `detail` a watch of it is told
+                                          * (malloc'd); NULL while it is not */
     struct kqvm_actor_proxy* next;
 } kqvm_actor_proxy_t;
 
@@ -1205,6 +1295,15 @@ void kqvm_actor_proxy_close(kqvm_actor_registry_t* reg, uint64_t id);
 /* The link to the node of the proxy `id`'s actor (link.h; 0: none): a call through it goes by it. 0
  * when `id` names no proxy. */
 int kqvm_actor_proxy_set_link(kqvm_actor_registry_t* reg, uint64_t id, uint64_t link);
+/* Whether the node of the proxy `id`'s actor was declared lost; then the `detail` of its `gone`
+ * copied into `detail` (`cap` bytes) when it is not NULL. */
+int kqvm_actor_proxy_lost_detail(kqvm_actor_registry_t* reg, uint64_t id, char* detail, size_t cap);
+
+/* The node `node` declared lost (Actor Mesh 4.7): every proxy whose link goes to it is marked so,
+ * and every watch of one told `gone` (KQVM_GONE_LOST) with `detail`. A proxy marked already is
+ * told nothing again. The number of proxies marked. */
+size_t kqvm_actor_node_lost(kqvm_actor_registry_t* reg, const char* node, const char* detail);
+
 /* What a call through the proxy `id` needs: its link, its actor's identity and epoch, its contract
  * (copied into `url` and `contract`, `cap` bytes each). 0 when `id` names no proxy. */
 int kqvm_actor_proxy_route(kqvm_actor_registry_t* reg, uint64_t id, uint64_t* link, char* url, char* contract, size_t cap,
@@ -1709,6 +1808,25 @@ size_t kqvm_runtime_config_pool_threads(const char* name, size_t name_len);
  * `[runtime].call_wait_timeout`; always 0 once disabled (below). */
 uint32_t kqvm_runtime_config_call_wait_timeout_ms(uint32_t callee_ms);
 
+/* How long an `await` of an actor of another node waits when nothing else bounds it, in ms:
+ * `kqvm --remote-timeout`, else `[runtime].remote_timeout`, else 30 s (Actor Mesh 2.4 r. 1); never
+ * without a limit, but 0 once call timeouts are disabled (below). */
+#define KQVM_REMOTE_TIMEOUT_DEFAULT_MS 30000u
+uint32_t kqvm_runtime_config_remote_timeout_ms(void);
+
+/* `kqvm --remote-timeout`: `ms` (at least 1), which runtime.toml does not replace. */
+void kqvm_runtime_config_set_remote_timeout_ms(uint32_t ms);
+
+/* `[membership] heartbeat` and `retired_after`, in ms: how often a quiet link carries a HEARTBEAT,
+ * and how long a silent peer keeps its link, and a node whose link is lost and not opened again is
+ * not yet declared lost (Actor Mesh 4.7). One written alone moves the default of the other: the
+ * heartbeat is half of retired_after when that is shorter than 2 s, retired_after twice the
+ * heartbeat when that is longer than 15 s. */
+#define KQVM_MEMBERSHIP_HEARTBEAT_DEFAULT_MS 1000u
+#define KQVM_MEMBERSHIP_RETIRED_AFTER_DEFAULT_MS 30000u
+uint32_t kqvm_runtime_config_heartbeat_ms(void);
+uint32_t kqvm_runtime_config_retired_after_ms(void);
+
 /* No `=>` timeout at all, whatever is configured: under the debugger, where
  * a breakpoint in the callee must not make its caller fail (a paused
  * callee would otherwise time the call out). */
@@ -1836,6 +1954,28 @@ static inline void kqvm_actor_last_served_set(kqvm_actor_t* actor, uint64_t ns) 
 #endif
 }
 
+/* Adds `ns` of a worker's time on `actor`'s message, and one message ended when `ended`. */
+static inline void kqvm_actor_busy_add(kqvm_actor_t* actor, uint64_t ns, int ended) {
+#if defined(_MSC_VER)
+    *(volatile uint64_t*)&actor->busy_ns = actor->busy_ns + ns;
+    if (ended) *(volatile uint64_t*)&actor->busy_messages = actor->busy_messages + 1u;
+#else
+    __atomic_store_n(&actor->busy_ns, __atomic_load_n(&actor->busy_ns, __ATOMIC_RELAXED) + ns, __ATOMIC_RELAXED);
+    if (ended) {
+        __atomic_store_n(&actor->busy_messages, __atomic_load_n(&actor->busy_messages, __ATOMIC_RELAXED) + 1u,
+                         __ATOMIC_RELAXED);
+    }
+#endif
+}
+
+/* How long a caller refused for `actor`'s full mailbox is advised to wait, in milliseconds: the mean
+ * time of its handlings times the `queued` messages, from 100 ms to 30 s; 1 s before any handling
+ * ended. */
+#define KQVM_ADVISED_DELAY_MIN_MS 100u
+#define KQVM_ADVISED_DELAY_MAX_MS 30000u
+#define KQVM_ADVISED_DELAY_UNMEASURED_MS 1000u
+uint32_t kqvm_actor_advised_delay_ms(const kqvm_actor_t* actor, size_t queued);
+
 /* The epoch a restart in place gives `actor`'s fresh instance, before its first message: the
  * runtime's, when it sets this hook; otherwise the next after the abandoned instance's. */
 extern uint64_t (*kqvm_actor_epoch_hook)(kqvm_actor_t* actor);
@@ -1845,13 +1985,15 @@ extern uint64_t (*kqvm_actor_epoch_hook)(kqvm_actor_t* actor);
  * `out_dropped`, unlinked: the caller fails its sender's wait and destroys it. `signal`, when
  * the message is one, is kept in the message; a full mailbox under "wait" refuses a signal, as
  * under "reject", and counts it: a signal never waits. NULL for every other message. `deadline_ns`:
- * the deadline of its chain of callers (kqvm_actor_message_t.deadline_ns; 0 for none). */
+ * the deadline its handling runs under (kqvm_actor_message_t.deadline_ns; 0 for none), `expire_ns`
+ * the one past which it does not run (kqvm_actor_message_t.expire_ns). `trace`: its
+ * trace (kqvm_actor_message_t.trace; NULL for none), which the message takes, freed on a failure. */
 kqvm_mailbox_offer_t kqvm_actor_mailbox_offer(kqvm_actor_t* actor, uint64_t method_id, const kqvm_val_t* args,
                                             uint32_t arg_count, uint64_t sender_id, kqvm_actor_msg_kind_t kind,
                                             uint64_t correlation_id, uint64_t admit_token,
                                             kqvm_actor_message_t** out_dropped, const kqvm_actor_signal_t* signal,
                                             struct kqvm_call_context* ctx, struct kqvm_cancel_token* token,
-                                            uint64_t deadline_ns);
+                                            uint64_t deadline_ns, uint64_t expire_ns, char* trace);
 
 /* Posts a message to the back of `actor`'s mailbox. Copies `args`
  * (`arg_count` kqvm_val_t) into a freshly allocated array owned by the
@@ -1889,9 +2031,10 @@ int kqvm_actor_mailbox_post(kqvm_actor_t* actor, uint64_t method_id, const kqvm_
  */
 /* Posts `Watcher.gone` (`method_id`, the watcher class's function) to `actor`: a message
  * with no sender, outside the mailbox's bound, carrying `mark`, the actor gone and why
- * (KQVM_GONE_*). 0 when an allocation fails. The caller schedules it. */
+ * (KQVM_GONE_*), and its `detail` (copied; NULL: empty). 0 when an allocation fails. The caller
+ * schedules it. */
 int kqvm_actor_mailbox_post_gone(kqvm_actor_t* actor, uint64_t method_id, uint64_t mark, uint64_t gone_actor,
-                                uint8_t reason);
+                                uint8_t reason, const char* detail);
 
 /* The deterministic mode's fault `reorder` (determinism.h): the message last posted to `actor`
  * overtakes some of the program's messages waiting before it -- it goes before the
@@ -1906,17 +2049,30 @@ int kqvm_actor_mailbox_post_and_schedule(struct kqvm_scheduler* sched, kqvm_acto
 /* A call from another node posted to `actor` and scheduled, as kqvm_actor_mailbox_post_and_schedule:
  * without a sender nor a correlation of this process, its reply going back by `link` under the
  * caller's `remote_correlation` (remote.h), not run past `deadline_ns` (monotonic; 0 for none) nor once
- * `token` is cancelled (a reference taken over; NULL for none), with the wait chain `chain` it came
- * with (taken over; NULL for none). 0 when an allocation fails (`token` released, `chain` freed). */
+ * `token` is cancelled (a reference taken over; NULL for none), under the call context `ctx` its
+ * caller sent (the values it inherits; a reference taken over, NULL for none), with the wait chain
+ * `chain` it came with and its caller's text `caller` (kqvm_actor_message_t.caller), both taken over
+ * (NULL for none), its call id `call_id` (16 bytes) and its trace `trace` (taken over; NULL for none).
+ * Its sender is `sender_id`: the proxy of the actor that sent it, when that actor has an identity,
+ * KQVM_ACTOR_NO_SENDER otherwise.
+ * It counts under the bound of the actor's class (`[mailbox] limit`) as a call of this process does,
+ * and never waits for room nor takes another's: a full mailbox refuses it before it enters.
+ * 1 posted; 0 when an allocation fails; KQVM_REMOTE_POST_FULL refused for a full mailbox,
+ * `*retry_ms` the delay advised (kqvm_actor_advised_delay_ms). Unless posted, `args` stay the
+ * caller's, `token` and `ctx` are released, `chain`, `caller` and `trace` freed. */
+#define KQVM_REMOTE_POST_FULL (-1)
 int kqvm_actor_mailbox_post_remote(struct kqvm_scheduler* sched, kqvm_actor_t* actor, uint64_t method_id,
                                   const kqvm_val_t* args, uint32_t arg_count, kqvm_actor_msg_kind_t kind, uint64_t link,
                                   uint64_t remote_correlation, uint64_t deadline_ns, struct kqvm_cancel_token* token,
-                                  char* chain);
+                                  struct kqvm_call_context* ctx, char* chain, char* caller, const uint8_t* call_id,
+                                  char* trace, uint64_t sender_id, uint32_t* retry_ms);
 /* The same, not scheduled: the caller holds the scheduler's lock, or there is none. */
 int kqvm_actor_mailbox_post_remote_unscheduled(kqvm_actor_t* actor, uint64_t method_id, const kqvm_val_t* args,
                                               uint32_t arg_count, kqvm_actor_msg_kind_t kind, uint64_t link,
                                               uint64_t remote_correlation, uint64_t deadline_ns,
-                                              struct kqvm_cancel_token* token, char* chain);
+                                              struct kqvm_cancel_token* token, struct kqvm_call_context* ctx,
+                                              char* chain, char* caller, const uint8_t* call_id, char* trace,
+                                              uint64_t sender_id, uint32_t* retry_ms);
 
 /* Posts a message as kqvm_actor_mailbox_post does, with what an image's record of it holds: its
  * first arrival (ms since the epoch, 0 when not noted) and the bytes of its record from its

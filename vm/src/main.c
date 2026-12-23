@@ -28,10 +28,12 @@
 #include "kqvm/log_host.h"
 #include "kqvm/resource_host.h"
 #include "kqvm/link.h"
+#include "kqvm/remote.h"
 #include "kqvm/call_context.h"
 #include "kqvm/cpu.h"
 #include "kqvm/profile.h"
 #include "kqvm/names.h"
+#include "kqvm/timespan.h"
 #if KQVM_ENABLE_DEBUG
 #include "kqvm/dap.h"
 
@@ -287,7 +289,7 @@ static int kqvm_size_from_env(const char* name, size_t* size) {
  * program, and kqvm's own main below. */
 /* The usage lines, on `out`: on standard error when no program is given, in `--help`. */
 static void kqvm_print_usage(FILE* out) {
-    fprintf(out, "usage: kqvm [--heap-size N] [--stack-size N] [--workers N] [-l DIR]... [--dynlib-size N] [--dynlib-allow LIST] [--frozen-size N] [--frozen-remote-share P] [--limit CLASSES] [--type-table N|max] [--deterministic [--seed N] [--faults SPEC] [--schedule-log FILE]] [--host [--node NAME]] [--] <file.kqx> [args...]\n"
+    fprintf(out, "usage: kqvm [--heap-size N] [--stack-size N] [--workers N] [-l DIR]... [--dynlib-size N] [--dynlib-allow LIST] [--frozen-size N] [--frozen-remote-share P] [--remote-timeout DURATION] [--limit CLASSES] [--type-table N|max] [--deterministic [--seed N] [--faults SPEC] [--schedule-log FILE]] [--host [--node NAME]] [--] <file.kqx> [args...]\n"
                  "       kqvm --layouts <file.kqx>    its classes', structs' and enums' layouts, not run\n"
                  "       kqvm --descriptor-keys | --check-descriptor <file>... | --check-runtime-config <file>...\n"
                  "       kqvm --abi | --accepts-abi <identity> | --version | --help\n");
@@ -307,6 +309,8 @@ static void kqvm_print_help(void) {
            "  --dynlib-allow LIST       the dynamic libraries the program may load, comma-separated\n"
            "  --frozen-size SIZE        the frozen region (default 64M; 0 allows none)\n"
            "  --frozen-remote-share P   its share, in percent, for values frozen for other nodes' messages (25)\n"
+           "  --remote-timeout DURATION how long an await of another node's actor waits when nothing else\n"
+           "                            bounds it (30s, 500ms, 2m; at least 1ms; [runtime].remote_timeout; default 30s)\n"
            "  --limit CLASSES           a limited program: refuse the natives of system, process, service\n"
            "  --type-table N|max        the entries of the program's type table (default max)\n"
            "  --deterministic           one worker per pool, what the run draws drawn from a seed\n"
@@ -430,7 +434,7 @@ static int kqvm_run(int argc, char** argv) {
         }
         if (strcmp(argv[i], "--node") == 0 && i + 1 < argc) {
             /* the node's identity, which its links' handshakes give (net.link) */
-            if (argv[i + 1][0] == '\0' || strlen(argv[i + 1]) > KQVM_LINK_NODE_MAX) {
+            if (argv[i + 1][0] == '\0' || strlen(argv[i + 1]) > KQVM_LINK_NODE_MAX || strchr(argv[i + 1], 0x1F) != NULL) {
                 fprintf(stderr, "kqvm: invalid --node value\n");
                 return 1;
             }
@@ -527,6 +531,18 @@ static int kqvm_run(int argc, char** argv) {
             i++;
             continue;
         }
+        if (strcmp(argv[i], "--remote-timeout") == 0 && i + 1 < argc) {
+            /* never without a limit (Actor Mesh 2.4 r. 1): 0 and what is no duration are refused */
+            int64_t ns = 0;
+            if (!kqvm_timespan_parse_ns(argv[i + 1], strlen(argv[i + 1]), &ns) || ns < 1000000LL ||
+                ns / 1000000LL > 0x7FFFFFFFLL) {
+                fprintf(stderr, "kqvm: invalid --remote-timeout value (a duration from 1ms, e.g. 30s)\n");
+                return 1;
+            }
+            kqvm_runtime_config_set_remote_timeout_ms((uint32_t)(ns / 1000000LL));
+            i++;
+            continue;
+        }
         if (strcmp(argv[i], "--type-table") == 0 && i + 1 < argc) {
             /* `max`, or a count of entries: the program's type table, shared with its libraries */
             uint64_t v = strcmp(argv[i + 1], "max") == 0 ? KQVM_DYNLIB_MAX_TYPE_TABLE : kqvm_parse_size(argv[i + 1]);
@@ -549,7 +565,7 @@ static int kqvm_run(int argc, char** argv) {
                 "--abi", "--accepts-abi", "--check-descriptor", "--check-runtime-config", "--descriptor-keys",
                 "--deterministic", "--dynlib-allow", "--dynlib-size", "--faults", "--frozen-remote-share",
                 "--frozen-size", "--heap-size", "--help", "--host", "--layouts", "--lib-dir", "--limit", "--node",
-                "--schedule-log", "--seed", "--stack-size", "--type-table", "--version", "--workers",
+                "--remote-timeout", "--schedule-log", "--seed", "--stack-size", "--type-table", "--version", "--workers",
 #if KQVM_ENABLE_DEBUG
                 "--dap-listen", "--dap-server", "--isolated",
 #endif
@@ -779,6 +795,7 @@ static int kqvm_run(int argc, char** argv) {
             return 1;
         }
     }
+    kqvm_link_set_heartbeat(kqvm_runtime_config_heartbeat_ms(), kqvm_runtime_config_retired_after_ms());
     if (deterministic) {
         /* before any thread: the streams are fixed for the whole run */
         if (!seed_given) {
@@ -842,10 +859,10 @@ static int kqvm_run(int argc, char** argv) {
     }
     if (!timers_up) {
         fprintf(stderr, "kqvm: error[KQVM-E307]: failed to start the actor timer manager\n");
+        kqvm_frozen_helper_stop(&frozen_region);    /* its requests post to the actors: before their scheduler goes */
         kqvm_scheduler_shutdown(&sched);
         kqvm_scheduler_destroy(&sched);
         kqvm_signal_manager_destroy();
-        kqvm_frozen_helper_stop(&frozen_region);
     kqvm_actor_registry_destroy(&actor_registry);
         if (root_globals.mutex != NULL) pal_mutex_destroy(root_globals.mutex);
         kqvm_frozen_region_destroy(&frozen_region);
@@ -864,10 +881,10 @@ static int kqvm_run(int argc, char** argv) {
     if (!restarts_up) {
         fprintf(stderr, "kqvm: error[KQVM-E307]: failed to start the actor restart scheduler\n");
         kqvm_timer_manager_shutdown(&timers);
+        kqvm_frozen_helper_stop(&frozen_region);    /* its requests post to the actors: before their scheduler goes */
         kqvm_scheduler_shutdown(&sched);
         kqvm_scheduler_destroy(&sched);
         kqvm_signal_manager_destroy();
-        kqvm_frozen_helper_stop(&frozen_region);
     kqvm_actor_registry_destroy(&actor_registry);
         kqvm_timer_manager_destroy(&timers);
         if (root_globals.mutex != NULL) pal_mutex_destroy(root_globals.mutex);
@@ -1007,16 +1024,18 @@ static int kqvm_run(int argc, char** argv) {
         }
         kqvm_vm_free(&vm);
     }
+    kqvm_remote_stop();                            /* the membership tells watchers: before the scheduler goes */
     kqvm_timer_manager_shutdown(&timers);          /* both stop and join their thread before the scheduler goes */
     kqvm_restart_scheduler_shutdown(&restarts);
+    kqvm_frozen_helper_stop(&frozen_region);    /* its requests post to the actors: before their scheduler goes */
     kqvm_scheduler_shutdown(&sched);
     kqvm_scheduler_destroy(&sched);
     kqvm_signal_manager_destroy();
-    kqvm_frozen_helper_stop(&frozen_region);
     kqvm_actor_registry_destroy(&actor_registry);
     kqvm_timer_manager_destroy(&timers);
     kqvm_restart_scheduler_destroy(&restarts);
     kqvm_call_context_release(cpu.call_ctx);      /* the root's own context and token (context_set) */
+    free(cpu.msg_trace);                          /* the program's own trace (trace_begin) */
     kqvm_cancel_token_release(cpu.call_token);
     if (root_globals.mutex != NULL) pal_mutex_destroy(root_globals.mutex);
     {

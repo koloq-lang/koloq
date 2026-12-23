@@ -178,7 +178,7 @@ int kqvm_native_dispatch_serialize(kqvm_cpu_t* cpu, uint32_t native_id);
 #endif
 
 #if KQVM_ENABLE_FS
-/* Covers all 25 `fs` ids (fs.kq: FS_EXISTS 0x0A01 .. FS_SET_MODE 0x0A1D),
+/* Covers all 26 `fs` ids (fs.kq: FS_EXISTS 0x0A01 .. FS_IS_PRIVATE 0x0A1E),
  * all wired -- this band also CONTAINS `fs.watch`'s own 4 ids (0x0A13-
  * 0x0A16, KQVM_ENABLE_FS_WATCH below): kqvm_native_dispatch_fs's own
  * switch (fs_natives.c) delegates those 4 cases to
@@ -188,7 +188,7 @@ int kqvm_native_dispatch_serialize(kqvm_cpu_t* cpu, uint32_t native_id);
  * top-level module-range entry would never be reached.
  */
 #define KQVM_NATIVE_ID_FS_MIN 0x0A01u
-#define KQVM_NATIVE_ID_FS_MAX 0x0A1Du
+#define KQVM_NATIVE_ID_FS_MAX 0x0A1Eu
 int kqvm_native_dispatch_fs(kqvm_cpu_t* cpu, uint32_t native_id);
 #endif
 
@@ -376,12 +376,13 @@ void kqvm_net_socket_release(int64_t handle);
 #endif
 
 #if KQVM_ENABLE_NET
-/* `net.link` (12 ids, 0x1D01-0x1D0C): the links to other nodes a node holds (link.h), given
+/* `net.link` (15 ids, 0x1D01-0x1D0F): the links to other nodes a node holds (link.h), given
  * their two connections by `adopt` and `adopt_local`; the actors of the node bound to their
  * identities (`bind`), and references to actors by theirs (`remote`). Only in a node (`kqvm --host
- * --node`), and in the natives that touch the whole process (native_mask.h). */
+ * --node`, or a program that made itself a participant, `participate`), and in the natives that
+ * touch the whole process (native_mask.h). */
 #define KQVM_NATIVE_ID_LINK_MIN 0x1D01u
-#define KQVM_NATIVE_ID_LINK_MAX 0x1D0Cu
+#define KQVM_NATIVE_ID_LINK_MAX 0x1D0Fu
 int kqvm_native_dispatch_link(kqvm_cpu_t* cpu, uint32_t native_id);
 #endif
 

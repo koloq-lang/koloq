@@ -42,7 +42,8 @@
 0x0701–0x0711  text            0x1301–0x1308  regex
 0x0801–0x0802  random
 0x0901–0x0907  os
-0x0A01–0x0A1D  fs  (of which 0x0A13–0x0A16: fs.watch)
+0x0A01–0x0A1E  fs  (of which 0x0A13–0x0A16: fs.watch)
+0x1D01–0x1D0F  net.link
 0x1F01–0x1F02  lang.vm
 0x2001–0x200A  metrics, metrics.health
 ```
@@ -164,6 +165,60 @@ the compiler emits them for `self.stop()` and for
   registry or without a timer manager, it faults. Timers without an initial delay go
   through the instructions `actor_schedule_timer` (`ATIMER`) and `actor_schedule_once`
   (`AONCE`) ([15.15](15-actors.md#1515-timers)).
+
+**The caller of a message**, `0x0537` `ACTOR_MESSAGE_CALLER` (`lang.actor.call_origin`), a `case`
+of `src/core/rt_natives.c`: `() -> string`, the kind of the caller (a digit, `1` actor, `2`
+program, `5` runtime here; `3` and `4` come from another node) then its ten strings, each after a
+U+001F, in the order of `CallOrigin`: package, application, signer, level, namespace, node, actor,
+principal, user, user namespace. `lang.actor` cuts it into the structure.
+
+- A message of this process keeps no text: the actor keeps its sender
+  (`kqvm_actor_t.msg_caller_sender`, set by `kqvm_vm_actor_setup_message`), and the native makes the
+  caller from it (`kqvm_remote_caller_of`, `src/core/rt_remote.c`) -- the runtime for a message
+  without a sender (a timer, a watch's news, a lifecycle message), the program for the root's, an
+  actor else, by its identity when it is bound. The package and the namespace are what the program
+  gave (`LINK_IDENTITY`), the node this one's. The actor's identity is read when the native is
+  called: an actor unbound after sending is read without it.
+- A call from another node keeps the text its `MESSAGE` gave (`kqvm_actor_message_t.caller`, given
+  to `kqvm_actor_t.msg_caller` when it runs: no copy), with `principal` replaced by the user the
+  link proved (`kqvm_link_peer_user`). Two fields are proven: `node`, refused unless it is the
+  link's peer (`REFUSAL` reason 1), and `principal`. The others -- the kind (any of 1 to 5),
+  package, application, namespace, actor -- are what the sending node declares. A caller whose
+  strings hold a U+001F or a NUL is refused (reason 6).
+- A hook's message (`onBeforeMessage`, `onAfterMessage`; `kqvm_actor_message_t.is_hook`) leaves the
+  caller of the message it runs within. Outside a message (the root's code), the program.
+
+**The call id and the trace of a message**, three `case`s of `src/core/rt_natives.c` beside it
+(`lang.actor.message_id`, `trace_id`, `trace_begin`; the forms and their helpers in
+`call_context.h`):
+
+- `0x0535` `ACTOR_MESSAGE_ID`, `() -> string`: the call id of the message the CPU runs, 32 lowercase
+  hexadecimal digits (`kqvm_cpu_t.msg_call_id`). A call from another node keeps the one its
+  `MESSAGE` came with; a message of this process gets none when it is posted
+  (`msg_call_id_state` 1) and draws it from the system's secure generator (`pal_random_bytes`) the
+  first time its handling reads it -- a local message is never sent again, so nobody tells the
+  difference, and posting costs nothing. `""` outside a message (the root), for a signal and for a
+  lifecycle message (`msg_call_id_state` 0). The message gives its id and its trace to the CPU once
+  (`kqvm_actor_message_t.context_given`), as its caller: a hook's message keeps them.
+- `0x0536` `ACTOR_TRACE_ID`, `() -> string`: the 32 digits of the trace id of
+  `kqvm_cpu_t.msg_trace` (`traceparent` '\n' `tracestate`, malloc'd), `""` without one. A message a
+  handling sends carries that trace under a parent id drawn anew (`kqvm_trace_child`, in
+  `kqvm_vm_actor_offer` and `kqvm_remote_post`); a timer, a signal and the other messages of the
+  runtime carry none.
+- `0x0538` `ACTOR_TRACE_BEGIN`, `(traceparent: string, tracestate: string) -> bool`: the root takes a
+  trace as its own (`msg_trace` of its CPU, freed at the end of `main.c`). `false` in an actor, for a
+  `traceparent` other than W3C version 00 with ids not all zeros (`kqvm_traceparent_valid`), and
+  out of memory. A `tracestate` over 512 bytes or with a byte outside the printable ASCII is
+  dropped.
+
+**The calls an actor dropped past their deadline**, `0x0539` `ACTOR_EXPIRED` (`lang.actor`'s
+`ActorInfo.expired()`), a `case` of `src/core/rt_natives.c`: `(a: Actor) -> int64`,
+`kqvm_actor_t.mailbox_expired` read under the mailbox's lock; -1 for no actor. A message is
+dropped as it would begin (`kqvm_actor_run_one_message`, `src/core/rt_hooks.c`) when
+`kqvm_actor_message_t.expire_ns` has passed: a call from another node's deadline, its chain's,
+or its caller's `within` when its class says `[mailbox] expired = "drop"`
+(`kqvm_supervision_config_t.expired_drop`). A local call a future waits for fails it with an
+ActorTimeoutException made in the callee's heap and moved to the caller, as `"drop-oldest"` does.
 
 ## 14.3 `root`: the language runtime
 
@@ -387,7 +442,7 @@ Range `0x1401`–`0x1408`, `src/native/compress_natives.c`. Dependency: the syst
 
 ## 14.7 `fs`
 
-Range `0x0A01`–`0x0A1D`, `src/native/fs_natives.c`. State: the lock table. Calls to
+Range `0x0A01`–`0x0A1E`, `src/native/fs_natives.c`. State: the lock table. Calls to
 the system go through the PAL (`pal_fs_*`, `pal_file_info`, `pal_dir_*`).
 
 | id | name | role |
@@ -413,11 +468,12 @@ the system go through the PAL (`pal_fs_*`, `pal_file_info`, `pal_dir_*`).
 | `0x0A13`–`0x0A16` | | `fs.watch`, delegated to `fs_watch_natives.c` (14.8) |
 | `0x0A17` | `FS_LOCK` | lock on a whole file, shared or exclusive (`pal_fs_lock`); **blocking** if `blocking = true` |
 | `0x0A18` | `FS_UNLOCK` | release the lock |
-| `0x0A19` | `FS_MKDIR_MODE` | `FS_MKDIR` with permissions (`pal_fs_mkdir_mode`): each directory **created**, parents included, receives the mode (masked by the `umask`); true if the path is a directory at the end; mode ignored on Windows |
+| `0x0A19` | `FS_MKDIR_MODE` | `FS_MKDIR` with permissions (`pal_fs_mkdir_mode`): each directory **created**, parents included, receives the mode (masked by the `umask`); true if the path is a directory at the end; on Windows a mode with nothing for the group and the others (`mode & 077 == 0`) gives the directory a protected access list for the user and SYSTEM alone, any other mode is ignored |
 | `0x0A1A` | `FS_REPLACE` | rename, replacing the destination (`os.replace`; `rename`, `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`) — the atomic write |
 | `0x0A1B` | `FS_IS_EXECUTABLE` | a regular file the user can execute (`pal_fs_is_executable`) |
 | `0x0A1C` | `FS_MODE` | permission bits, `-1` if unreadable (`pal_fs_mode`) |
 | `0x0A1D` | `FS_SET_MODE` | `chmod` (`pal_fs_set_mode`); success boolean |
+| `0x0A1E` | `FS_IS_PRIVATE` | `1` if the path is for its user alone, `0` if not, `-1` if unreadable (`pal_fs_is_private`: owner and `mode & 077` under POSIX, owner and allowing ACEs under Windows) |
 
 - The tests (`EXISTS`, `IS_*`) return `false` on a missing or inaccessible path; the
   actions return a success boolean.
@@ -1225,7 +1281,40 @@ executable (`kqvm_bind_libraries`).
   the next allocation (the instance created by `CREATE`, the value returned by
   `INVOKE` before its `Any` is allocated).
 
-## 14.30 `lang.vm`
+## 14.30 `net.link`
+
+Range `0x1D01`–`0x1D0F`, `src/native/link_natives.c`, over `src/core/link.c` (the links) and
+`src/core/rt_remote.c` (the identities). Class `process` of the mask (`kqvm.md` 7.1); an isolated
+copy refuses the whole family. Only in a node: `kqvm --host` with its identity (`--node`), or a
+participant, a program that gave itself one (`LINK_PARTICIPATE`); elsewhere `LINK_ADOPT`,
+`LINK_BIND`, `LINK_REMOTE` and `LINK_MOVED` refuse.
+
+| id | name | role |
+|---|---|---|
+| `0x1D01` | `LINK_ADOPT` | `(peer, control, data, tls) -> int64`: the two connections taken out of `net.socket`'s or `net.tls`'s table, the handshake made on a background thread; the link's handle, open or refused, `0` when nothing could be kept |
+| `0x1D02` | `LINK_IS_OPEN` | `(h) -> bool` |
+| `0x1D03` | `LINK_PEER` | `(h) -> string`: the peer's identity |
+| `0x1D04` | `LINK_REASON` | `(h) -> string`: why it is refused or lost |
+| `0x1D05` | `LINK_STATUS` | `(h) -> int32`: open, refused or lost |
+| `0x1D06` | `LINK_CLOSE` | `(h) -> bool`: whether it was open |
+| `0x1D07` | `LINK_WATCH` | `(h) -> bool`: the calling actor told when the link is lost |
+| `0x1D08` | `LINK_IS_NODE` | `() -> bool`: a node or a participant |
+| `0x1D09` | `LINK_BIND` | `(actor, url, epoch, since) -> int32`: `0` bound; `1` not a node; `2` the actor nil or not of this node; `3` the identity empty or too long; `4` another actor bound to it; `5` out of memory; `6` `since` > `epoch` |
+| `0x1D0A` | `LINK_UNBIND` | `(url) -> bool`: whether an actor was bound to it |
+| `0x1D0B` | `LINK_REMOTE` | `<I>(h, url, epoch, probe) -> I`: a reference typed by the contract `I`, the actor bound here or its proxy; throws `LinkException` |
+| `0x1D0C` | `LINK_MOVED` | `(url, node) -> int32`: `0` noted; `1` not a node; `3` the identity empty or too long; `5` out of memory; `7` the node empty or too long; `8` the node is this one |
+| `0x1D0D` | `LINK_DECLARE_LOST` | `(node, cause) -> int32`: `0` declared; `1` not a node; `5` out of memory; `7` the node empty or too long; `8` the node is this one |
+| `0x1D0E` | `LINK_PARTICIPATE` | `(name) -> int32`: `0` the program holds links under `name` from now on; `1` a participant already; `2` `--node` gave it another identity; `3` the name empty, holding a NUL or a U+001F, or longer than 255 bytes |
+| `0x1D0F` | `LINK_IDENTITY` | `(package, namespace) -> int32`: what this program writes as the package and the namespace of its messages' caller, once; `0` given; `1` given already; `3` a part longer than 255 bytes, or holding a NUL or a U+001F |
+
+- `LINK_PARTICIPATE` claims the state by a compare-and-swap (`kqvm_link_participate`,
+  `src/core/link.c`): two actors that call it at once, one wins, the other is told `1`. The
+  identity is written before the state is published, so that `kqvm_link_is_participant` read
+  as true implies the identity is set. A participant does not stop an actor alone when it
+  fails (`actor_registry.fatal_stops_actor`, which `--host` sets): the program keeps its own
+  rule.
+
+## 14.31 `lang.vm`
 
 Range `0x1F01`–`0x1F04`, `src/native/vm_natives.c`. Reads only; class `process` of the mask
 (`kqvm.md` 7.1), as the administration of the actors.
@@ -1260,7 +1349,7 @@ Range `0x1F01`–`0x1F04`, `src/native/vm_natives.c`. Reads only; class `process
 - `VM_PACKAGE` and `VM_BUS_NAMES` read what the loader kept of the program's metadata section
   (`kqvm_program_t.package_text`, `bus_text`, `src/core/program.c`; `kqx.md` §10), from the
   program, module 0, whatever module calls them.
-## 14.31 `metrics`
+## 14.32 `metrics`
 
 Range `0x2001`–`0x200A`, `src/native/metrics_natives.c`. Class `service` of the mask
 (`kqvm.md` 7.1), as `log`. The store of the whole process: the families (a name, a kind, its
@@ -1290,7 +1379,7 @@ whole store. Nothing is freed before the process ends: the store holds 4096 fami
   order they were made; a whole number under 2^53 in full, another in the shortest form that
   reads back the same. A histogram's buckets are kept per bound and cumulated when written.
 
-## 14.32 Invariants to preserve
+## 14.33 Invariants to preserve
 
 - **A published identifier never changes and is never reused**: an identifier without
   a native (`0x1707`, `0x0010`, `0x0204`) stays a hole.

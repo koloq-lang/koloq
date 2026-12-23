@@ -9,7 +9,9 @@
  * - the watcher's set of marks not told yet: `Watcher.gone` runs only when its mark is still
  *   there, and takes it -- `unwatch` taking the mark first is what makes "nothing after
  *   unwatch" exact;
- * - the registry's table mark -> (watcher, watched), by which `unwatch` finds both.
+ * - the registry's table mark -> (watcher, watched), by which `unwatch` finds both; a watch of an
+ *   actor of another node (a proxy) lives there alone, with the watcher's `gone`, until the
+ *   actor's node is declared lost (kqvm_actor_node_lost).
  * Locks: the registry's, then one actor's mailbox_mutex at a time, never two actors' together:
  * two watches crossed from two threads cannot deadlock. */
 #include <string.h>
@@ -17,6 +19,7 @@
 #include "kqvm/actor.h"
 #include "kqvm/actor_glue.h"
 #include "kqvm/cpu.h"
+#include "kqvm/link.h"
 #include "kqvm/native.h"
 #include "kqvm/pal.h"
 #include "kqvm/rtti.h"
@@ -46,6 +49,7 @@ static uint64_t watch_table_add_locked(kqvm_actor_registry_t* reg, uint64_t watc
     e->mark = mark;
     e->watcher_id = watcher_id;
     e->target_id = target_id;
+    e->gone_target = 0;
     return mark;
 }
 
@@ -112,20 +116,21 @@ static int marks_take_locked(kqvm_actor_t* actor, uint64_t mark) {
 
 /* ---- telling a watcher ------------------------------------------------------------------------ */
 
-/* `Watcher.gone` posted to `watcher_id`, and scheduled; nothing for an actor unknown. */
+/* `Watcher.gone` posted to `watcher_id`, with its `detail` (NULL: empty), and scheduled; nothing for
+ * an actor unknown. */
 static void post_gone(kqvm_actor_registry_t* reg, uint64_t watcher_id, uint64_t gone_target, uint64_t mark,
-                      uint64_t gone_actor, uint8_t reason) {
+                      uint64_t gone_actor, uint8_t reason, const char* detail) {
     kqvm_actor_t* watcher = kqvm_actor_lookup(reg, watcher_id);
     if (watcher == NULL) {
         return;
     }
     kqvm_scheduler_t* sched = kqvm_actor_dispatch_scheduler(reg, watcher);
     if (sched == NULL) {
-        (void)kqvm_actor_mailbox_post_gone(watcher, gone_target, mark, gone_actor, reason);
+        (void)kqvm_actor_mailbox_post_gone(watcher, gone_target, mark, gone_actor, reason, detail);
         return;
     }
     pal_mutex_lock(sched->mutex);
-    if (kqvm_actor_mailbox_post_gone(watcher, gone_target, mark, gone_actor, reason)) {
+    if (kqvm_actor_mailbox_post_gone(watcher, gone_target, mark, gone_actor, reason, detail)) {
         sched->pending++;
         kqvm_scheduler_enqueue_locked(sched, watcher);
     }
@@ -162,7 +167,7 @@ void kqvm_actor_gone(kqvm_actor_registry_t* reg, kqvm_actor_t* actor, uint8_t re
     }
     while (reversed != NULL) {
         kqvm_watch_entry_t* next = reversed->next;
-        post_gone(reg, reversed->watcher_id, reversed->gone_target, reversed->mark, actor->id, reason);
+        post_gone(reg, reversed->watcher_id, reversed->gone_target, reversed->mark, actor->id, reason, NULL);
         pal_free(reversed);
         reversed = next;
     }
@@ -236,6 +241,31 @@ int kqvm_native_actor_watch(kqvm_cpu_t* cpu) {
         kqvm_native_write_stack(cpu, delta, kqvm_val_i64(KQVM_TYPE_INT64, (int64_t)mark));
         return 1;
     }
+    if ((target_id & KQVM_ACTOR_REMOTE_BIT) != 0 && kqvm_actor_proxy_describe(reg, target_id, NULL, 0, NULL)) {
+        /* an actor of another node: the watch is held here, in the table, until its node is
+         * declared lost; a link cut alone tells nothing (Actor Mesh 2.10 r. 10) */
+        int kept = 0;
+        pal_mutex_lock(reg->mutex);
+        for (size_t i = 0; i < reg->watch_mark_count; i++) {
+            if (reg->watch_marks[i].mark == mark) {
+                reg->watch_marks[i].gone_target = gone_target;
+                kept = 1;
+                break;
+            }
+        }
+        pal_mutex_unlock(reg->mutex);
+        if (kept) {
+            /* its node declared lost already: told at once (2.10 r. 15). Read after the mark is
+             * kept, so that a declaration between the two finds it; if both tell, the watcher's
+             * `gone` runs once, for the mark it still holds. */
+            char detail[KQVM_LINK_REASON_MAX + KQVM_LINK_NODE_MAX + 32];
+            if (kqvm_actor_proxy_lost_detail(reg, target_id, detail, sizeof detail)) {
+                post_gone(reg, watcher_id, gone_target, mark, target_id, KQVM_GONE_LOST, detail);
+            }
+            kqvm_native_write_stack(cpu, delta, kqvm_val_i64(KQVM_TYPE_INT64, (int64_t)mark));
+            return 1;
+        }
+    }
     kqvm_actor_t* target = kqvm_actor_lookup(reg, target_id);
     uint8_t told_now = KQVM_GONE_STOPPED;          /* an id no actor has: as an actor stopped */
     if (target != NULL) {
@@ -259,7 +289,7 @@ int kqvm_native_actor_watch(kqvm_cpu_t* cpu) {
         pal_free(entry);
     }
     if (told_now != 0) {
-        post_gone(reg, watcher_id, gone_target, mark, target_id, told_now);
+        post_gone(reg, watcher_id, gone_target, mark, target_id, told_now, NULL);
     }
     kqvm_native_write_stack(cpu, delta, kqvm_val_i64(KQVM_TYPE_INT64, (int64_t)mark));
     return 1;
@@ -299,6 +329,95 @@ int kqvm_native_actor_unwatch(kqvm_cpu_t* cpu) {
     return 1;
 }
 
+/* ---- a node declared lost ---------------------------------------------------------------------- */
+
+/* A watch of a proxy whose node is lost, taken from the table to be told. */
+typedef struct {
+    uint64_t watcher_id, gone_target, mark, target_id;
+} kqvm_lost_watch_t;
+
+size_t kqvm_actor_node_lost(kqvm_actor_registry_t* reg, const char* node, const char* detail) {
+    if (reg == NULL || reg->proxy_mutex == NULL || node == NULL || node[0] == '\0') {
+        return 0;
+    }
+    /* the proxies of that node, marked: a watch made after is told at once */
+    size_t marked = 0, cap = 0;
+    uint64_t* ids = NULL;
+    pal_mutex_lock(reg->proxy_mutex);
+    for (kqvm_actor_proxy_t* p = reg->proxies; p != NULL; p = p->next) {
+        char peer[KQVM_LINK_NODE_MAX + 1];
+        if (p->lost_detail != NULL || p->link == 0 || !kqvm_link_peer(p->link, peer, sizeof peer) ||
+            strcmp(peer, node) != 0) {
+            continue;
+        }
+        if (marked == cap) {
+            size_t grown_cap = cap == 0 ? 8 : cap * 2;
+            uint64_t* grown = (uint64_t*)pal_alloc(sizeof(uint64_t) * grown_cap);
+            if (grown == NULL) {
+                break;
+            }
+            if (marked > 0) {
+                memcpy(grown, ids, sizeof(uint64_t) * marked);
+            }
+            pal_free(ids);
+            ids = grown;
+            cap = grown_cap;
+        }
+        p->lost_detail = strdup(detail != NULL ? detail : "");
+        if (p->lost_detail == NULL) {
+            break;
+        }
+        ids[marked++] = p->id;
+    }
+    pal_mutex_unlock(reg->proxy_mutex);
+    if (marked == 0) {
+        pal_free(ids);
+        return 0;
+    }
+    /* their watches, in the order they were made; each stays in the table until its `gone` runs */
+    kqvm_lost_watch_t* told = NULL;
+    size_t count = 0;
+    pal_mutex_lock(reg->mutex);
+    for (size_t i = 0; i < reg->watch_mark_count; i++) {
+        const kqvm_watch_mark_t* e = &reg->watch_marks[i];
+        if (e->gone_target == 0) {
+            continue;
+        }
+        for (size_t k = 0; k < marked; k++) {
+            if (ids[k] == e->target_id) {
+                if (told == NULL) {
+                    told = (kqvm_lost_watch_t*)pal_alloc(sizeof(kqvm_lost_watch_t) * reg->watch_mark_count);
+                }
+                if (told != NULL) {
+                    told[count].watcher_id = e->watcher_id;
+                    told[count].gone_target = e->gone_target;
+                    told[count].mark = e->mark;
+                    told[count].target_id = e->target_id;
+                    count++;
+                }
+                break;
+            }
+        }
+    }
+    pal_mutex_unlock(reg->mutex);
+    /* the table is unordered: by mark, the order of the watches */
+    for (size_t i = 1; i < count; i++) {
+        kqvm_lost_watch_t w = told[i];
+        size_t j = i;
+        while (j > 0 && told[j - 1].mark > w.mark) {
+            told[j] = told[j - 1];
+            j--;
+        }
+        told[j] = w;
+    }
+    for (size_t i = 0; i < count; i++) {
+        post_gone(reg, told[i].watcher_id, told[i].gone_target, told[i].mark, told[i].target_id, KQVM_GONE_LOST, detail);
+    }
+    pal_free(told);
+    pal_free(ids);
+    return marked;
+}
+
 /* ---- the event --------------------------------------------------------------------------------- */
 
 int kqvm_actor_gone_event(kqvm_cpu_t* cpu, const kqvm_actor_message_t* msg, uint8_t* out, size_t cap,
@@ -325,7 +444,9 @@ int kqvm_actor_gone_event(kqvm_cpu_t* cpu, const kqvm_actor_message_t* msg, uint
         } else if (strcmp(name, "reason") == 0) {
             value = msg->gone_reason;
         } else if (strcmp(name, "detail") == 0) {
-            value = kqvm_cpu_alloc_string_result(cpu, "", 0);   /* reserved: empty in Koloq alone */
+            /* empty but for a node declared lost: the node and the cause */
+            const char* detail = msg->gone_detail != NULL ? msg->gone_detail : "";
+            value = kqvm_cpu_alloc_string_result(cpu, detail, strlen(detail));
         } else {
             continue;
         }

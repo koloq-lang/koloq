@@ -8,19 +8,18 @@
  * connections shut), each loss told once; the data lane: frames given out whole and in the order
  * of their numbers, in chunks, acknowledged, refused past the largest message, a number twice or a
  * chunk out of its rank losing the link; frames posted, numbered, written whole or in chunks with
- * the small ones between, kept to their ACK, a full queue refusing at once.
+ * the small ones between, kept to their ACK, a full queue refusing at once; a HEARTBEAT written on
+ * a quiet control lane, a peer that beats kept open, a silent one lost.
  * Exit 0 = PASS.
  */
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include "kqvm/frame.h"
 #include "kqvm/link.h"
 #include "kqvm/pal.h"
+#include "test_socketpair.h"
 
 static int failures = 0;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; printf("  FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -28,24 +27,24 @@ static int failures = 0;
 /* ---- The other node, by hand ----------------------------------------------------------------- */
 
 typedef struct {
-    int control[2], data[2];     /* [0] the link's end, [1] the peer's */
+    pal_socket_t control[2], data[2];   /* [0] the link's end, [1] the peer's */
 } pairs_t;
 
 static void pairs_open(pairs_t* p) {
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, p->control) == 0, "socketpair");
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, p->data) == 0, "socketpair");
+    CHECK(test_socketpair(p->control), "socketpair");
+    CHECK(test_socketpair(p->data), "socketpair");
 }
 
-static void write_all(int fd, const uint8_t* b, size_t n) {
+static void write_all(pal_socket_t fd, const uint8_t* b, size_t n) {
     while (n > 0) {
-        ssize_t w = write(fd, b, n);
+        long w = pal_socket_send(fd, b, n);
         if (w <= 0) return;
         b += w;
         n -= (size_t)w;
     }
 }
 
-static void hello(int fd, const char* node, int lane, uint16_t major, const uint8_t* id) {
+static void hello(pal_socket_t fd, const char* node, int lane, uint16_t major, const uint8_t* id) {
     kqvm_link_hello_t h;
     memset(&h, 0, sizeof h);
     h.major = major;
@@ -63,12 +62,12 @@ static void hello(int fd, const char* node, int lane, uint16_t major, const uint
 }
 
 /* The link's hello on `fd`, read whole. */
-static int read_hello(int fd, kqvm_link_hello_t* h, uint8_t* store, size_t cap) {
+static int read_hello(pal_socket_t fd, kqvm_link_hello_t* h, uint8_t* store, size_t cap) {
     size_t len = 0;
     for (;;) {
         size_t used = 0;
         if (kqvm_link_hello_read(store, len, h, &used) == KQVM_FRAME_OK) return 1;
-        ssize_t r = read(fd, store + len, cap - len);
+        long r = pal_socket_recv(fd, store + len, cap - len);
         if (r <= 0) return 0;
         len += (size_t)r;
     }
@@ -86,12 +85,12 @@ typedef struct {
     char seen_node[64];
 } peer_t;
 
-static void* peer_run(void* raw) {
+static void peer_run(void* raw) {
     peer_t* q = (peer_t*)raw;
     uint8_t store[1024];
     kqvm_link_hello_t h;
     hello(q->p->control[1], q->node, q->control_lane, q->major, q->id);
-    if (!read_hello(q->p->control[1], &h, store, sizeof store)) return NULL;
+    if (!read_hello(q->p->control[1], &h, store, sizeof store)) return;
     snprintf(q->seen_node, sizeof q->seen_node, "%.*s", (int)h.node.len, h.node.bytes);
     /* the identifier of the greater identity: compared as the link compares it */
     const uint8_t* chosen = strcmp(q->node, q->seen_node) > 0 ? q->id : h.link;
@@ -100,19 +99,17 @@ static void* peer_run(void* raw) {
     if (q->other_id) mine[0] ^= 0xFF;
     hello(q->p->data[1], q->node, q->data_lane, q->major, mine);
     if (read_hello(q->p->data[1], &h, store, sizeof store)) memcpy(q->seen, h.link, KQVM_LINK_ID_SIZE);
-    return NULL;
 }
 
 static uint64_t open_with(peer_t* q, const char* expected, int* status, char* reason, size_t cap) {
-    pthread_t t;
-    pthread_create(&t, NULL, peer_run, q);
+    pal_thread_t* t = pal_thread_create(peer_run, q);
     kqvm_link_conn_t c = {q->p->control[0], NULL};
     kqvm_link_conn_t d = {q->p->data[0], NULL};
     uint64_t h = kqvm_link_open(expected, c, d, reason, cap, status);
     if (h == 0) {
         /* refused: the link closed its ends, the peer wakes */
     }
-    pthread_join(t, NULL);
+    pal_thread_join(t);
     return h;
 }
 
@@ -127,14 +124,14 @@ static void peer_init(peer_t* q, pairs_t* p, const char* node) {
 }
 
 static void pairs_close_peer(pairs_t* p) {
-    close(p->control[1]);
-    close(p->data[1]);
+    pal_socket_close(p->control[1]);
+    pal_socket_close(p->data[1]);
 }
 
 /* ---- What the link tells ---------------------------------------------------------------------- */
 
-static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
+static pal_mutex_t* g_mutex;   /* made by main */
+static pal_cond_t* g_cond;
 static int g_lost_count = 0, g_lost_status = 0;
 static int g_frames = 0;
 static uint8_t g_kind = 0;
@@ -147,17 +144,17 @@ static size_t g_last_len = 0;
 static void on_lost(uint64_t link, int status, void* arg) {
     (void)link;
     (void)arg;
-    pthread_mutex_lock(&g_mutex);
+    pal_mutex_lock(g_mutex);
     g_lost_count++;
     g_lost_status = status;
-    pthread_cond_broadcast(&g_cond);
-    pthread_mutex_unlock(&g_mutex);
+    pal_cond_broadcast(g_cond);
+    pal_mutex_unlock(g_mutex);
 }
 
 static void on_frame(uint64_t link, int lane, uint8_t kind, const uint8_t* body, size_t len, void* arg) {
     (void)link;
     (void)arg;
-    pthread_mutex_lock(&g_mutex);
+    pal_mutex_lock(g_mutex);
     g_frames++;
     g_kind = kind;
     g_lane = lane;
@@ -170,34 +167,32 @@ static void on_frame(uint64_t link, int lane, uint8_t kind, const uint8_t* body,
         len -= 8;
     }
     snprintf(g_body, sizeof g_body, "%.*s", (int)(len < 60 ? len : 60), (const char*)body);
-    pthread_cond_broadcast(&g_cond);
-    pthread_mutex_unlock(&g_mutex);
+    pal_cond_broadcast(g_cond);
+    pal_mutex_unlock(g_mutex);
 }
 
 static void reset_seen(void) {
-    pthread_mutex_lock(&g_mutex);
+    pal_mutex_lock(g_mutex);
     g_lost_count = 0;
     g_lost_status = 0;
     g_frames = 0;
     g_order_count = 0;
-    pthread_mutex_unlock(&g_mutex);
+    pal_mutex_unlock(g_mutex);
 }
 
 /* Waits for `*what` to reach `n`, 5 s at most. */
 static int wait_for(int* what, int n) {
-    struct timespec until;
-    clock_gettime(CLOCK_REALTIME, &until);
-    until.tv_sec += 5;
-    pthread_mutex_lock(&g_mutex);
+    uint64_t until = pal_time_monotonic_ns() + 5000000000u;
+    pal_mutex_lock(g_mutex);
     while (*what < n) {
-        if (pthread_cond_timedwait(&g_cond, &g_mutex, &until) != 0) break;
+        if (!pal_cond_timedwait(g_cond, g_mutex, until)) break;
     }
     int got = *what;
-    pthread_mutex_unlock(&g_mutex);
+    pal_mutex_unlock(g_mutex);
     return got >= n;
 }
 
-static void frame(int fd, uint8_t kind, const char* body) {
+static void frame(pal_socket_t fd, uint8_t kind, const char* body) {
     uint8_t b[128];
     uint32_t n = (uint32_t)strlen(body) + 1u;
     b[0] = (uint8_t)n; b[1] = (uint8_t)(n >> 8); b[2] = (uint8_t)(n >> 16); b[3] = (uint8_t)(n >> 24);
@@ -221,7 +216,7 @@ static uint8_t* data_frame(uint8_t kind, uint64_t number, const char* text, size
     return b;
 }
 
-static void send_data(int fd, uint64_t number, const char* text) {
+static void send_data(pal_socket_t fd, uint64_t number, const char* text) {
     size_t len = 0;
     uint8_t* b = data_frame(KQVM_FRAME_MESSAGE, number, text, strlen(text), &len);
     write_all(fd, b, len);
@@ -229,7 +224,7 @@ static void send_data(int fd, uint64_t number, const char* text) {
 }
 
 /* The CHUNK `rank` of the message `number` whose whole frame is `whole`. */
-static void send_chunk(int fd, const uint8_t* whole, size_t whole_len, uint64_t number, uint32_t rank) {
+static void send_chunk(pal_socket_t fd, const uint8_t* whole, size_t whole_len, uint64_t number, uint32_t rank) {
     size_t content = whole_len - 5;
     size_t from = (size_t)rank * KQVM_FRAME_CHUNK_SIZE;
     size_t n = content - from < KQVM_FRAME_CHUNK_SIZE ? content - from : KQVM_FRAME_CHUNK_SIZE;
@@ -240,9 +235,9 @@ static void send_chunk(int fd, const uint8_t* whole, size_t whole_len, uint64_t 
     kqvm_frame_buf_free(&b);
 }
 
-static int read_exact(int fd, uint8_t* b, size_t n) {
+static int read_exact(pal_socket_t fd, uint8_t* b, size_t n) {
     while (n > 0) {
-        ssize_t r = read(fd, b, n);
+        long r = pal_socket_recv(fd, b, n);
         if (r <= 0) return 0;
         b += r;
         n -= (size_t)r;
@@ -251,7 +246,7 @@ static int read_exact(int fd, uint8_t* b, size_t n) {
 }
 
 /* One frame read whole from `fd` into `b` (`cap` bytes): its length, 0 at the end. */
-static size_t read_frame(int fd, uint8_t* b, size_t cap) {
+static size_t read_frame(pal_socket_t fd, uint8_t* b, size_t cap) {
     if (!read_exact(fd, b, 4)) return 0;
     size_t n = (size_t)b[0] | ((size_t)b[1] << 8) | ((size_t)b[2] << 16) | ((size_t)b[3] << 24);
     if (n + 4 > cap || !read_exact(fd, b + 4, n)) return 0;
@@ -265,13 +260,13 @@ static uint64_t u64_at(const uint8_t* p) {
 }
 
 /* The next frame of the control lane, expected an ACK: its number, or 0. */
-static uint64_t read_ack(int fd) {
+static uint64_t read_ack(pal_socket_t fd) {
     uint8_t b[64];
     size_t n = read_frame(fd, b, sizeof b);
     return n == 13 && b[4] == KQVM_FRAME_ACK ? u64_at(b + 5) : 0;
 }
 
-static void send_ack(int fd, uint64_t number) {
+static void send_ack(pal_socket_t fd, uint64_t number) {
     kqvm_frame_buf_t b;
     kqvm_frame_buf_init(&b);
     kqvm_frame_write_ack(&b, number);
@@ -284,25 +279,23 @@ static void send_ack(int fd, uint64_t number) {
 typedef struct {
     pairs_t* p;
     uint8_t first[64];
-    ssize_t first_len;
+    long first_len;
 } closer_t;
 
-static void* closer_run(void* raw) {
+static void closer_run(void* raw) {
     closer_t* c = (closer_t*)raw;
-    c->first_len = read(c->p->control[1], c->first, sizeof c->first);
-    shutdown(c->p->control[1], SHUT_RDWR);
-    shutdown(c->p->data[1], SHUT_RDWR);
-    return NULL;
+    c->first_len = pal_socket_recv(c->p->control[1], c->first, sizeof c->first);
+    pal_socket_shutdown(c->p->control[1]);
+    pal_socket_shutdown(c->p->data[1]);
 }
 
 /* `close` on `h`, the peer answering it: what the peer read first in *c. */
 static void close_answered(uint64_t h, pairs_t* p, closer_t* c) {
-    pthread_t t;
     c->p = p;
     c->first_len = 0;
-    pthread_create(&t, NULL, closer_run, c);
+    pal_thread_t* t = pal_thread_create(closer_run, c);
     kqvm_link_close(h);
-    pthread_join(t, NULL);
+    pal_thread_join(t);
 }
 
 /* An open link with the peer "node-b", watched. */
@@ -413,7 +406,7 @@ static void test_frames_and_losses(void) {
     CHECK(kqvm_link_reason(h, reason, sizeof reason) && strstr(reason, "closed by the peer") != NULL, "why: %s", reason);
     /* both connections shut: the peer reads their end */
     uint8_t b[16];
-    CHECK(read(p.data[1], b, sizeof b) == 0, "the data lane shut too");
+    CHECK(pal_socket_recv(p.data[1], b, sizeof b) == 0, "the data lane shut too");
     pairs_close_peer(&p);
 
     h = open_link(&p);
@@ -424,11 +417,11 @@ static void test_frames_and_losses(void) {
     pairs_close_peer(&p);
 
     h = open_link(&p);
-    close(p.data[1]);
+    pal_socket_close(p.data[1]);
     CHECK(wait_for(&g_lost_count, 1), "the data lane closed by the peer: lost");
     CHECK(kqvm_link_reason(h, reason, sizeof reason) && strstr(reason, "data lane was closed") != NULL, "why: %s", reason);
-    CHECK(read(p.control[1], b, sizeof b) == 0, "the control lane shut with it");
-    close(p.control[1]);
+    CHECK(pal_socket_recv(p.control[1], b, sizeof b) == 0, "the control lane shut with it");
+    pal_socket_close(p.control[1]);
 
     h = open_link(&p);
     kqvm_frame_buf_t f;
@@ -436,8 +429,8 @@ static void test_frames_and_losses(void) {
     kqvm_frame_write_ack(&f, 7);
     CHECK(kqvm_link_send(h, f.data, f.len), "a frame written");
     uint8_t got[64];
-    ssize_t n = read(p.control[1], got, sizeof got);
-    CHECK(n == (ssize_t)f.len && memcmp(got, f.data, f.len) == 0, "the ACK on the control lane, whole");
+    long n = pal_socket_recv(p.control[1], got, sizeof got);
+    CHECK(n == (long)f.len && memcmp(got, f.data, f.len) == 0, "the ACK on the control lane, whole");
     kqvm_frame_buf_free(&f);
     closer_t cl;
     uint64_t t0 = pal_time_monotonic_ns();
@@ -448,7 +441,7 @@ static void test_frames_and_losses(void) {
     CHECK(kqvm_link_reason(h, reason, sizeof reason) && strcmp(reason, "closed by this node") == 0, "why: %s", reason);
     CHECK(cl.first_len == 5 && cl.first[4] == KQVM_FRAME_CLOSE, "CLOSE written first");
     kqvm_link_close(h);
-    usleep(100000);
+    pal_sleep_ms(100);
     CHECK(g_lost_count == 1, "told once: %d", g_lost_count);
     CHECK(!kqvm_link_send(h, (const uint8_t*)"\1\0\0\0\3", 5), "nothing written once closed");
     pairs_close_peer(&p);
@@ -456,7 +449,7 @@ static void test_frames_and_losses(void) {
     /* watched after the loss: told at once */
     h = open_link(&p);
     pairs_close_peer(&p);
-    for (int i = 0; i < 100 && kqvm_link_is_open(h); i++) usleep(20000);
+    for (int i = 0; i < 100 && kqvm_link_is_open(h); i++) pal_sleep_ms(20);
     CHECK(!kqvm_link_is_open(h), "lost unwatched");
 }
 
@@ -465,7 +458,7 @@ static int wait_queued(uint64_t h, size_t frames) {
     for (int i = 0; i < 250; i++) {
         size_t n = 99;
         if (kqvm_link_queued(h, NULL, &n) && n == frames) return 1;
-        usleep(20000);
+        pal_sleep_ms(20);
     }
     return 0;
 }
@@ -483,7 +476,7 @@ static void test_coming_in(void) {
     uint64_t h = open_link(&p);
     /* the second before the first: given out in the order of their numbers */
     send_data(p.data[1], 2, "second");
-    usleep(50000);
+    pal_sleep_ms(50);
     CHECK(g_frames == 0, "a frame before its turn is held");
     send_data(p.data[1], 1, "first");
     CHECK(wait_for(&g_frames, 2), "both given out");
@@ -496,7 +489,7 @@ static void test_coming_in(void) {
     send_chunk(p.data[1], big, big_len, 3, 0);
     send_data(p.data[1], 4, "small");
     send_chunk(p.data[1], big, big_len, 3, 1);
-    usleep(50000);
+    pal_sleep_ms(50);
     CHECK(g_frames == 2, "nothing given out before the large one is whole");
     send_chunk(p.data[1], big, big_len, 3, 2);
     CHECK(wait_for(&g_frames, 4), "both given out");
@@ -516,7 +509,7 @@ static void test_coming_in(void) {
     uint64_t number = 0;
     uint8_t reason = 0;
     kqvm_frame_str_t text;
-    CHECK(n > 5 && b[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(b + 5, n - 5, &number, &reason, &text) == KQVM_FRAME_OK &&
+    CHECK(n > 5 && b[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(b + 5, n - 5, &number, &reason, &text, NULL) == KQVM_FRAME_OK &&
           number == 5 && reason == KQVM_REFUSED_TOO_LARGE, "REFUSAL of the large one, too large");
     uint64_t acked = read_ack(p.control[1]);   /* 5 alone first, when "after" came in a later read */
     if (acked == 5) acked = read_ack(p.control[1]);
@@ -633,8 +626,42 @@ static void test_going_out(void) {
     CHECK(post(h, "late", 4, NULL) == KQVM_LINK_POST_NOT_OPEN, "nothing posted once lost");
 }
 
+/* A peer silent past the delay loses its link; one that writes a HEARTBEAT keeps it; the link's
+ * own HEARTBEAT comes when its control lane is quiet. */
+static void test_liveness(void) {
+    printf("liveness: the heartbeat and a silent peer\n");
+    kqvm_link_set_heartbeat(100, 600);
+    pairs_t p;
+    uint64_t h = open_link(&p);
+    uint8_t b[64];
+    uint64_t t0 = pal_time_monotonic_ns();
+    size_t n = read_frame(p.control[1], b, sizeof b);
+    uint64_t waited_ms = (pal_time_monotonic_ns() - t0) / 1000000u;
+    CHECK(n == 5 && b[4] == KQVM_FRAME_HEARTBEAT, "a HEARTBEAT on the quiet control lane: %zu bytes, kind %u", n,
+          (unsigned)b[4]);
+    CHECK(waited_ms < 500, "within the heartbeat: %llu ms", (unsigned long long)waited_ms);
+    /* the peer's heartbeats keep the link open past the delay */
+    for (int i = 0; i < 10; i++) {
+        frame(p.control[1], KQVM_FRAME_HEARTBEAT, "");
+        pal_sleep_ms(100);
+    }
+    CHECK(g_lost_count == 0 && kqvm_link_is_open(h), "open past the delay while the peer beats");
+    CHECK(g_frames == 0, "a HEARTBEAT is given to no handler: %d", g_frames);
+    /* then silent: lost */
+    char reason[KQVM_LINK_REASON_MAX];
+    CHECK(wait_for(&g_lost_count, 1), "a silent peer: lost");
+    CHECK(g_lost_status == KQVM_LINK_LOST, "lost, status %d", g_lost_status);
+    CHECK(kqvm_link_reason(h, reason, sizeof reason) && strcmp(reason, "the peer is silent for 600 ms") == 0, "why: %s",
+          reason);
+    pairs_close_peer(&p);
+    kqvm_link_set_heartbeat(0, 0);
+}
+
 int main(void) {
     pal_runtime_init();   /* SIGPIPE ignored, as in kqvm: a write to a closed peer fails */
+    pal_net_init();
+    g_mutex = pal_mutex_create();
+    g_cond = pal_cond_create();
     kqvm_link_set_node("node-a");
     kqvm_link_set_frame_handler(on_frame, NULL);
     test_handshake();
@@ -642,6 +669,7 @@ int main(void) {
     test_frames_and_losses();
     test_coming_in();
     test_going_out();
+    test_liveness();
     kqvm_link_shutdown();
     if (failures == 0) {
         printf("PASS\n");

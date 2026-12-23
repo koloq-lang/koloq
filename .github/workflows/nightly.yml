@@ -1,0 +1,157 @@
+name: nightly
+
+# Every night, main's last commit built and checked as a release is, then published as the
+# pre-release `nightly` (tag `nightly`, replaced at each run): a build anyone can try before a
+# build b<N> is cut from it.
+#
+#   changed  main's commit against the one the pre-release `nightly` was built from (the line
+#            `main: <sha>` of its notes): the same, nothing runs; no pre-release, everything does
+#   release  release.yml with every target (targets: all, image_push: false): off a tag b<N> it
+#            neither signs nor publishes anything (its publish, kqvm and wasm jobs do not run)
+#   n3       n3.yml with every target: the full N3 under Linux (glibc and musl, x64 and arm64),
+#            macOS (arm64 and x64) and Windows (x64 and arm64)
+#   kqvm     kqvm-c99.yml, platforms all: the C VM's build and tests on Linux, macOS and Windows
+#   wasm     wasm.yml, without deploy: the VM for WebAssembly and the playground's check
+#   publish  only when all of them passed: the archives and packages release.yml gathers, their
+#            SHA256SUMS (not signed: the project's key signs builds b<N> only), into a new
+#            pre-release `nightly` at that commit, never marked latest
+#
+# A red run publishes nothing: the previous `nightly` stays, and each job's logs stay in the run
+# (n3 and wasm keep theirs as artifacts). Neither a tag b<N> nor a commit to main is made here.
+# By hand: gh workflow run nightly (it also skips a commit already published); on main only.
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+# One nightly at a time; a second one waits rather than cancels the first.
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # On main only. Run on a tag b<N>, release.yml would take it for a release to publish (signed,
+  # the playground deployed); on another branch, the pre-release would pass it off as main. There
+  # every job is skipped and the run stays green.
+  changed:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.cmp.outputs.build }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Main's commit against the pre-release nightly's
+        id: cmp
+        run: |
+          published="$(gh release view nightly -R "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null \
+              | sed -n 's/^main: \([0-9a-f]\{40\}\)$/\1/p' | head -n 1 || true)"
+          if [ "$published" = "$GITHUB_SHA" ]; then
+              echo "nightly is already $GITHUB_SHA: nothing to build" | tee -a "$GITHUB_STEP_SUMMARY"
+              echo build=false >> "$GITHUB_OUTPUT"
+          else
+              echo "nightly is ${published:-absent}, main is $GITHUB_SHA: building" | tee -a "$GITHUB_STEP_SUMMARY"
+              echo build=true >> "$GITHUB_OUTPUT"
+          fi
+
+  # A called workflow gets no more rights than its caller grants, and GitHub checks every job
+  # of it, the ones that will not run included: release.yml's publish asks for contents, id-token
+  # and attestations, runtime-image for packages, n3-verdict for actions. Off a tag b<N>, nothing
+  # here writes with them.
+  release:
+    needs: changed
+    if: needs.changed.outputs.build == 'true'
+    uses: ./.github/workflows/release.yml
+    with:
+      targets: all
+      image_push: false
+    secrets: inherit
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      packages: write
+      actions: read
+
+  n3:
+    needs: changed
+    if: needs.changed.outputs.build == 'true'
+    uses: ./.github/workflows/n3.yml
+    with:
+      targets: all
+
+  kqvm:
+    needs: changed
+    if: needs.changed.outputs.build == 'true'
+    uses: ./.github/workflows/kqvm-c99.yml
+    with:
+      platforms: all
+
+  wasm:
+    needs: changed
+    if: needs.changed.outputs.build == 'true'
+    uses: ./.github/workflows/wasm.yml
+    with:
+      deploy: false
+
+  publish:
+    needs: [release, n3, kqvm, wasm]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # The artifacts of release.yml's targets only (wasm's and the logs are not published).
+      - uses: actions/download-artifact@v8
+        with:
+          name: common
+          path: assets/common
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: linux-*
+          path: assets
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos
+          path: assets/macos
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: windows-*
+          path: assets
+      - name: The archives, the packages and their sums, gathered as release.yml does
+        run: |
+          mkdir -p upload
+          tar -xzf assets/common/common.tar.gz -C upload kqp --wildcards 'koloq-*.spdx.json' 'koloq-docs-*.tar.gz'
+          mv upload/kqp/*.kqp upload/ && rmdir upload/kqp
+          find assets \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.deb' -o -name '*.msi' -o -name '*.apk' -o -name '*.rsa.pub' \) ! -name common.tar.gz -exec cp {} upload/ \;
+          (cd upload && sha256sum * > SHA256SUMS)
+      - name: Into the pre-release nightly, replacing the previous one
+        run: |
+          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          version="$(cd upload && ls koloq-docs-*.tar.gz | sed 's/^koloq-docs-//; s/\.tar\.gz$//')"
+          {
+              echo "main: $GITHUB_SHA"
+              echo
+              echo "Koloq $version, built every night from main's last commit by the nightly workflow: $run."
+              echo "Not a build b<N>: SHA256SUMS is not signed, and the files carry no provenance attestation."
+              echo
+              echo "Checked: every target built and checked by release.yml (the kit stage, install.sh and"
+              echo "install.ps1 on the archives, the .deb, .apk and .msi packages installed and removed); the C"
+              echo "VM's build and tests on Linux, macOS and Windows (kqvm-c99); the VM for WebAssembly and the"
+              echo "playground (wasm); and the full N3 (tests/run_checks.sh, n3) on every target: Linux glibc and"
+              echo "musl on x64 and arm64, macOS on arm64 and x64, Windows on x64 and arm64."
+          } > "$RUNNER_TEMP/notes.md"
+          if gh release view nightly -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release delete nightly -R "$GITHUB_REPOSITORY" --cleanup-tag -y
+          fi
+          # A tag nightly left without its release (a run stopped between the two): release create
+          # would keep it, at the old commit, under notes that name the new one.
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/nightly" >/dev/null 2>&1 || true
+          gh release create nightly -R "$GITHUB_REPOSITORY" --prerelease --latest=false \
+              --target "$GITHUB_SHA" --title "Koloq nightly ($version, ${GITHUB_SHA:0:12})" \
+              --notes-file "$RUNNER_TEMP/notes.md" upload/*
+          echo "nightly published: main $GITHUB_SHA, $(ls upload | wc -l) files" >> "$GITHUB_STEP_SUMMARY"

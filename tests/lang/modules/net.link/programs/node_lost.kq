@@ -1,0 +1,236 @@
+/*
+A node declared lost: node-a watches the counter of node-b through its reference. A link cut alone
+tells the watcher nothing: node-b ends and comes back within [membership] retired_after (this run's
+runtime.toml gives 3 s, and a heartbeat of 300 ms), and the watcher hears nothing. net.link.declare_lost
+declares node-b lost at once: the watcher is told gone, LOST, with the node and the cause, and a
+watch made after is told at once. node-b comes back with its counter at a later epoch, a new
+reference, then ends for good: once retired_after has passed with no new link, node-b is declared
+lost and the watcher of the new reference is told, LOST, with the link's cause.
+*/
+
+program node_lost
+
+import io
+import os
+import fs
+import fs.temp
+import sys
+import time
+import process
+import lang.actor
+import net
+import net.socket
+import net.link
+
+const COUNTER : string = "cnx://test/shop/counter/1"
+
+actor interface CounterApi {
+    fn add(n : int64) -> int64
+    fn end_process() -> int64
+}
+
+actor class Counter extends Actor implements CounterApi {
+    var total : int64 = 0
+
+    fn add(n : int64) var -> int64 {
+        self.total = self.total + n
+        return self.total
+    }
+
+    // Ends its node's process before it answers.
+    fn end_process() -> int64 {
+        os.exit(0)
+        return 0
+    }
+}
+
+// What its watches were told, in order.
+actor class Lookout extends Actor implements lang.actor.Watcher {
+    var told : string = ""
+    var count : int32 = 0
+
+    fn gone(event : struct lang.actor.Gone) var {
+        val why : string = event.reason == lang.actor.GoneReason.LOST ? "LOST" : "{event.reason}"
+        self.told = "{why}: {event.detail}"
+        self.count = self.count + 1
+    }
+
+    fn heard() -> string {
+        return self.told
+    }
+
+    fn times() -> int32 {
+        return self.count
+    }
+}
+
+// What a link's `lost` said, kept until it is asked.
+actor class LinkWatcher extends Actor {
+    var said : string = ""
+
+    fn watch(l : net.link.Link) var {
+        subscribe l.lost
+    }
+
+    fn on_lost(reason : string) handles net.link.Link.lost var {
+        self.said = reason
+    }
+
+    fn said_so_far() -> string {
+        return self.said
+    }
+}
+
+fn local_socket() -> net.socket.Socket {
+    return net.socket.Socket.create(net.socket.AddressFamily.LOCAL, net.socket.SocketType.STREAM)
+}
+
+fn start(args : array<string, 0>, path : string, epoch : string) -> process.Child {
+    var cmd : process.Command = process.Command.create(os.get_env_or("KOLOQ_CHECK_VM", "kqvm"))
+    _ = cmd.arg("--host")
+    _ = cmd.arg("--node")
+    _ = cmd.arg("node-b")
+    _ = cmd.arg(args[0])
+    _ = cmd.arg("peer")
+    _ = cmd.arg(path)
+    _ = cmd.arg(epoch)
+    return cmd.start()
+}
+
+// node-b started, and its link once it said it is ready.
+fn link_to(server : net.socket.Socket) -> net.link.Link {
+    var control : net.socket.Socket = server.accept()
+    var data : net.socket.Socket = server.accept()
+    val l : net.link.Link = net.link.adopt_local("node-b", control.raw(), data.raw())
+    var ready : net.socket.Socket = server.accept()   // the peer bound its counter
+    ready.close()
+    return l
+}
+
+fn wait_lost(w : LinkWatcher) -> string {
+    var lost : string = await w.said_so_far()
+    while lost == "" {
+        time.sleep(time.Duration.from_millis(10))
+        lost = await w.said_so_far()
+    }
+    return lost
+}
+
+// Waits until `l` was told `n` times, 15 s at most.
+fn wait_told(l : Lookout, n : int32) -> string {
+    var tries : int32 = 0
+    var told : int32 = await l.times()
+    while told < n and tries < 1500 {
+        time.sleep(time.Duration.from_millis(10))
+        tries = tries + 1
+        told = await l.times()
+    }
+    return await l.heard()
+}
+
+// node-b ended by its counter, its link seen lost.
+fn end_node(counter : CounterApi, w : LinkWatcher, b : process.Child) {
+    try {
+        _ = await counter.end_process() within 5000
+    } catch (e : ActorUnreachableException) {
+    }
+    _ = wait_lost(w)
+    _ = b.wait()
+}
+
+fn main() -> int32 {
+    var args : array<string, 0> = os.args()
+    if args.len() > 3 and args[1] == "peer" {
+        return peer(args[2], args[3].parse_int64())
+    }
+    var path : string = fs.temp.temp_dir() + "/kq_node_lost_{sys.process_id()}.sock"
+    if fs.exists(path) {
+        fs.remove(path)
+    }
+    var server : net.socket.Socket = local_socket()
+    server.bind_path(path)
+    server.listen(4)
+
+    var b : process.Child = start(args, path, "1")
+    val first : net.link.Link = link_to(server)
+    val w1 : LinkWatcher = spawn<LinkWatcher>()
+    await w1.watch(first)
+    val counter : CounterApi = net.link.remote<CounterApi>(first, COUNTER, 1)
+    val lookout : Lookout = spawn<Lookout>()
+    _ = lang.actor.watch(lookout, counter)
+    var n : int64 = await counter.add(5) within 5000
+    io.println("node-a: the counter says {n}")
+
+    // a cut, and node-b back within retired_after: nothing is told
+    end_node(counter, w1, b)
+    b = start(args, path, "1")
+    val second : net.link.Link = link_to(server)
+    val w2 : LinkWatcher = spawn<LinkWatcher>()
+    await w2.watch(second)
+    n = await counter.add(1) within 5000
+    io.println("node-a: node-b is back, the same reference: the counter says {n}")
+    time.sleep(time.Duration.from_millis(4000))
+    var times : int32 = await lookout.times()
+    io.println("node-a: past retired_after, the watcher was told {times} time(s)")
+
+    // declared lost by the program: told at once, with the cause
+    net.link.declare_lost("node-b", "the operator said so")
+    io.println("node-a: declared lost, the watcher hears: {wait_told(lookout, 1)}")
+    _ = lang.actor.watch(lookout, counter)
+    io.println("node-a: a watch made after is told at once: {wait_told(lookout, 2)}")
+    for var bad in ["", "node-a"] {
+        try {
+            net.link.declare_lost(bad, "x")
+        } catch (e : net.link.LinkException) {
+            io.println("node-a: declare_lost('{bad}'): {e.message}")
+        }
+    }
+
+    // node-b again, its counter at a later epoch: a new reference, told only when node-b is lost again
+    end_node(counter, w2, b)
+    b = start(args, path, "2")
+    val third : net.link.Link = link_to(server)
+    val w3 : LinkWatcher = spawn<LinkWatcher>()
+    await w3.watch(third)
+    val again : CounterApi = net.link.remote<CounterApi>(third, COUNTER, 2)
+    val lookout2 : Lookout = spawn<Lookout>()
+    _ = lang.actor.watch(lookout2, again)
+    n = await again.add(2) within 5000
+    io.println("node-a: a new reference: the counter says {n}")
+    val began : time.Instant = time.monotonic()
+    end_node(again, w3, b)
+    times = await lookout2.times()
+    io.println("node-a: the link lost, the watcher was told {times} time(s)")
+    val heard : string = wait_told(lookout2, 1)
+    val waited : int64 = time.monotonic().since(began).as_millis()
+    io.println("node-a: node-b ended for good, the watcher hears LOST: {heard.starts_with("LOST: node 'node-b' lost: ")}")
+    io.println("node-a: the cause ends with the delay: {heard.ends_with("; no new link within 3 s")}")
+    io.println("node-a: told after retired_after: {waited >= 2900}, and within a margin: {waited < 9000}")
+
+    server.close()
+    fs.remove(path)
+    return 0
+}
+
+// node-b: its counter bound, linked to node-a; it ends when its counter is told to.
+fn peer(path : string, epoch : int64) -> int32 {
+    var control : net.socket.Socket = local_socket()
+    control.connect_path(path)
+    var data : net.socket.Socket = local_socket()
+    data.connect_path(path)
+    try {
+        val l : net.link.Link = net.link.adopt_local("node-a", control.raw(), data.raw())
+        val w : LinkWatcher = spawn<LinkWatcher>()
+        await w.watch(l)
+        val counter : Counter = spawn<Counter>()
+        net.link.bind(counter, COUNTER, cast<uint64>(epoch), cast<uint64>(epoch))
+        var ready : net.socket.Socket = local_socket()
+        ready.connect_path(path)
+        ready.close()
+        _ = wait_lost(w)
+        return 0
+    } catch (e : net.link.LinkException) {
+        io.println("{e.message}")
+        return 4
+    }
+}

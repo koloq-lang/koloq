@@ -395,6 +395,13 @@ int pal_fs_is_executable(const char* path);
  * 0444 or 0666 (plus 0111 for a directory), set from the owner's write bit (0200). */
 int pal_fs_mode(const char* path);
 int pal_fs_set_mode(const char* path, int mode);
+/* 1 when `path` (symbolic links followed) is for the current user alone, 0 when it is
+ * not, -1 when it cannot be read. POSIX: owned by the effective user and mode & 077 is 0
+ * (macOS extended ACLs are not read). Windows: owned by the user, SYSTEM or the
+ * Administrators group, and every ACE that allows access names one of them, CREATOR OWNER
+ * or OWNER RIGHTS (inherit-only ACEs included); a NULL DACL is not private. Another user's
+ * private file cannot be read: -1. */
+int pal_fs_is_private(const char* path);
 
 /* os.rmdir (empty directory), or shutil.rmtree when `recursive` -- which
  * removes a symbolic link or a Windows junction met inside the tree as a
@@ -790,8 +797,10 @@ int pal_socket_peer_addr(pal_socket_t sock, char* out, size_t cap, uint16_t* out
 /* The family of `sock`, as PAL_NET_*; -1 when it is not a socket of a family known here. */
 int pal_socket_family(pal_socket_t sock);
 
-/* Who is at the other end of a connected local socket: the user (a number on POSIX, a SID on
- * Windows, as text) and the process. 1, or 0 with the cause (pal_os_error_take). */
+/* Who is at the other end of a connected local socket, as the kernel says (SO_PEERCRED, getpeereid,
+ * SIO_AF_UNIX_GETPEERPID and the process's token), never what the peer sends: the user (a number on
+ * POSIX, a SID on Windows, as text) and the process. 1, or 0 with the cause (pal_os_error_take) --
+ * also when the user does not fit in `user_cap` bytes: never cut short. */
 int pal_socket_peer_identity(pal_socket_t sock, char* user, size_t user_cap, int64_t* out_pid);
 
 /* Whether the processes this one starts get `sock` (1), or not (0, the default). */

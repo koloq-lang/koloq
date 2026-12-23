@@ -407,6 +407,9 @@ void kqvm_dap_on_exec(kqvm_cpu_t* cpu, int running) {
             g_dap.exec[i] = g_dap.exec[--g_dap.exec_len];
         }
     }
+    if (!running && KQVM_DBG_LOAD(&g_dap.stopped)) {
+        pal_cond_broadcast(g_dap.cv); /* a stop waiting for the others to park: this one waits */
+    }
     pal_mutex_unlock(g_dap.mx);
 }
 
