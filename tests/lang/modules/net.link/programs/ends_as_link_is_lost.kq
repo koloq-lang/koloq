@@ -6,6 +6,8 @@ each round, so that the loss reaches node-b before, while and after its actors a
 are given back. node-b holds much to give back -- idle actors, frozen values -- so that its end
 lasts. The loss of a link is told to the actor that holds it, from a thread of the link: a node-b
 that is ending must end with its own code, not by a signal, whenever the loss comes.
+node-a waits for no connection without a limit: a node-b that ends before it connected, or that
+does not connect in time, ends the test at once, with what happened and the code 3.
 */
 
 program ends_as_link_is_lost
@@ -25,6 +27,15 @@ const ROUNDS : int32 = 40
 const STEP_MICROS : int64 = 50   // each round closes the link that much later than the one before
 const IDLE_ACTORS : int32 = 200
 const FROZEN_VALUES : int64 = 2000
+const CONNECT_MILLIS : int64 = 30000   // the most node-a waits for one connection of node-b
+
+// node-b did not do what the round waits for.
+class RoundFailed extends Exception {
+    fn init(what : string) {
+        super.init()
+        self.message = what
+    }
+}
 
 actor class Idle extends Actor {
     fn here() -> bool {
@@ -62,6 +73,47 @@ fn start(args : array<string, 0>, path : string) -> process.Child {
     return cmd.start()
 }
 
+fn ended_how(status : process.ExitStatus) -> string {
+    if status.terminated_by_signal() {
+        return "ended by the signal {status.signal()}"
+    }
+    return "ended with the code {status.code()}"
+}
+
+// The next connection of node-b on `server`, which does not block: `what` it is. A node-b that
+// ended without connecting, or that takes more than CONNECT_MILLIS, fails the round. The listener
+// is asked again every few tens of microseconds -- the round closes the link a known time after
+// node-b's last word -- and node-b every hundredth time.
+fn accept_from(server : net.socket.Socket, b : process.Child, what : string) -> net.socket.Socket {
+    val began : time.Instant = time.monotonic()
+    var ended : bool = false
+    var asked : int32 = 0
+    while true {
+        try {
+            return server.accept()
+        } catch (e : net.socket.SocketException) {
+            if not server.would_block() {
+                throw RoundFailed("{what}: {e.message}")
+            }
+        }
+        if ended {
+            // it ended, and nothing was waiting after its end
+            throw RoundFailed("node-b {ended_how(b.wait())} before {what}")
+        }
+        if asked % 100 == 0 and time.monotonic().since(began).as_millis() > CONNECT_MILLIS {
+            b.kill()
+            _ = b.wait()
+            throw RoundFailed("node-b made no connection for {what} within {CONNECT_MILLIS} ms")
+        }
+        asked = asked + 1
+        if asked % 100 == 0 {
+            ended = b.wait_timeout(time.Duration.from_millis(0))
+        }
+        time.sleep(time.Duration.from_micros(20))
+    }
+    throw RoundFailed("unreachable")
+}
+
 fn main() -> int32 {
     var args : array<string, 0> = os.args()
     if args.len() > 2 and args[1] == "peer" {
@@ -74,19 +126,34 @@ fn main() -> int32 {
     var server : net.socket.Socket = local_socket()
     server.bind_path(path)
     server.listen(4)
+    server.set_blocking(false)
 
     var own_code : int32 = 0
     var by_signal : int32 = 0
     var other_code : int32 = 0
     for var round in 0..ROUNDS {
         var b : process.Child = start(args, path)
-        var control : net.socket.Socket = server.accept()
-        var data : net.socket.Socket = server.accept()
-        val l : net.link.Link = net.link.adopt_local("node-b", control.raw(), data.raw())
-        var ending : net.socket.Socket = server.accept()   // node-b returned from `main`: its actors stop
-        ending.close()
-        time.sleep(time.Duration.from_micros(cast<int64>(round) * STEP_MICROS))
-        await l.close()
+        try {
+            var control : net.socket.Socket = accept_from(server, b, "its control lane")
+            var data : net.socket.Socket = accept_from(server, b, "its data lane")
+            val l : net.link.Link = net.link.adopt_local("node-b", control.raw(), data.raw())
+            // node-b returned from `main`: its actors stop
+            var ending : net.socket.Socket = accept_from(server, b, "the word of its last actor")
+            ending.close()
+            time.sleep(time.Duration.from_micros(cast<int64>(round) * STEP_MICROS))
+            await l.close()
+        } catch (e : RoundFailed) {
+            io.println("node-a: round {round}: {e.message}")
+            server.close()
+            fs.remove(path)
+            return 3
+        } catch (e : net.link.LinkException) {
+            io.println("node-a: round {round}: {e.message}")
+            b.kill()
+            server.close()
+            fs.remove(path)
+            return 3
+        }
         val status : process.ExitStatus = b.wait()
         if status.terminated_by_signal() {
             by_signal = by_signal + 1
