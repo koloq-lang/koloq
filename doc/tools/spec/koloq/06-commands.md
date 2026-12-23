@@ -1060,9 +1060,13 @@ package a build took from the index (9.5 rule 2) is in no lock: it is collected,
 libraries staying in the build entry they seeded. A ref whose lock no longer exists is stale:
 it keeps nothing. In a build entry kept, a flavour (`<profile>-<toolchain>-std<s>[-d<d>]/`,
 5.2) stays while a ref names its package with that `<d>` (none for a package without
-dependency): a flavour compiled against dependencies no lock has any more is collected. A git
+dependency) and the toolchain on `PATH` built it (its `<toolchain>-std<s>`), whatever its
+profile: every profile already built stays. A flavour compiled against dependencies no lock
+has any more, or by another toolchain or standard library, is collected. Without a toolchain
+on `PATH`, every toolchain's flavours stay. A git
 or index clone stays while a ref names its URL; a ref of the older format keeps every clone,
-and a ref written before refs named flavours keeps every flavour.
+and a ref written before refs named flavours keeps every state of the dependencies (another
+toolchain's flavours still go).
 
 **Steps.** Removes (with `--dry-run`, only lists): the source and build entries and the
 flavours no ref keeps, the built packages no ref keeps (`  would remove kqp     <dir>`:
@@ -1072,7 +1076,7 @@ refs. Prints one line per item, then `Would remove <n> store entries, <k> projec
 referenced (dry run: nothing removed)` with `--dry-run`, else `Removed …`; `<n>` counts the source, build
 (flavours included) and built-package entries. The rest of `tmp/` is not collected. Status 0.
 
-**Tested by** `T/gc_clones`, `NT/gc_test.kq`, `T/output_and_freshness`.
+**Tested by** `T/gc_clones`, `NT/gc_test.kq`, `T/output_and_freshness`, `T/store_paths`.
 
 ## 6.19 `koloq env` and `koloq env doctor`
 
