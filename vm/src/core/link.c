@@ -1433,16 +1433,16 @@ void kqvm_link_shutdown(void) {
         pal_mutex_unlock(l->mutex);
         link_lose(l, KQVM_LINK_CLOSED, "the process ended");
     }
-    /* the readers wake on their shut sockets: waited for, a little at most. One that was telling
-     * a loss or giving a frame when the handlers were taken away is inside its handler until it
-     * ends: what a handler reaches must live until this function returns */
-    uint64_t deadline = pal_time_monotonic_ns() + 2000000000u;
+    /* every thread of a link ends by itself -- a reader wakes on its shut socket, the writer on
+     * `out_cond`, and a write to a shut socket fails -- and is waited for, however long: one that
+     * was telling a loss or giving a frame when the handlers were taken away is inside its handler
+     * until it returns, and what a handler reaches is given back as soon as this function returns */
     pal_mutex_lock(g_links_mutex);
     for (;;) {
         int running = 0;
         for (size_t i = 0; i < g_link_count; i++) running += g_links[i]->threads;
-        if (running == 0 || pal_time_monotonic_ns() >= deadline) break;
-        (void)pal_cond_timedwait(g_links_cond, g_links_mutex, deadline);
+        if (running == 0) break;
+        pal_cond_wait(g_links_cond, g_links_mutex);
     }
     pal_mutex_unlock(g_links_mutex);
 }
