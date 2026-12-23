@@ -9,7 +9,9 @@ and sets two values of its call context, then calls node-b's Svc, which reads
 - the values again in a call without a reply, which carries them too.
 Svc sets a value of its own and calls back node-a's Echo, which reads the values carried on over
 the link a second time. Last, node-a's Worker, whose call node-a's program cancelled, calls Svc
-with a reply: the call arrives cancelled, as it was sent, and does not run.
+with a reply while Svc is held busy: the call arrives cancelled, as it was sent -- node-b's Probe
+sees it waiting in Svc's mailbox -- and once Svc is let go, it does not run. Each step waits for
+a condition, never for a time.
 */
 
 program call_context_remote
@@ -36,10 +38,25 @@ actor interface SvcApi {
     fn relay(back : EchoApi) -> string
     fn check() -> string
     fn checks() -> int64
+    fn hold()
+}
+
+actor interface GateApi {
+    fn open()
+    fn is_open() -> bool
+}
+
+actor interface ProbeApi {
+    fn waiting() -> int32
+}
+
+actor interface FlagApi {
+    fn raise()
+    fn is_set() -> bool
 }
 
 actor interface WorkerApi {
-    fn work(s : SvcApi) -> string
+    fn work(s : SvcApi, started : FlagApi) -> string
 }
 
 fn values() -> string {
@@ -52,6 +69,20 @@ fn values() -> string {
 actor class Svc extends Actor implements SvcApi {
     var noted_said : string = ""
     var ran : int64 = 0
+    var gate : Gate
+
+    fn use(g : Gate) var {
+        self.gate = g
+    }
+
+    // busy until node-a opens the gate: the messages that come meanwhile wait in the mailbox
+    fn hold() {
+        var open : bool = await self.gate.is_open()
+        while not open {
+            time.sleep(time.Duration.from_millis(5))
+            open = await self.gate.is_open()
+        }
+    }
 
     fn seen() -> string {
         val o : struct lang.actor.CallOrigin = lang.actor.call_origin()
@@ -90,6 +121,43 @@ actor class Svc extends Actor implements SvcApi {
     }
 }
 
+actor class Gate extends Actor implements GateApi {
+    var opened : bool = false
+
+    fn open() var {
+        self.opened = true
+    }
+
+    fn is_open() -> bool {
+        return self.opened
+    }
+}
+
+actor class Probe extends Actor implements ProbeApi {
+    var svc : Svc
+
+    fn watch(s : Svc) var {
+        self.svc = s
+    }
+
+    fn waiting() -> int32 {
+        return lang.actor.info_of(self.svc).mailbox_size()
+    }
+}
+
+// set once by the worker's handling: node-a's program cancels it only then
+actor class Flag extends Actor implements FlagApi {
+    var set : bool = false
+
+    fn raise() var {
+        self.set = true
+    }
+
+    fn is_set() -> bool {
+        return self.set
+    }
+}
+
 actor class Echo extends Actor implements EchoApi {
     fn echo() -> string {
         return "{values()}, trace '{lang.actor.trace_id()}'"
@@ -97,8 +165,11 @@ actor class Echo extends Actor implements EchoApi {
 }
 
 actor class Worker extends Actor implements WorkerApi {
-    fn work(s : SvcApi) -> string {
-        time.sleep(time.Duration.from_millis(300))   // cancelled meanwhile
+    fn work(s : SvcApi, started : FlagApi) -> string {
+        started.raise()
+        while not lang.actor.cancelled() {
+            time.sleep(time.Duration.from_millis(5))
+        }
         try {
             var r : string = await s.check()
             return "the call came back: {r}"
@@ -141,6 +212,8 @@ fn main() -> int32 {
     val echo : Echo = spawn<Echo>()
     net.link.bind(echo, "kam://test/shop/echo/1", 1, 1)
     val svc : SvcApi = net.link.remote<SvcApi>(l, "kam://test/shop/svc/1", 1)
+    val gate : GateApi = net.link.remote<GateApi>(l, "kam://test/shop/gate/1", 1)
+    val probe : ProbeApi = net.link.remote<ProbeApi>(l, "kam://test/shop/probe/1", 1)
 
     _ = lang.actor.trace_begin("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "vendor=1")
     lang.actor.context_set("tenant", "acme-eu")
@@ -153,9 +226,15 @@ fn main() -> int32 {
     var back : string = await svc.relay(echo)
     io.println("node-a, called back from node-b's handling: {back}")
 
+    svc.hold()
+    val started : Flag = spawn<Flag>()
     val w : Worker = spawn<Worker>()
-    var f : future<string> = async w.work(svc)
-    time.sleep(time.Duration.from_millis(100))
+    var f : future<string> = async w.work(svc, started)
+    var running : bool = await started.is_set()
+    while not running {
+        time.sleep(time.Duration.from_millis(5))
+        running = await started.is_set()
+    }
     _ = lang.actor.cancel(f)
     try {
         var r : string = await f
@@ -163,7 +242,14 @@ fn main() -> int32 {
     } catch (e : CancelledException) {
         io.println("node-a cancelled the worker's call")
     }
-    time.sleep(time.Duration.from_millis(500))   // the worker's own call made, and answered or not
+    // the worker's call, sent cancelled, waits behind hold in Svc's mailbox
+    var waiting : int32 = await probe.waiting()
+    while waiting < 1 {
+        time.sleep(time.Duration.from_millis(5))
+        waiting = await probe.waiting()
+    }
+    io.println("node-b received it: {waiting} message(s) waiting in Svc's mailbox")
+    gate.open()
     var checks : int64 = await svc.checks()
     io.println("node-b ran the cancelled worker's call {checks} time(s)")
 
@@ -181,7 +267,13 @@ fn peer(path : string) -> int32 {
     data.connect_path(path)
     val l : net.link.Link = net.link.adopt_local("node-a", control.raw(), data.raw())
     val svc : Svc = spawn<Svc>()
+    val gate : Gate = spawn<Gate>()
+    await svc.use(gate)
+    val probe : Probe = spawn<Probe>()
+    await probe.watch(svc)
     net.link.bind(svc, "kam://test/shop/svc/1", 1, 1)
+    net.link.bind(gate, "kam://test/shop/gate/1", 1, 1)
+    net.link.bind(probe, "kam://test/shop/probe/1", 1, 1)
     var ready : net.socket.Socket = local_socket()
     ready.connect_path(path)
     ready.close()

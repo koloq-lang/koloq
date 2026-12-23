@@ -78,9 +78,10 @@ over 512 bytes or with a byte outside the printable ASCII is dropped.
 under (`lang.actor.context_set`, guide 88.6), in their order, and whether that handling was
 cancelled -- 0 always for a call without a reply, which nobody waits for. The handling on the
 other node inherits the values, and the calls it makes carry them on; a key that is empty or a
-value the context refuses makes the `MESSAGE` refused with reason 6. A call that comes cancelled
-is cancelled there as by a `CANCEL`: it does not run while it waits, and a handling that already
-runs sees it at its next `await`.
+value the context refuses makes the `MESSAGE` refused with reason 6, a node short of memory to
+hold the values with reason 3 (`out of memory`). A call that comes cancelled is cancelled there as
+by a `CANCEL`: it does not run while it waits, and a handling that already runs sees it at its next
+`await`; a node that cannot keep its cancellation refuses it with reason 3, never runs it.
 
 **The wait chain.** An `await` writes its wait chain, and an `async` writes none. The chain
 holds, for each actor that waits on the sender, directly or through others, the chain its

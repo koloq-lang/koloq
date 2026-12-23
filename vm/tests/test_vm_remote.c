@@ -554,6 +554,8 @@ static const char* g_call_id = NULL;
 static uint64_t g_delay_ms = 0;
 static const char* g_caller_package = NULL;   /* the next MESSAGEs' caller package, `g_caller_package_len` bytes */
 static uint32_t g_caller_package_len = 0;
+static const char* g_ctx_key = NULL;          /* the next MESSAGEs' one context value, NULL: none */
+static const char* g_ctx_value = NULL;
 
 static void send_message(pairs_t* p, const char* target, const char* node, const char* method, const uint8_t sig[16],
                          int64_t arg, uint64_t sequence, uint64_t correlation) {
@@ -582,6 +584,13 @@ static void send_message(pairs_t* p, const char* target, const char* node, const
     m.call_id.bytes = g_call_id != NULL ? g_call_id : CALL_ID_ANY;
     m.call_id.len = (uint32_t)strlen(m.call_id.bytes);
     m.delay_ms = g_delay_ms;
+    if (g_ctx_key != NULL) {
+        m.value_count = 1;
+        m.keys[0].bytes = g_ctx_key;
+        m.keys[0].len = (uint32_t)strlen(g_ctx_key);
+        m.values[0].bytes = g_ctx_value;
+        m.values[0].len = (uint32_t)strlen(g_ctx_value);
+    }
     uint8_t* args = NULL;
     size_t args_len = 0;
     if (arg >= 0) {
@@ -675,6 +684,24 @@ static uint64_t test_coming_in(kqvm_actor_registry_t* reg) {
     CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text) ==
           KQVM_FRAME_OK && reason == KQVM_REFUSED_UNKNOWN_METHOD, "a method of another signature: refused, reason %u", reason);
     free(f);
+    /* a call context that cannot be read: an empty key, a value past 256 bytes -- refused, not posted
+     * (the next replies are the next calls') */
+    static char long_value[KQVM_CALL_CONTEXT_BYTES + 2];
+    memset(long_value, 'v', KQVM_CALL_CONTEXT_BYTES + 1);
+    static const char* const bad_keys[2] = {"", "tenant"};
+    const char* const bad_values[2] = {"acme", long_value};
+    for (int i = 0; i < 2; i++) {
+        g_ctx_key = bad_keys[i];
+        g_ctx_value = bad_values[i];
+        send_message(&p, "cnx://node-a/counter", "node-b", "get", g_sig_get, -1, 3, 84 + (uint64_t)i);
+        f = read_control(&p, &len);
+        CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text) ==
+              KQVM_FRAME_OK && reason == KQVM_REFUSED_UNREADABLE, "a context %s: refused, reason %u",
+              i == 0 ? "with an empty key" : "with a value of 257 bytes", reason);
+        free(f);
+    }
+    g_ctx_key = NULL;
+    g_ctx_value = NULL;
     uint64_t late = kqvm_remote_late_dropped();
     send_message(&p, "cnx://node-a/counter", "node-b", "sum", g_sig_sum, 1, 1, 81);   /* sequence 1 again */
     f = read_control(&p, &len);
