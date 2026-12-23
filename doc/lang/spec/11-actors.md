@@ -386,6 +386,12 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    `regression/actors__a_hook_that_awaits_fails_or_raises`,
    `regression/actors__a_hook_that_awaits_and_a_stop`)*
 
+   **A hook sees its message's sender**: in `onBeforeMessage`, `onAfterMessage`, `onError`
+   and `onFailure`, `self.sender()` is the sender the handler sees (rule 2), `nil` for a
+   message no actor sent. A message from another node has a `nil` sender, in its handler and
+   in its hooks; `lang.actor.call_origin()` names its node and, when it is bound, the URL of
+   the actor that sent it. *(tested by `modules/net.link/sender_in_hooks`)*
+
    **`onFailure`** runs for a message that fails -- an exception its handler does not
    catch, or a fault of the VM -- after `onError` and before the supervision decides
    (11.7): `method` names the message as `onBeforeMessage` names it (`Class@method`),
@@ -405,7 +411,8 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    `self.sender()` the sender of the current message, as an `Actor`, and `nil` (4.2) when
    no actor sent it -- a timer, a lifecycle message, a system signal (`os.signal`); in the
    method that receives a signal of the language, the actor that emitted it (11.13 rule 6),
-   which may be `nil` for a signal from outside the program; `self.stop()`;
+   which may be `nil` for a signal from outside the program; `nil` too for a message from
+   another node (`lang.actor.call_origin()` names it); `self.stop()`;
    and the timer operations of rule 5. Calling one on another reference is a
    compile-time error. *(tested by `core/actor_builtins`,
    `vmlang/286_actor_self_reference`, `vmlang/375_nil_actor_reference`)*
@@ -431,11 +438,12 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    actor can run it. `self.scheduleAt(name, atMs)` arms a single timer at the instant
    `atMs`, milliseconds since 1970-01-01 00:00:00 UTC: the instant becomes a delay when the
    timer is armed, so a later change of the wall clock does not move it, and an instant
-   already past fires at once. Its name is a string literal too. The instant of a text
+   already past fires at once; timers due together fire in the order of their instants,
+   whatever order they were armed in. Its name is a string literal too. The instant of a text
    comes from `datetime.instant` (`"tomorrow 09:00 Europe/Paris"`), the next instant of a
    calendar event from `datetime.CalendarEvent.next_after`; a recurring event is armed
    again in `onTimer` (`self.scheduleAt("report", event.next_after(now))`), the VM keeps no
-   calendar. *(tested by `vmlang/386_timers_int64_and_at`)*
+   calendar. *(tested by `vmlang/386_timers_int64_and_at`, `vmlang/401_timers_at_past_in_instant_order`)*
 6. **Stopping from outside.** `lang.actor.stop(a)` stops the actor `a` from any code
    that holds its reference, `main` included, and returns `false` when `a` is already
    stopped or already asked to stop, else `true`. It does not wait for the running

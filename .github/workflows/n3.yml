@@ -1,0 +1,187 @@
+name: n3
+
+# The N3 (tests/run_checks.sh: the native suite and the gate) on hosted runners, for each target
+# chosen: on a fresh machine, the toolchain built from the published seed into a development
+# environment (tests/n3_ci.sh), then one part of the N3 per runner, side by side.
+#
+#   linux-x64, linux-arm64            Ubuntu 26.04 (glibc; OpenSSL 3.5) in a container
+#   linux-musl-x64, linux-musl-arm64  Alpine in a container
+#   macos-arm64, macos-x64            the runner itself (macOS 15), Homebrew's libraries
+#   windows-x64, windows-arm64        the runner itself, MSVC and vcpkg (tests/run_checks_windows.sh)
+#
+# Linux and macOS split the N3 in four parts (tests/n3_parts.sh: a, b the native suite; c, d the
+# gate), Windows in three (a, b the same stages; g the whole Windows gate, not split). A target is
+# green when all of its parts are. A part that fails keeps the outputs its checks wrote under
+# the temporary directory (run_checks-*.log) as the run's artifact.
+#
+# Called by the nightly workflow (all targets) and by n3-musl-arm64.yml (its one target); by hand
+# with the targets given: gh workflow run n3 -f targets="macos-arm64 windows-x64"; a target
+# followed by :part runs that part alone (windows-x64:a).
+on:
+  workflow_call:
+    inputs:
+      targets:
+        description: 'Targets (or target:part), separated by spaces, or all'
+        type: string
+        default: all
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: 'Targets (or target:part), separated by spaces, or all'
+        type: string
+        default: all
+
+permissions:
+  contents: read
+
+env:
+  VCPKG_COMMIT: 4cb050be2cfa7a947cdd2dd1a70e24b17774c979
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: The targets and their parts
+        id: plan
+        env:
+          TARGETS: ${{ inputs.targets || 'all' }}
+        run: |
+          all="linux-x64 linux-arm64 linux-musl-x64 linux-musl-arm64 macos-arm64 macos-x64 windows-x64 windows-arm64"
+          [ "$TARGETS" = all ] && TARGETS="$all"
+          rows=""
+          for spec in $TARGETS; do
+              # A target alone runs all of its parts; target:part runs one of them.
+              t="${spec%%:*}"; only=""
+              [ "$t" != "$spec" ] && only="${spec#*:}"
+              case "$t" in
+                  linux-x64)        r='"runner":"ubuntu-24.04","image":"ubuntu:26.04"' ;;
+                  linux-arm64)      r='"runner":"ubuntu-24.04-arm","image":"ubuntu:26.04"' ;;
+                  linux-musl-x64)   r='"runner":"ubuntu-24.04","image":"alpine:3.25"' ;;
+                  linux-musl-arm64) r='"runner":"ubuntu-24.04-arm","image":"alpine:3.25"' ;;
+                  macos-arm64)      r='"runner":"macos-15","image":""' ;;
+                  macos-x64)        r='"runner":"macos-15-intel","image":""' ;;
+                  windows-x64)      r='"runner":"windows-2025","image":"","triplet":"x64-windows"' ;;
+                  windows-arm64)    r='"runner":"windows-11-arm","image":"","triplet":"arm64-windows"' ;;
+                  *) echo "::error::no target '$t' (one of: $all)"; exit 1 ;;
+              esac
+              case "$t" in windows-*) parts="a b g" ;; *) parts="a b c d" ;; esac
+              if [ -n "$only" ]; then
+                  case " $parts " in *" $only "*) parts="$only" ;;
+                      *) echo "::error::no part '$only' for $t (one of: $parts)"; exit 1 ;;
+                  esac
+              fi
+              for p in $parts; do rows="$rows,{\"target\":\"$t\",\"part\":\"$p\",$r}"; done
+          done
+          echo "matrix={\"include\":[${rows#,}]}" >> "$GITHUB_OUTPUT"
+          echo "targets: $TARGETS" >> "$GITHUB_STEP_SUMMARY"
+
+  part:
+    needs: plan
+    name: ${{ matrix.target }} ${{ matrix.part }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PART: ${{ matrix.part }}
+    steps:
+      # Before the checkout under Windows: the runner's Git checks out CRLF, which breaks every
+      # bash script (doc/BUILDING.md, line endings).
+      - name: LF checkout
+        if: runner.os == 'Windows'
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+      # The whole history and the tags: the toolchain is built from the seed, whose version is
+      # read at its build's tag.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # Linux: the container's /tmp is the runner's n3tmp, so that the outputs the checks keep
+      # there are the run's artifact when the part fails. In a container started by hand rather
+      # than the job's: the runner's actions need its Node, which Alpine on arm64 cannot run.
+      # LeakSanitizer, run by the gate, needs ptrace.
+      - name: The part, in ${{ matrix.image }}
+        if: runner.os == 'Linux'
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/n3tmp" && chmod 1777 "$RUNNER_TEMP/n3tmp"
+          docker run --rm --cap-add SYS_PTRACE -v "$GITHUB_WORKSPACE:/w" -v "$RUNNER_TEMP/n3tmp:/tmp" \
+              -e GH_TOKEN -e PART -w /w "$IMAGE" sh -c '
+                set -eu
+                command -v bash >/dev/null || apk add --no-cache bash
+                bash tests/n3_ci.sh deps
+                bash tests/n3_ci.sh part "$PART" /opt/koloq-devenv
+              '
+
+      - name: The part, on macOS
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p "$RUNNER_TEMP/n3tmp"
+          bash tests/n3_ci.sh deps
+          # Homebrew's bash first: the scripts need bash 4 or later.
+          export PATH="$(brew --prefix)/bin:$PATH"
+          # The system's TMPDIR (/var/folders/.../T/), as on a developer's Mac: the leaks step
+          # names a case from it. The kept outputs are copied for the artifact.
+          rc=0
+          bash tests/n3_ci.sh part "$PART" "$RUNNER_TEMP/koloq-devenv" || rc=$?
+          cp "${TMPDIR:-/tmp}"/run_checks-*.log "$RUNNER_TEMP/n3tmp/" 2>/dev/null || true
+          exit "$rc"
+
+      - name: Paths (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          echo "KOLOQ_VCPKG_ROOT=$(cygpath -m "$RUNNER_TEMP")/vcpkg" >> "$GITHUB_ENV"
+          echo "VCPKG_DEFAULT_BINARY_CACHE=$(cygpath -m "$RUNNER_TEMP")/vcpkg-cache" >> "$GITHUB_ENV"
+      # Restored here and saved right after the libraries, not at the job's end: a part that
+      # fails would otherwise leave nothing, and the next run builds OpenSSL again.
+      - name: vcpkg binary cache
+        if: runner.os == 'Windows'
+        id: vcpkg-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: vcpkg-${{ matrix.triplet }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vm/vcpkg-overlays/**') }}
+      # Outside a vcvars shell, whose own vcpkg would shadow this one.
+      - name: vcpkg and the libraries (Windows)
+        if: runner.os == 'Windows'
+        env:
+          TRIPLET: ${{ matrix.triplet }}
+        run: |
+          mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
+          git clone -q https://github.com/microsoft/vcpkg "$KOLOQ_VCPKG_ROOT"
+          git -C "$KOLOQ_VCPKG_ROOT" checkout -q "$VCPKG_COMMIT"
+          cmd //c "$(cygpath -w "$KOLOQ_VCPKG_ROOT/bootstrap-vcpkg.bat")" -disableMetrics
+          "$KOLOQ_VCPKG_ROOT/vcpkg.exe" install zlib pcre2 libffi openssl sqlite3 \
+              --triplet "$TRIPLET" --overlay-ports="$(cygpath -m "$GITHUB_WORKSPACE/vm/vcpkg-overlays")"
+      - name: vcpkg binary cache, saved
+        if: runner.os == 'Windows' && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+      # The temporary directory short and outside the workspace: paths stop at 260 characters.
+      # TMPDIR in bash's form (/d/a/...): the checks put directories under it into PATH, where
+      # the colon of D:/ would split them.
+      - name: The part, on Windows
+        if: runner.os == 'Windows'
+        run: |
+          mkdir -p "$RUNNER_TEMP/n3tmp"
+          TMPDIR="$(cygpath -u "$RUNNER_TEMP")/n3tmp" bash tests/n3_ci.sh part "$PART" "$(cygpath -m "$RUNNER_TEMP")/koloq-devenv"
+
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: n3-${{ matrix.target }}-part-${{ matrix.part }}-logs
+          path: ${{ runner.temp }}/n3tmp/run_checks-*.log
+          retention-days: 7
+          if-no-files-found: ignore
