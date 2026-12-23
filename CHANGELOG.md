@@ -9,6 +9,10 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`scheduleAt` instants already past fire in their own order**: two timers whose instants are
+  past when armed fire the oldest first, where they fired in the order they were armed. An
+  instant a few milliseconds ahead when computed, past by the time the actor arms it, no longer
+  comes before an older one.
 - **koloq: a dependency built in the store is keyed on its own dependencies**. Its build entry
   is `<profile>-<toolchain>-std<s>-d<d>/`, `<d>` the SHA-256 of what it depends on, directly or
   not (name, version, checksum): the key follows the source checksums of the dependency
