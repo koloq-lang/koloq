@@ -992,16 +992,20 @@ static void kqvm_actor_fail_dropped(kqvm_cpu_t* cpu, kqvm_actor_t* target, kqvm_
     kqvm_actor_message_destroy(dropped);
 }
 
-int kqvm_actor_withdraw_queued(kqvm_actor_registry_t* reg, uint64_t target_id, uint64_t token) {
+/* The message waiting in `target_id`'s overflow queue that `token` names -- its admission token, or
+ * with `by_reply` the correlation of the reply its sender awaits -- taken out of it. As
+ * kqvm_actor_withdraw_queued. */
+static int kqvm_actor_withdraw_overflow(kqvm_actor_registry_t* reg, uint64_t target_id, uint64_t token, int by_reply) {
     kqvm_actor_t* target = kqvm_actor_lookup(reg, target_id);
     if (target == NULL) {
-        return 1;   /* nothing waits any more: the message went with its actor */
+        /* nothing waits any more: the message went with its actor -- no room was lacking for a reply */
+        return by_reply ? 0 : 1;
     }
     kqvm_actor_message_t* found = NULL;
     pal_mutex_lock(target->mailbox_mutex);
     kqvm_actor_message_t* prev = NULL;
     for (kqvm_actor_message_t* m = target->overflow_head; m != NULL; prev = m, m = m->next) {
-        if (m->admit_token == token) {
+        if (by_reply ? m->kind == KQVM_ACTOR_MSG_WAIT && m->correlation_id == token : m->admit_token == token) {
             if (prev != NULL) prev->next = m->next; else target->overflow_head = m->next;
             if (target->overflow_tail == m) target->overflow_tail = prev;
             target->overflow_count--;
@@ -1022,6 +1026,14 @@ int kqvm_actor_withdraw_queued(kqvm_actor_registry_t* reg, uint64_t target_id, u
         kqvm_actor_message_destroy(found);
     }
     return found != NULL;
+}
+
+int kqvm_actor_withdraw_queued(kqvm_actor_registry_t* reg, uint64_t target_id, uint64_t token) {
+    return kqvm_actor_withdraw_overflow(reg, target_id, token, 0);
+}
+
+int kqvm_actor_withdraw_queued_call(kqvm_actor_registry_t* reg, uint64_t target_id, uint64_t correlation) {
+    return target_id != 0 && kqvm_actor_withdraw_overflow(reg, target_id, correlation, 1);
 }
 
 /* The `k`-th module of the VM's program whose receivers tables are read: its module list, or --
