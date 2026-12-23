@@ -792,6 +792,11 @@ void kqvm_actor_cast_refusal(kqvm_cpu_t* cpu, uint64_t actor_id, kqvm_type_id_t 
     }
 }
 
+int kqvm_actor_cast_unchecked(kqvm_cpu_t* cpu, uint64_t actor_id) {
+    return (actor_id & KQVM_ACTOR_REMOTE_BIT) != 0 && cpu->actor_registry != NULL &&
+           kqvm_actor_proxy_describe(cpu->actor_registry, actor_id, NULL, 0, NULL);
+}
+
 int kqvm_cast_value(kqvm_cpu_t* cpu, kqvm_val_t src, kqvm_type_id_t dst_type, kqvm_val_t* out) {
     const kqvm_type_desc_t* src_actor = src.tag >= KQVM_USER_TYPE_ID_START ? kqvm_rtti_get(cpu->rtti, src.tag) : NULL;
     if (src.tag == KQVM_TYPE_ACTOR_REF || (src_actor != NULL && src_actor->kind == KQVM_TDK_CLASS && src_actor->is_actor)) {
@@ -802,6 +807,10 @@ int kqvm_cast_value(kqvm_cpu_t* cpu, kqvm_val_t src, kqvm_type_id_t dst_type, kq
         if (dst_desc != NULL && dst_desc->kind == KQVM_TDK_CLASS) {
             if (cpu->actor_registry != NULL && kqvm_actor_class_of(cpu->actor_registry, src.as.u64, &spawned)
                 && kqvm_rtti_is_from(cpu->rtti, spawned, dst_type)) {
+                *out = src;
+                return 1;
+            }
+            if (kqvm_actor_cast_unchecked(cpu, src.as.u64)) {
                 *out = src;
                 return 1;
             }

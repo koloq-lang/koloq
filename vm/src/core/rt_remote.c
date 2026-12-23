@@ -1465,6 +1465,21 @@ char* kqvm_remote_caller_of(kqvm_actor_registry_t* reg, int in_message, uint64_t
     return caller_compose(kind, parts);
 }
 
+/* The sender of the MESSAGE `m` come by `link`, as `self.sender()` gives it: the proxy of the actor
+ * that sent it, by its identity and epoch, going by `link` -- one proxy for an identity and an
+ * epoch, the one a reference by identity gives too (net.link.remote); KQVM_ACTOR_NO_SENDER for a
+ * sender without an identity (the program, an actor not bound). The identity is what the other node
+ * wrote: never an actor of this node, whose identity a message from another cannot claim. */
+static uint64_t remote_sender(uint64_t link, const kqvm_frame_message_t* m) {
+    char url[KQVM_REMOTE_URL_MAX];
+    if (m->sender.len == 0 || m->sender.len >= sizeof url) return KQVM_ACTOR_NO_SENDER;
+    memcpy(url, m->sender.bytes, m->sender.len);
+    url[m->sender.len] = '\0';
+    if (kqvm_remote_bound(url) != KQVM_ACTOR_NIL) return KQVM_ACTOR_NO_SENDER;
+    uint64_t proxy = kqvm_remote_reference(g_reg, link, url, m->sender_epoch, "");
+    return proxy != KQVM_ACTOR_NIL ? proxy : KQVM_ACTOR_NO_SENDER;
+}
+
 static void on_message(uint64_t link, const uint8_t* body, size_t len) {
     kqvm_frame_message_t* m = (kqvm_frame_message_t*)malloc(sizeof *m);
     if (m == NULL) return;
@@ -1684,9 +1699,10 @@ static void on_message(uint64_t link, const uint8_t* body, size_t len) {
     /* its trace, kept for its handling; one that cannot be read is none, never a refusal (frames.md, "The trace") */
     char* trace = kqvm_trace_make(m->traceparent.bytes, m->traceparent.len, m->tracestate.bytes, m->tracestate.len);
     uint32_t retry_ms = 0;
+    uint64_t sender = remote_sender(link, m);
     int posted = kqvm_actor_mailbox_post_remote(kqvm_actor_dispatch_scheduler(g_reg, actor), actor, method, vals,
                                                m->arg_count, kind, link, kind == KQVM_ACTOR_MSG_CALL ? 0 : m->correlation,
-                                               deadline, token, ctx, chain, caller, call_id, trace, &retry_ms);
+                                               deadline, token, ctx, chain, caller, call_id, trace, sender, &retry_ms);
     if (posted != 1) {
         for (uint32_t i = 0; i < m->arg_count; i++) kqvm_value_transfer_drop(vals[i]);
         if (posted == KQVM_REMOTE_POST_FULL) {

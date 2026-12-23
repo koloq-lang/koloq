@@ -2053,6 +2053,8 @@ int kqvm_actor_mailbox_post_and_schedule(struct kqvm_scheduler* sched, kqvm_acto
  * caller sent (the values it inherits; a reference taken over, NULL for none), with the wait chain
  * `chain` it came with and its caller's text `caller` (kqvm_actor_message_t.caller), both taken over
  * (NULL for none), its call id `call_id` (16 bytes) and its trace `trace` (taken over; NULL for none).
+ * Its sender is `sender_id`: the proxy of the actor that sent it, when that actor has an identity,
+ * KQVM_ACTOR_NO_SENDER otherwise.
  * It counts under the bound of the actor's class (`[mailbox] limit`) as a call of this process does,
  * and never waits for room nor takes another's: a full mailbox refuses it before it enters.
  * 1 posted; 0 when an allocation fails; KQVM_REMOTE_POST_FULL refused for a full mailbox,
@@ -2063,14 +2065,14 @@ int kqvm_actor_mailbox_post_remote(struct kqvm_scheduler* sched, kqvm_actor_t* a
                                   const kqvm_val_t* args, uint32_t arg_count, kqvm_actor_msg_kind_t kind, uint64_t link,
                                   uint64_t remote_correlation, uint64_t deadline_ns, struct kqvm_cancel_token* token,
                                   struct kqvm_call_context* ctx, char* chain, char* caller, const uint8_t* call_id,
-                                  char* trace, uint32_t* retry_ms);
+                                  char* trace, uint64_t sender_id, uint32_t* retry_ms);
 /* The same, not scheduled: the caller holds the scheduler's lock, or there is none. */
 int kqvm_actor_mailbox_post_remote_unscheduled(kqvm_actor_t* actor, uint64_t method_id, const kqvm_val_t* args,
                                               uint32_t arg_count, kqvm_actor_msg_kind_t kind, uint64_t link,
                                               uint64_t remote_correlation, uint64_t deadline_ns,
                                               struct kqvm_cancel_token* token, struct kqvm_call_context* ctx,
                                               char* chain, char* caller, const uint8_t* call_id, char* trace,
-                                              uint32_t* retry_ms);
+                                              uint64_t sender_id, uint32_t* retry_ms);
 
 /* Posts a message as kqvm_actor_mailbox_post does, with what an image's record of it holds: its
  * first arrival (ms since the epoch, 0 when not noted) and the bytes of its record from its

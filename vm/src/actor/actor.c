@@ -737,8 +737,8 @@ int kqvm_actor_mailbox_post_remote_unscheduled(kqvm_actor_t* actor, uint64_t met
                                               uint64_t remote_correlation, uint64_t deadline_ns,
                                               struct kqvm_cancel_token* token, struct kqvm_call_context* ctx,
                                               char* chain, char* caller, const uint8_t* call_id, char* trace,
-                                              uint32_t* retry_ms) {
-    kqvm_actor_message_t* msg = kqvm_actor_message_new(method_id, args, arg_count, KQVM_ACTOR_NO_SENDER, kind, 0, 0, 0);
+                                              uint64_t sender_id, uint32_t* retry_ms) {
+    kqvm_actor_message_t* msg = kqvm_actor_message_new(method_id, args, arg_count, sender_id, kind, 0, 0, 0);
     if (msg == NULL) {
         kqvm_cancel_token_release(token);
         kqvm_call_context_release(ctx);
@@ -2488,6 +2488,14 @@ uint64_t kqvm_actor_proxy_open(kqvm_actor_registry_t* reg, const char* url, uint
     pal_mutex_lock(reg->proxy_mutex);
     for (kqvm_actor_proxy_t* p = reg->proxies; p != NULL; p = p->next) {
         if (p->epoch == epoch && strcmp(p->url, url) == 0) {
+            if (p->contract[0] == '\0' && contract != NULL && contract[0] != '\0') {
+                /* opened by a message's sender, which names no contract: the first one given */
+                char* c = strdup(contract);
+                if (c != NULL) {
+                    free(p->contract);
+                    p->contract = c;
+                }
+            }
             uint64_t id = p->id;
             pal_mutex_unlock(reg->proxy_mutex);
             return id;

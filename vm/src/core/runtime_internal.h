@@ -47,6 +47,10 @@ int kqvm_cast_value(kqvm_cpu_t* cpu, kqvm_val_t src, kqvm_type_id_t dst_type, kq
 /* Why the actor `actor_id` is refused as `target` by a cast, into `out`: its class and the class
  * or actor interface it is not -- the TypeCastException's message. */
 void kqvm_actor_cast_refusal(kqvm_cpu_t* cpu, uint64_t actor_id, kqvm_type_id_t target, char* out, size_t cap);
+/* Whether a cast takes the actor `actor_id` as any actor class or interface unchecked: a proxy, an
+ * actor of another node whose class this node does not know -- its node refuses a method it does
+ * not have when it is called, as for a reference by identity (net.link.remote). */
+int kqvm_actor_cast_unchecked(kqvm_cpu_t* cpu, uint64_t actor_id);
 int kqvm_composites_structurally_equal(kqvm_cpu_t* cpu, const kqvm_type_desc_t* ad, const kqvm_type_desc_t* bd, uint64_t a_addr, uint64_t b_addr, int depth);
 size_t kqvm_cpu_stack_push_composite_aware(kqvm_cpu_t* cpu, size_t sp, kqvm_val_t v);
 size_t kqvm_cpu_stack_reserve_composite_aware(kqvm_cpu_t* cpu, size_t sp, kqvm_type_id_t reserved_type);

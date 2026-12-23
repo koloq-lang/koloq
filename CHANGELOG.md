@@ -9,9 +9,14 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **The sender of a message from another node is a reference to it** when the actor that sent it
+  is bound to an identity: `self.sender()` gives the reference `net.link.remote` would give for its
+  identity and epoch, where it was `nil`, so that the receiver can answer it; its hooks and
+  `onFailure` see the same. A sender bound to no identity is still `nil`. A reference to an actor of
+  another node is now cast to an actor class or interface unchecked: its node refuses a method the
+  actor does not have.
 - **An actor's hooks see the sender of their message**: in `onBeforeMessage`, `onAfterMessage`,
   `onError` and `onFailure`, `self.sender()` is the sender the handler sees, where it was `nil`.
-  A message from another node still has a `nil` sender; `lang.actor.call_origin()` names its node.
 - **`kqvm-confine` on Windows creates `kqvm` in its job**: a `kqvm-confine` killed between
   `kqvm`'s creation and its entry in the job left `kqvm` suspended, in no job, for good. Born in
   the job, `kqvm` ends with it. Spec kqvm-confine §4.

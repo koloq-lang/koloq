@@ -388,9 +388,8 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
 
    **A hook sees its message's sender**: in `onBeforeMessage`, `onAfterMessage`, `onError`
    and `onFailure`, `self.sender()` is the sender the handler sees (rule 2), `nil` for a
-   message no actor sent. A message from another node has a `nil` sender, in its handler and
-   in its hooks; `lang.actor.call_origin()` names its node and, when it is bound, the URL of
-   the actor that sent it. *(tested by `modules/net.link/sender_in_hooks`)*
+   message no actor sent, the actor of another node that sent it for a message from there.
+   *(tested by `modules/net.link/sender_in_hooks`)*
 
    **`onFailure`** runs for a message that fails -- an exception its handler does not
    catch, or a fault of the VM -- after `onError` and before the supervision decides
@@ -411,11 +410,22 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    `self.sender()` the sender of the current message, as an `Actor`, and `nil` (4.2) when
    no actor sent it -- a timer, a lifecycle message, a system signal (`os.signal`); in the
    method that receives a signal of the language, the actor that emitted it (11.13 rule 6),
-   which may be `nil` for a signal from outside the program; `nil` too for a message from
-   another node (`lang.actor.call_origin()` names it); `self.stop()`;
+   which may be `nil` for a signal from outside the program; `self.stop()`;
    and the timer operations of rule 5. Calling one on another reference is a
    compile-time error. *(tested by `core/actor_builtins`,
    `vmlang/286_actor_self_reference`, `vmlang/375_nil_actor_reference`)*
+
+   **The sender of a message from another node** is a reference to the actor that sent it
+   when that actor is bound to an identity (`net.link.bind`): the reference by that identity
+   and the epoch it was bound at, made when the message arrives, which goes by the link the
+   message came by. It is the reference `net.link.remote` gives for the same identity and
+   epoch (`==` is true), and it behaves as any reference to an actor of another node: typed by
+   `cast` (11.9 rule 1), a call through it goes by the link open to that node, a call without
+   a reply is dropped and counted when there is none, and an `await` raises
+   `ActorUnreachableException`. A message sent from another node's program, or by an actor
+   bound to no identity, has a `nil` sender. The identity is the one the other node wrote;
+   the link proves only the node (`lang.actor.call_origin().node`): a sender never names an
+   actor of this node. *(tested by `modules/net.link/remote_sender`)*
 3. **Stopping.** `self.stop()` lets the running handler finish and deliver its reply;
    then the actor's timers are cancelled, the messages waiting in its mailbox are
    dropped (a sender waiting for one gets `ActorStoppedException`, an `ActorException`),
@@ -585,7 +595,11 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    when the actor's class implements `I`, as `lang.actor.find<I>` checks it (rule 6), and
    raises `TypeCastException` otherwise; a value of a class that implements `I` converts to
    `I` without a cast. The exception's message names the actor's class and `C` or `I`.
-   *(tested by `vmlang/293_actor_type_tests`, `regression/actor_values__cast_to_an_actor_interface`)*
+   A reference to an actor of another node, whose class this node does not know, is cast to
+   any actor class or interface unchecked: its node refuses a method the actor does not have
+   when it is called, as for a reference `net.link.remote` made.
+   *(tested by `vmlang/293_actor_type_tests`, `regression/actor_values__cast_to_an_actor_interface`,
+   `modules/net.link/remote_sender`)*
 2. An actor reference may itself be sent in a message without `mov` or `clone`: it
    carries no mutable state.
 3. Two actor classes may name each other in the types of their handlers. *(tested by
