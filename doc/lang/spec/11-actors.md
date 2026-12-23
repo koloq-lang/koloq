@@ -660,6 +660,17 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
 6. The bound and the policy never change what a program computes when the mailbox is
    never full. *(ten thousand actors with a bounded mailbox, spawned, called and stopped:
    `vm/actor_ten_thousand`)*
+7. A call from another node (`net.link`, guide 141) that finds the mailbox full is refused as it
+   arrives, whatever `when_full` says: its node never waits for room, and `"drop-oldest"` never
+   drops a message of another node: when every message waiting came from another node, the new
+   one is dropped and counted in their place, so that the mailbox never goes past its bound. A
+   call that waits for its reply raises `MailboxFullException` on the caller's node, whose
+   `retry_after_ms` advises how long to wait before calling again: the mean time the actor took to handle a message times the messages waiting, from 100 to 30000 ms,
+   1000 ms while it handled none. A message sent without waiting is dropped and counted, and
+   nothing comes back. The messages of another node the mailbox holds count under the bound as
+   the others do. A `MailboxFullException` raised on the node itself has `retry_after_ms` 0.
+   *(tested by `net.link/mailbox_full_remote`, `net.link/mailbox_full_bound`,
+   `net.link/mailbox_full_oldest`)*
 
 ## 11.12 Watching an actor
 
