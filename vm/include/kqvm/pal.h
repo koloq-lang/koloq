@@ -396,10 +396,11 @@ int pal_fs_is_executable(const char* path);
 int pal_fs_mode(const char* path);
 int pal_fs_set_mode(const char* path, int mode);
 /* 1 when `path` (symbolic links followed) is for the current user alone, 0 when it is
- * not, -1 when it cannot be read. POSIX: owned by the effective user and mode & 077 is 0.
- * Windows: owned by the user, SYSTEM or the Administrators group, and every ACE that
- * allows access names one of them (inherit-only ACEs included); a NULL DACL is not
- * private. */
+ * not, -1 when it cannot be read. POSIX: owned by the effective user and mode & 077 is 0
+ * (macOS extended ACLs are not read). Windows: owned by the user, SYSTEM or the
+ * Administrators group, and every ACE that allows access names one of them, CREATOR OWNER
+ * or OWNER RIGHTS (inherit-only ACEs included); a NULL DACL is not private. Another user's
+ * private file cannot be read: -1. */
 int pal_fs_is_private(const char* path);
 
 /* os.rmdir (empty directory), or shutil.rmtree when `recursive` -- which
