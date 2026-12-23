@@ -25,6 +25,7 @@
 #include <windows.h>
 
 #include <aclapi.h>
+#include <tlhelp32.h>
 #include <sddl.h>
 
 #include <stdio.h>
@@ -348,6 +349,82 @@ static int run_cmd(const wchar_t* line) {
         CloseHandle(pi.hThread);
     }
     return (int)code;
+}
+
+/* How many confine_probe_win32 processes run now. It counts every one on the machine: the case
+ * that uses it assumes one test_confine_win32 at a time, which ctest gives (one test, one
+ * process). */
+static int probes_now(void) {
+    int n = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof pe;
+    for (BOOL ok = snap != INVALID_HANDLE_VALUE && Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
+        if (_wcsicmp(pe.szExeFile, L"confine_probe_win32.exe") == 0) {
+            n++;
+        }
+    }
+    if (snap != INVALID_HANDLE_VALUE) {
+        CloseHandle(snap);
+    }
+    return n;
+}
+
+/* How many still run once those that end have ended: polled for up to `ms`, more than a job
+ * closed with kqvm-confine takes to end its process. */
+static int probes_alive_after(int ms) {
+    int n = 0;
+    for (int waited = 0; (n = probes_now()) > 0 && waited < ms; waited += 20) {
+        Sleep(20);
+    }
+    return n;
+}
+
+static int probes_alive(void) {
+    return probes_alive_after(5000);
+}
+
+/* Every confine_probe_win32 left running, ended: a run that finds orphans of an earlier one
+ * fails, but leaves the machine clean for the next. */
+static void kill_probes(void) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof pe;
+    for (BOOL ok = snap != INVALID_HANDLE_VALUE && Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
+        if (_wcsicmp(pe.szExeFile, L"confine_probe_win32.exe") != 0) {
+            continue;
+        }
+        HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
+        if (h != NULL) {
+            TerminateProcess(h, 9);
+            WaitForSingleObject(h, 5000);
+            CloseHandle(h);
+        }
+    }
+    if (snap != INVALID_HANDLE_VALUE) {
+        CloseHandle(snap);
+    }
+}
+
+/* Microseconds since an arbitrary point, and a wait of `us` that does not round to the
+ * scheduler's tick as Sleep does. */
+static long long now_us(void) {
+    static LARGE_INTEGER f;
+    LARGE_INTEGER c;
+    if (f.QuadPart == 0) {
+        QueryPerformanceFrequency(&f);
+    }
+    QueryPerformanceCounter(&c);
+    return c.QuadPart * 1000000 / f.QuadPart;
+}
+
+static void wait_us(long long us) {
+    long long end = now_us() + us;
+    while (now_us() < end) {
+        if (end - now_us() > 2000) {
+            Sleep(1);
+        }
+    }
 }
 
 static int elevated(void) {
@@ -810,6 +887,65 @@ int main(void) {
         CHECK(confine0(b) == 0, "the launch after the killed one: %s", g_err);
         CHECK(container_aces(ro) == 0 && container_aces(tmpd) == 0, "ACEs left after the next launch: %d on --read, %d on --temp",
               container_aces(ro), container_aces(tmpd));
+    }
+
+    /* kqvm-confine killed at any moment of its launch, before kqvm runs or after: kqvm, born in
+     * the job, ends with it, never left suspended outside it. The kills are spread from 0 to
+     * 1.2 times the time a launch takes to create its probe, measured here, so that some fall
+     * between the creation and the end of the setting up whatever the machine's speed. */
+    {
+        int before = probes_alive();
+        CHECK(before == 0, "%d probes left running by an earlier run, ended now", before);
+        if (before > 0) {
+            kill_probes();
+        }
+        const wchar_t* a[] = CONFINED(L"sleep", L"30000");
+        long long until_probe = 0;
+        for (int m = 0; m < 3; m++) {
+            PROCESS_INFORMATION pi;
+            ZeroMemory(&pi, sizeof pi);
+            long long t0 = now_us();
+            if (launch(a, NULL, 0, &pi) != 0) {
+                continue;
+            }
+            while (probes_now() == 0 && now_us() - t0 < 10000000) {
+            }
+            long long took = now_us() - t0;
+            until_probe = took > until_probe ? took : until_probe;
+            TerminateProcess(pi.hProcess, 9);
+            WaitForSingleObject(pi.hProcess, INFINITE);
+            CloseHandle(pi.hProcess);
+            probes_alive();
+        }
+        CHECK(until_probe > 0 && until_probe < 10000000, "a launch never created its probe (%lld us)", until_probe);
+        int started = 0, orphans = 0;
+        const int kills = 40;
+        for (int i = 0; i < kills; i++) {
+            PROCESS_INFORMATION pi;
+            ZeroMemory(&pi, sizeof pi);
+            long long t0 = now_us();
+            if (launch(a, NULL, 0, &pi) != 0) {
+                CHECK(0, "launch %d to kill did not start", i);
+                continue;
+            }
+            wait_us(until_probe * 12 / 10 * i / (kills - 1) - (now_us() - t0));
+            started += probes_now() > 0;
+            TerminateProcess(pi.hProcess, 9);
+            WaitForSingleObject(pi.hProcess, INFINITE);
+            CloseHandle(pi.hProcess);
+            /* one left after 2 s is an orphan: counted, and ended so that the next kill counts
+             * its own */
+            int left = probes_alive_after(2000);
+            if (left > 0) {
+                orphans += left;
+                kill_probes();
+            }
+        }
+        printf("  note: %d of %d launches killed had their probe created (a launch creates it after %lld ms)\n", started, kills,
+               until_probe / 1000);
+        CHECK(orphans == 0, "%d kqvm left running after their kqvm-confine was killed, ended now", orphans);
+        const wchar_t* b[] = CONFINED(L"read", in_ro);
+        CHECK(confine0(b) == 0 && container_aces(tmpd) == 0, "the launch after the killed ones: %s", g_err);
     }
 
     /* the kept grants taken back: --read, and the directories of the probe and of kqvm */

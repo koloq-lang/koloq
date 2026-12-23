@@ -258,7 +258,11 @@ root's `[patch]` (in a workspace, the workspace root's) applies.
    lowercase ASCII letter then lowercase letters, digits, `_` and `-`
    (`[application].name is one segment of a published name: …, got "Forge.x"`); another
    key is refused (`unknown key `title` in [application]; allowed: name`). The table in a
-   package that is not the root of a workspace is an error: `[application] is not allowed
+   package that is not the root of a workspace is an error: in an Actor Mesh package (one
+   that declares `[mesh]`), the schema of the mesh refuses it before the build, with its
+   code (`error[KAM-E101]: koloq.toml:12: [application] is not allowed in a package that is
+   not the root of a workspace`, a `diagnostic` event whose `code` is `KAM-E101` with
+   `--json`); elsewhere koloq does, when it reads the manifest: `[application] is not allowed
    in a package that is not the root of a workspace`.
 
 *(tested by `T/workspace_completion`, `NT/workspace_test.kq`)*
@@ -601,7 +605,7 @@ they mean, and the VS Code extension reads the same file to complete and documen
    - `extends = "<base>"`: a `[[table]]` whose `file` and `path` are a table of the base
      extends that table, and inherits its `about` and `rule`: its keys are added to the base's.
      A `[[table.key]]` named as a key of the base describes it again: it inherits all that it
-     does not write, may add `family`, `stronger`, `with`, `without`, `message`, `rule`, and may
+     does not write, may add `family`, `stronger`, `with`, `without`, `message`, `malformed`, `rule`, and may
      tighten -- `type` and `items` to a subset, `values` to a subset, `min` and `above` higher,
      `max` lower, `required` from `false` to `true`, a `pattern` where the base has none. It
      may not change the key's `default`, `about` or `renamed`, nor relax it. Such a key, and a
@@ -629,7 +633,19 @@ they mean, and the VS Code extension reads the same file to complete and documen
      in the element, or an inline value`; an array table is never written as one table
      (`[call]`: `[[call]] is an array table: write each element under its own [[call]]
      header`). A header is told by its line, whatever spaces come before it or comment after
-     it.
+     it. These forms are read on the text, before the tables are judged: a header whose first
+     table the schema describes is refused for its form even when no schema describes the
+     table it makes, with what to write instead -- an element of the array table it names
+     (`[bus.actors.cart]: a header has two levels at most: write it as an element of
+     [[bus.actor]] with name = "cart"`), dotted keys of the table of its first two levels, or
+     what those two levels are (`[mesh.trust.level]: a header has two levels at most, and
+     [mesh.trust] is not a table: trust is a key of [mesh]`; `[log.sink.file]: …, and
+     [log.sink] is not a table (neither koloq's nor mesh's)`); `[access.name."kam:cart"]: an
+     element of [[access.name]] has no sub-table: …`. The table such a header made, in the
+     element it details, and a table on the way to it that holds nothing else are not
+     reported again as unknown; the other elements of its array are judged as they are. A
+     header whose first table is koloq's own keeps TOML's forms. The findings of a file are
+     given in the order of their lines.
      `files = ["<kind>"]`: the presence of that `[[file]]` applies the schema to that file
      alone (a `security.toml` in a package without `[mesh]`); a kind no `[[file]]`
      declares is an error.
@@ -664,6 +680,8 @@ they mean, and the VS Code extension reads the same file to complete and documen
      no effect, and is refused, where they do not hold), `values-with` (a value allowed only
      where conditions hold: `[{ value = "private", with = { manifest = "mesh" }, code =
      "KAM-E101", message = "…" }]`), `without`, `typed-by`, `about` (required), `message`,
+     `malformed` (what a string that does not match `pattern` is called: ``the capability
+     `*` is malformed: <its message, else its about>`` instead of `must match '<pattern>'`),
      `rule`, `code` (rule 5; without it, the table's). `renamed = "<new name>"` marks an old name of a key, always refused: such a key
      writes only `name`, `renamed`, `about` and `example` (the value its message cites).
    - **A condition** (`with`, a conditional `required`, `values-with`, `keyed`) is a table or
@@ -742,7 +760,11 @@ they mean, and the VS Code extension reads the same file to complete and documen
    follows 10`; `error[KAM-E121]: koloq.toml:14: the name `cart` is already declared at
    line 9`; `error[KAM-E104]: koloq.toml:14: route GET /one/{key}: {key} is refused: the URL
    of this name carries no actor's key`; `warning: koloq.toml:12: [bus] has no effect: the
-   package declares none of [mesh]`. A key's `message` is added after `: `.
+   package declares none of [mesh]`; `[[config]] name = "x": default is not allowed with
+   required = true` (a condition `is_not` that fails on the value written, or `has no effect
+   without <key>` when that key is not written). A key's `message` is added after `: ` to the
+   failure of its pattern, of its conditions, of the keys it goes with and to a required key
+   that is missing, never to a value of the wrong type or out of range.
 6. **What the built package keeps**: `[schemas]` of `kqp.toml` (9.3 rule 4 ter), one key per
    schema applied, its `sha256:`, and the base of an extension applied: `runtime` alone for a
    package with a runtime directory, `runtime` and `mesh` under Actor Mesh. `verify-build` refuses a schema of this toolchain that

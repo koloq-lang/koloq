@@ -12,7 +12,8 @@
  * kqvm on the same console; kqvm-confine ignores it and waits. What it cannot apply it refuses
  * (KQVM-E401 to KQVM-E405, status 125), and it never starts kqvm without its confinement.
  *
- *   - A job object: one process only (no child), killed when kqvm-confine ends whichever way
+ *   - A job object, which kqvm is created in: one process only (no child), killed when
+ *     kqvm-confine ends whichever way, even before kqvm runs
  *     (`--memory`: the memory a process may commit; `--cpu`: a hard cap of processor time).
  *   - An AppContainer with no network capability: no network, the loopback included; no access
  *     to the user's files. Reading the `--read` trees and kqvm's own directory (kqvm.exe and its
@@ -1328,10 +1329,14 @@ int wmain(int argc, wchar_t** argv) {
     caps.Capabilities = g_cap_count > 0 ? g_caps : NULL;
     caps.CapabilityCount = (DWORD)g_cap_count;
     SIZE_T attr_size = 0;
-    (void)InitializeProcThreadAttributeList(NULL, 2, 0, &attr_size);
+    (void)InitializeProcThreadAttributeList(NULL, 3, 0, &attr_size);
     LPPROC_THREAD_ATTRIBUTE_LIST attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size);
-    if (attrs == NULL || !InitializeProcThreadAttributeList(attrs, 2, 0, &attr_size) ||
+    /* born in the job: were kqvm-confine killed before kqvm runs, the job's last handle goes with
+     * it and kqvm too, where a process put in the job after its creation could be left behind,
+     * suspended, in none */
+    if (attrs == NULL || !InitializeProcThreadAttributeList(attrs, 3, 0, &attr_size) ||
         !UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &caps, sizeof caps, NULL, NULL) ||
+        !UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof job, NULL, NULL) ||
         (handle_count > 0 &&
          !UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, handle_count * sizeof(HANDLE), NULL, NULL))) {
         refuse(403, "the confinement cannot be described to the system (Windows error %lu)", GetLastError());
@@ -1358,7 +1363,7 @@ int wmain(int argc, wchar_t** argv) {
     DWORD is_container = 0, size = 0;
     BOOL in_job = FALSE;
     HANDLE token = NULL;
-    int taken = AssignProcessToJobObject(job, pi.hProcess) && IsProcessInJob(pi.hProcess, job, &in_job) && in_job &&
+    int taken = IsProcessInJob(pi.hProcess, job, &in_job) && in_job &&
                 OpenProcessToken(pi.hProcess, TOKEN_QUERY, &token) &&
                 GetTokenInformation(token, TokenIsAppContainer, &is_container, sizeof is_container, &size) && is_container;
     if (token != NULL) {
