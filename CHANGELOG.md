@@ -14,7 +14,12 @@ What the next published build brings, gathered here until it is cut.
   capability of the directory's own, granted once by an ACE and kept, rather than an ACE for each
   launch's container set and removed every time: Windows rewrote the security of every file of the
   tree each time (4.7 s for a tree of 20,000 files; now 2.3 s once, then 0.08 s). A launch holds the
-  capabilities of its own directories only. `--temp` is unchanged. Spec kqvm-confine §4.
+  capabilities of its own directories only. A directory is named by its final path (junctions,
+  8.3 names and case resolved: one directory, one grant); a drive's root is refused under any of its
+  names. Each kept grant has a record: a grant or a `--revoke` stopped halfway is finished by the
+  next one, and a directory renamed since its grant is found again (`--check` lists the kept
+  grants). The grants change the user's ACLs until `--revoke`. `--temp` is unchanged. Spec
+  kqvm-confine §1 to §4.
 - **Under `[mailbox] when_full = "wait"`, an `await` that finds the mailbox full raises
   `MailboxFullException`** past its time limit (its `within`, else `call_wait_timeout`), and its
   message is taken back, as for an `async` and a call without a reply; it raised

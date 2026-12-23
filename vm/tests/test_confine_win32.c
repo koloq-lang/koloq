@@ -10,7 +10,11 @@
  *     started (KQVM-E404 is --user's, which Windows refuses as KQVM-E401);
  *   - --check, and the real kqvm started confined;
  *   - a launch killed while kqvm runs leaves its ACE on the directories it granted; the next
- *     launch removes it, and nothing piles up.
+ *     launch removes it, and nothing piles up;
+ *   - a kept grant: one ACE for one directory however it is named (its case, its 8.3 name, a
+ *     junction to it); not readable by a token the container makes itself with another
+ *     directory's capability; --revoke resumed after a revocation stopped halfway, and of a
+ *     directory renamed since its grant.
  *
  * KQVM_TEST_CONFINE, KQVM_TEST_PROBE and KQVM_TEST_KQVM are paths CMake gives. */
 #ifndef WIN32_LEAN_AND_MEAN
@@ -213,6 +217,65 @@ static void directory_of(const wchar_t* file, wchar_t* out, int cap) {
     }
 }
 
+/* The final path of the directory `path`, as kqvm-confine names it: "C:\\...". */
+static void final_of(const wchar_t* path, wchar_t* out, DWORD cap) {
+    out[0] = L'\0';
+    HANDLE h = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    DWORD n = GetFinalPathNameByHandleW(h, out, cap, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(h);
+    if (n > 0 && n < cap && wcsncmp(out, L"\\\\?\\", 4) == 0) {
+        memmove(out, out + 4, (wcslen(out + 4) + 1) * sizeof(wchar_t));
+    }
+}
+
+/* The ACEs of a capability the directory holds of its own taken off it alone, its tree left
+ * as it is: what a revocation stopped after the directory and before its contents leaves. */
+static int strip_capability_aces(const wchar_t* path) {
+    PACL dacl = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (GetNamedSecurityInfoW(path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd) != ERROR_SUCCESS) {
+        return 0;
+    }
+    for (DWORD i = dacl != NULL ? dacl->AceCount : 0; i-- > 0;) {
+        ACE_HEADER* h = NULL;
+        wchar_t* text = NULL;
+        if (GetAce(dacl, i, (void**)&h) && h->AceType == ACCESS_ALLOWED_ACE_TYPE && (h->AceFlags & INHERITED_ACE) == 0 &&
+            ConvertSidToStringSidW((PSID) & ((ACCESS_ALLOWED_ACE*)h)->SidStart, &text)) {
+            if (wcsncmp(text, L"S-1-15-3-", 9) == 0) {
+                DeleteAce(dacl, i);
+            }
+            LocalFree(text);
+        }
+    }
+    SECURITY_DESCRIPTOR plain;
+    int ok = InitializeSecurityDescriptor(&plain, SECURITY_DESCRIPTOR_REVISION) && SetSecurityDescriptorDacl(&plain, TRUE, dacl, FALSE) &&
+             SetFileSecurityW(path, DACL_SECURITY_INFORMATION, &plain); /* no propagation, unlike SetNamedSecurityInfo */
+    LocalFree(sd);
+    return ok;
+}
+
+/* `cmd`, run by cmd.exe; its exit status. */
+static int run_cmd(const wchar_t* line) {
+    static wchar_t cmd[2048];
+    swprintf(cmd, 2048, L"cmd.exe /c %ls >nul 2>nul", line);
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof si);
+    si.cb = sizeof si;
+    DWORD code = 99;
+    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+    return (int)code;
+}
+
 static int elevated(void) {
     HANDLE token = NULL;
     TOKEN_ELEVATION e = {0};
@@ -234,7 +297,7 @@ int main(void) {
     swprintf(g_dir, MAX_PATH, L"%lsnvm_test_confine_%lu", tmp, GetCurrentProcessId());
     CreateDirectoryW(g_dir, NULL);
     wchar_t ro[MAX_PATH], tmpd[MAX_PATH], outside[MAX_PATH], in_ro[MAX_PATH], in_tmp[MAX_PATH], in_ro_new[MAX_PATH], out_new[MAX_PATH];
-    wchar_t ro2[MAX_PATH], in_ro2[MAX_PATH], in_ro_later[MAX_PATH];
+    wchar_t ro2[MAX_PATH], in_ro2[MAX_PATH], in_ro_later[MAX_PATH], ro3[MAX_PATH], in_ro3[MAX_PATH], link[MAX_PATH];
     swprintf(ro, MAX_PATH, L"%ls\\ro", g_dir);
     swprintf(tmpd, MAX_PATH, L"%ls\\tmp", g_dir);
     swprintf(outside, MAX_PATH, L"%ls\\outside.txt", g_dir);
@@ -245,6 +308,9 @@ int main(void) {
     swprintf(ro2, MAX_PATH, L"%ls\\ro2", g_dir);
     swprintf(in_ro2, MAX_PATH, L"%ls\\data.txt", ro2);
     swprintf(in_ro_later, MAX_PATH, L"%ls\\later.txt", ro);
+    swprintf(ro3, MAX_PATH, L"%ls\\ro3", g_dir);
+    swprintf(in_ro3, MAX_PATH, L"%ls\\data.txt", ro3);
+    swprintf(link, MAX_PATH, L"%ls\\ro-link", g_dir);
     CreateDirectoryW(ro, NULL);
     CreateDirectoryW(ro2, NULL);
     write_text(in_ro2, "other\n");
@@ -381,6 +447,8 @@ int main(void) {
         swprintf(whoami, MAX_PATH, L"%ls\\whoami.exe", sys);
         const wchar_t* a[] = {L"--", whoami, NULL};
         expect_refusal(a, "KQVM-E403", "a directory the container cannot be given");
+        const wchar_t* b[] = {L"--check", L"--", g_kqvm, NULL};
+        CHECK(confine0(b) == 0 && strstr(g_out, "Windows\\System32") == NULL, "a refused grant left a record: %s", g_out);
     }
     {
         const wchar_t* a[] = {L"--read", ro, g_probe, L"sleep", L"0", NULL};
@@ -434,6 +502,53 @@ int main(void) {
         CHECK(confine0(a) == 0, "reading in a second --read was refused: %s", g_err);
         const wchar_t* b[] = CONFINED(L"read", in_ro2);
         CHECK(confine0(b) == 1, "a launch read a directory granted to another one");
+        /* nor with a token it makes itself, holding the other directory's capability; the
+         * same, unconfined, reads it: the refusal is the container's */
+        wchar_t ro2_final[MAX_PATH];
+        final_of(ro2, ro2_final, MAX_PATH);
+        const wchar_t* c[] = CONFINED(L"forge", ro2_final, in_ro2);
+        CHECK(confine0(c) == 0, "a token made in the container read another directory: %s", g_out);
+        wchar_t cmd[2048] = L"";
+        append_arg(cmd, 2048, g_probe);
+        append_arg(cmd, 2048, L"forge");
+        append_arg(cmd, 2048, ro2_final);
+        append_arg(cmd, 2048, in_ro2);
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        ZeroMemory(&si, sizeof si);
+        si.cb = sizeof si;
+        DWORD code = 99;
+        if (CreateProcessW(g_probe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+            WaitForSingleObject(pi.hProcess, INFINITE);
+            GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+        }
+        CHECK(code == 1, "unconfined, the made token does not read the directory either (status %lu)", code);
+    }
+    {
+        /* one directory, one ACE: written in another case, by its 8.3 name, through a junction */
+        wchar_t upper[MAX_PATH], short_name[MAX_PATH], line[1024];
+        wcscpy_s(upper, MAX_PATH, ro);
+        CharUpperW(upper);
+        const wchar_t* a[] = {L"--read", upper, L"--", g_probe, L"read", in_ro, NULL};
+        CHECK(confine0(a) == 0, "--read in another case: %s", g_err);
+        CHECK(capability_aces(ro) == 1, "--read in another case granted again: %d ACEs", capability_aces(ro));
+        DWORD n = GetShortPathNameW(ro, short_name, MAX_PATH);
+        if (n > 0 && n < MAX_PATH && _wcsicmp(short_name, ro) != 0) {
+            const wchar_t* b[] = {L"--read", short_name, L"--", g_probe, L"read", in_ro, NULL};
+            CHECK(confine0(b) == 0, "--read by its 8.3 name: %s", g_err);
+            CHECK(capability_aces(ro) == 1, "--read by its 8.3 name granted again: %d ACEs", capability_aces(ro));
+        } else {
+            printf("  note: no 8.3 name on this volume, that case is not played\n");
+        }
+        swprintf(line, 1024, L"mklink /J \"%ls\" \"%ls\"", link, ro);
+        CHECK(run_cmd(line) == 0, "a junction to --read");
+        const wchar_t* c[] = {L"--read", link, L"--", g_probe, L"read", in_ro, NULL};
+        CHECK(confine0(c) == 0, "--read through a junction: %s", g_err);
+        CHECK(capability_aces(ro) == 1 && capability_aces(link) == 0, "--read through a junction: %d ACEs on it, %d on the junction",
+              capability_aces(ro), capability_aces(link));
+        RemoveDirectoryW(link);
     }
     {
         /* written after the grant: it inherits it, no launch rewrites anything */
@@ -445,11 +560,41 @@ int main(void) {
     {
         const wchar_t* a[] = {L"--revoke", ro2, L"--", g_probe, L"sleep", L"0", NULL};
         expect_refusal(a, "KQVM-E405", "--revoke with a command");
+        const wchar_t* a2[] = {L"--revoke", ro2, L"--read", ro, NULL};
+        expect_refusal(a2, "KQVM-E405", "--revoke with --read");
+        wchar_t missing[MAX_PATH];
+        swprintf(missing, MAX_PATH, L"%ls\\missing", g_dir);
+        const wchar_t* a3[] = {L"--revoke", missing, NULL};
+        expect_refusal(a3, "KQVM-E405", "--revoke of no directory");
+        /* stopped halfway: the directory without its ACE, its file still with the inherited one */
+        CHECK(strip_capability_aces(ro2) && capability_aces(ro2) == 0 && capability_aces(in_ro2) == 1,
+              "a revocation stopped halfway could not be made: %d on the directory, %d on its file", capability_aces(ro2),
+              capability_aces(in_ro2));
         const wchar_t* b[] = {L"--revoke", ro2, NULL};
-        CHECK(confine0(b) == 0 && strstr(g_out, "revoked") != NULL, "--revoke: %s %s", g_out, g_err);
+        CHECK(confine0(b) == 0 && strstr(g_out, "revoked") != NULL, "--revoke resumed: %s %s", g_out, g_err);
         CHECK(capability_aces(ro2) == 0 && capability_aces(in_ro2) == 0, "--revoke left ACEs: %d on the directory, %d on its file",
               capability_aces(ro2), capability_aces(in_ro2));
         CHECK(confine0(b) == 0 && strstr(g_out, "not granted") != NULL, "--revoke again: %s %s", g_out, g_err);
+    }
+    {
+        /* granted, then renamed: --check says where it went, --revoke takes it back there */
+        const wchar_t* a[] = {L"--read", ro2, L"--", g_probe, L"read", in_ro2, NULL};
+        CHECK(confine0(a) == 0, "reading ro2 again: %s", g_err);
+        CHECK(MoveFileW(ro2, ro3), "renaming ro2");
+        const wchar_t* b[] = {L"--check", L"--", g_kqvm, NULL};
+        CHECK(confine0(b) == 0 && strstr(g_out, "renamed or moved") != NULL, "--check says nothing of the renamed directory: %s", g_out);
+        const wchar_t* c[] = {L"--revoke", ro3, NULL};
+        CHECK(confine0(c) == 0 && strstr(g_out, "granted as") != NULL, "--revoke of the renamed directory: %s %s", g_out, g_err);
+        CHECK(capability_aces(ro3) == 0 && capability_aces(in_ro3) == 0, "the renamed directory kept ACEs: %d, %d on its file",
+              capability_aces(ro3), capability_aces(in_ro3));
+        CHECK(MoveFileW(ro3, ro2), "renaming ro3 back");
+    }
+    {
+        /* a drive's root, under its other names */
+        wchar_t root[16];
+        swprintf(root, 16, L"\\\\?\\%lc:\\", g_dir[0]);
+        const wchar_t* a[] = {L"--read", root, L"--", g_probe, L"sleep", L"0", NULL};
+        expect_refusal(a, "KQVM-E405", "--read of \\\\?\\ and a drive's root");
     }
     /* the ACEs of a launch on --temp, removed at its end; those of a launch killed while kqvm
      * runs, removed by the next */

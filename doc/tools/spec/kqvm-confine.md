@@ -46,7 +46,7 @@ kqvm-confine --revoke <dir>...                                    (Windows)
 | `--cpu <cores>` | the most processor time it may use |
 | `--user <account>` | the account it runs under. `kqvm-confine` must be started by the administrator, and gives up the administrator's rights before the confinement |
 | `--check` | prints what this system applies and what `kqvm-confine` opens by itself, starts nothing |
-| `--revoke <dir>` | Windows only, alone: takes back the grant a launch kept on the directory (§4), starts nothing. Up to 64 |
+| `--revoke <dir>` | Windows only, alone: takes back the grant a launch kept on the directory, and those kept for it under an earlier name; given a directory no longer there, forgets its grant, and takes it back from where the directory went if it was moved (§4). Starts nothing. Up to 64 |
 
 After `--`: `kqvm`'s path (with a `/`: it is never looked up on `PATH`), its options, the
 program and its arguments, passed as they came.
@@ -112,11 +112,11 @@ errors. The group `KQVM-E4xx` is `kqvm-confine`'s (kqvm.md §6).
 
 | Code | When | Examples |
 |---|---|---|
-| `KQVM-E401` | this confinement does not exist on this system | `--memory` or `--cpu` on macOS; a Linux kernel without Landlock; `--files` or `--user` on Windows; any launch on another system |
+| `KQVM-E401` | this confinement does not exist on this system | `--memory` or `--cpu` on macOS; a Linux kernel without Landlock; `--files` or `--user` on Windows; a Windows before 10 1607, which cannot derive a directory's capability; any launch on another system |
 | `KQVM-E402` | the system refuses a limit | `--files` above the hard limit; a limit the system lowers silently; on Linux, no control group this account may make, or a parent that cannot give its controllers; on Windows, a job limit refused (`--memory 1`) |
 | `KQVM-E403` | the system refuses the confinement, or it did not take | `sandbox_init`, Landlock or seccomp failing; `kqvm` that cannot be started inside it (a script, whose interpreter is no exec the confinement allows); on Windows, a directory the container cannot be given access to (one this account may not change, `System32`), or a container the system refuses |
 | `KQVM-E404` | `--user` refused | not started by the administrator; an unknown account; the administrator's account |
-| `KQVM-E405` | an option or a path is wrong | an unknown option; `--` missing; `--revoke` with anything else; `--read` or `--temp` not a directory (on Windows, a drive's root either); `--channel` not an open socket; `kqvm` not an executable file, or given without a `/` (on Windows, without a `\` or a `/`) |
+| `KQVM-E405` | an option or a path is wrong | an unknown option; `--` missing; `--revoke` with anything else, or of a path that is neither a directory nor one with a kept grant; `--read` or `--temp` not a directory (on Windows, a drive's root either, under any of its names: `C:\`, `\\?\C:\`, a share's root, a junction to one); a path too long to name a capability; `--channel` not an open socket; `kqvm` not an executable file, or given without a `/` (on Windows, without a `\` or a `/`) |
 
 ## 4. Per system
 
@@ -135,14 +135,47 @@ descriptor of every file under the directory when it sets one and again when it 
 on a tree of 20,000 files, 4.7 s for each launch when every launch granted and removed its
 own. So a directory read is granted once, to its capability rather than to a container, and
 the ACE stays; a file made under it later inherits it, and the next launches find it and
-rewrite nothing (the same tree: 2.3 s for the first launch, then 0.08 s). Between launches it grants reading that tree to a process that holds the
-directory's capability, which only an AppContainer started with it does: no other user, no
-process running as the user outside a container. A launch never holds the capability of a
+rewrite nothing (the same tree: 2.3 s for the first launch, then 0.08 s). Between launches it
+grants reading that tree to a process that holds the directory's capability, which only an
+AppContainer started with it does: no other user, no process running as the user outside a
+container, and no container that makes itself a token with it (Windows refuses a container
+a token with a capability it does not hold). A launch never holds the capability of a
 directory it was not given. `kqvm-confine --revoke <dir>` takes the ACE back, from the
 directory and its tree, and says `revoked`, or `not granted` when there was none. A grant made
 for a parent covers its tree, but a launch reading a subdirectory grants that one its own.
+These grants change the user's own ACLs, and keep them changed until `--revoke`.
 *(test_confine_win32: the ACE kept and inherited by a file made later, a second directory
-another launch cannot read, `--revoke`)*
+another launch cannot read, a token made in the container with that directory's capability,
+`--revoke`)*
+
+**One directory, one grant.** A directory is named by its final path: junctions and symbolic
+links resolved, 8.3 names made long, its names in the case the disk has; its capability is
+derived from that path upper-cased. The same directory given in another case, by its 8.3 name
+or through a junction has one capability and one ACE, set on the directory itself.
+*(test_confine_win32: the three, one ACE)*
+
+**What follows a grant.** Each kept grant has a record,
+`%LOCALAPPDATA%\kqvm-confine\kept-<capability>.txt`: its state, the directory's path and its
+file id, which a rename keeps. The record says `granting` while the ACE spreads over the tree,
+and `granted` once it has: a launch stopped halfway (killed, the machine stopped) leaves a
+grant the next launch makes again, the root's ACE notwithstanding. `--revoke` always takes the
+ACE back from the whole tree, even from a root that no longer has it, and removes the record
+only then: a revocation stopped halfway is finished by the next one. A directory renamed or
+moved on its volume keeps its ACE, granted under its old name: `--check` lists the kept grants
+and says where such a directory went, `--revoke <its new name>` takes back the grants kept for
+it under its old names, and a launch that reads a new directory at the old name first takes
+the old grant back from the directory that moved. Revoking before renaming does the same at
+less cost. *(test_confine_win32: a revocation resumed; a directory renamed, `--check`, then
+`--revoke`)*
+
+What the ACE reaches is what Windows makes inherit, nothing more:
+
+- a file **moved** into the tree from elsewhere on the same volume keeps its own security
+  descriptor and does not inherit the grant: unreadable from the container until it is
+  copied instead, or the grant is revoked and made again;
+- a file moved **out** of the tree keeps the inherited ACE it had: readable by a container
+  holding the directory's capability, wherever it is now;
+- a subdirectory whose inheritance is cut (protected DACL) is not reached: unreadable.
 
 **What a launch removes.** The `--temp` ACE is the container's own. Each launch first writes
 the directory it grants it to `%LOCALAPPDATA%\kqvm-confine\<profile>.grants`: a launch that

@@ -5,6 +5,12 @@
  *
  *     confine_probe read <file> | write <file> | spawn | connect <port> | channel <socket>
  *                 | closed <handle> | alloc <megabytes> | sleep <milliseconds>
+ *                 | forge <directory> <file>
+ *
+ * forge: a token of this process's container, made by this process, that holds the capability
+ * kqvm-confine derives for <directory>; then <file> read under it. Unconfined, the token is
+ * one of a container of its own. 1 when the file was read, 0 when the token or the read was
+ * refused.
  */
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -27,6 +33,70 @@ static int handle_exists(HANDLE h) {
     } __except (GetExceptionCode() == STATUS_INVALID_HANDLE ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         return 0;
     }
+}
+
+typedef LONG(NTAPI* create_lowbox_fn)(PHANDLE, HANDLE, ACCESS_MASK, PVOID, PSID, ULONG, PSID_AND_ATTRIBUTES, ULONG, PHANDLE);
+typedef BOOL(WINAPI* derive_capability_fn)(LPCWSTR, PSID**, DWORD*, PSID**, DWORD*);
+typedef HRESULT(WINAPI* derive_container_fn)(PCWSTR, PSID*);
+
+static int forge(const wchar_t* dir, const wchar_t* file) {
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll"), kb = GetModuleHandleW(L"kernelbase.dll");
+    HMODULE ue = LoadLibraryW(L"userenv.dll");
+    create_lowbox_fn create = nt ? (create_lowbox_fn)(void (*)(void))GetProcAddress(nt, "NtCreateLowBoxToken") : NULL;
+    derive_capability_fn derive = kb ? (derive_capability_fn)(void (*)(void))GetProcAddress(kb, "DeriveCapabilitySidsFromName") : NULL;
+    derive_container_fn container = ue ? (derive_container_fn)(void (*)(void))GetProcAddress(ue, "DeriveAppContainerSidFromAppContainerName") : NULL;
+    if (create == NULL || derive == NULL || container == NULL) {
+        printf("forge: no NtCreateLowBoxToken here\n");
+        return 0;
+    }
+    static wchar_t name[32768 + 32];
+    swprintf(name, 32768 + 32, L"kqvm-confine read %ls", dir);
+    LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, name, -1, name, 32768 + 32, NULL, NULL, 0);
+    PSID* groups = NULL;
+    PSID* caps = NULL;
+    DWORD gn = 0, cn = 0;
+    if (!derive(name, &groups, &gn, &caps, &cn) || cn < 1) {
+        printf("forge: no capability derived\n");
+        return 0;
+    }
+    HANDLE self = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &self) &&
+        !OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_IMPERSONATE, &self)) {
+        printf("forge: own token refused (%lu)\n", GetLastError());
+        return 0;
+    }
+    /* the container's own SID when it runs in one; else one of its own */
+    BYTE buf[256];
+    DWORD size = 0;
+    PSID package = NULL;
+    if (GetTokenInformation(self, TokenAppContainerSid, buf, sizeof buf, &size) &&
+        ((TOKEN_APPCONTAINER_INFORMATION*)buf)->TokenAppContainer != NULL) {
+        package = ((TOKEN_APPCONTAINER_INFORMATION*)buf)->TokenAppContainer;
+    } else if (FAILED(container(L"kqvm-confine-forge-probe", &package))) {
+        printf("forge: no container SID\n");
+        return 0;
+    }
+    SID_AND_ATTRIBUTES cap = {caps[0], SE_GROUP_ENABLED};
+    HANDLE token = NULL;
+    LONG st = create(&token, self, TOKEN_ALL_ACCESS, NULL, package, 1, &cap, 0, NULL);
+    if (st < 0) {
+        printf("forge: token refused (0x%08lx)\n", (unsigned long)st);
+        return 0;
+    }
+    if (!ImpersonateLoggedOnUser(token)) {
+        printf("forge: impersonation refused (%lu)\n", GetLastError());
+        return 0;
+    }
+    HANDLE h = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD err = GetLastError();
+    RevertToSelf();
+    if (h == INVALID_HANDLE_VALUE) {
+        printf("forge: read refused (%lu)\n", err);
+        return 0;
+    }
+    CloseHandle(h);
+    printf("forge: read %ls\n", file);
+    return 1;
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -111,6 +181,9 @@ int wmain(int argc, wchar_t** argv) {
         }
         printf("handle %llu: file type %lu, %ls\n", (unsigned long long)(ULONG_PTR)h, type, name);
         return 1;
+    }
+    if (wcscmp(what, L"forge") == 0 && argc == 4) {
+        return forge(argv[2], argv[3]);
     }
     if (wcscmp(what, L"alloc") == 0 && argc == 3) {
         /* megabytes, each page written: memory the system must give. Each block is kept and
