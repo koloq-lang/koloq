@@ -25,6 +25,7 @@
 #include <windows.h>
 
 #include <aclapi.h>
+#include <tlhelp32.h>
 #include <sddl.h>
 
 #include <stdio.h>
@@ -348,6 +349,30 @@ static int run_cmd(const wchar_t* line) {
         CloseHandle(pi.hThread);
     }
     return (int)code;
+}
+
+/* How many confine_probe_win32 processes run, once those that end have ended (up to 5 s). */
+static int probes_alive(void) {
+    int n = 0;
+    for (int tries = 0; tries < 100; tries++) {
+        n = 0;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        PROCESSENTRY32W pe;
+        pe.dwSize = sizeof pe;
+        for (BOOL ok = snap != INVALID_HANDLE_VALUE && Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
+            if (_wcsicmp(pe.szExeFile, L"confine_probe_win32.exe") == 0) {
+                n++;
+            }
+        }
+        if (snap != INVALID_HANDLE_VALUE) {
+            CloseHandle(snap);
+        }
+        if (n == 0) {
+            break;
+        }
+        Sleep(50);
+    }
+    return n;
 }
 
 static int elevated(void) {
@@ -810,6 +835,29 @@ int main(void) {
         CHECK(confine0(b) == 0, "the launch after the killed one: %s", g_err);
         CHECK(container_aces(ro) == 0 && container_aces(tmpd) == 0, "ACEs left after the next launch: %d on --read, %d on --temp",
               container_aces(ro), container_aces(tmpd));
+    }
+
+    /* kqvm-confine killed at any moment of its launch, before kqvm runs or after: kqvm, born in
+     * the job, ends with it, never left suspended outside it */
+    {
+        CHECK(probes_alive() == 0, "probes still run before the case: it would count them");
+        const wchar_t* a[] = CONFINED(L"sleep", L"30000");
+        for (int i = 0; i < 40; i++) {
+            PROCESS_INFORMATION pi;
+            ZeroMemory(&pi, sizeof pi);
+            if (launch(a, NULL, 0, &pi) != 0) {
+                CHECK(0, "launch %d to kill did not start", i);
+                continue;
+            }
+            Sleep((DWORD)(i * 3 % 120));
+            TerminateProcess(pi.hProcess, 9);
+            WaitForSingleObject(pi.hProcess, INFINITE);
+            CloseHandle(pi.hProcess);
+        }
+        int alive = probes_alive();
+        CHECK(alive == 0, "%d kqvm left running after their kqvm-confine was killed", alive);
+        const wchar_t* b[] = CONFINED(L"read", in_ro);
+        CHECK(confine0(b) == 0 && container_aces(tmpd) == 0, "the launch after the killed ones: %s", g_err);
     }
 
     /* the kept grants taken back: --read, and the directories of the probe and of kqvm */

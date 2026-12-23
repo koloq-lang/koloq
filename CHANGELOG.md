@@ -9,6 +9,9 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`kqvm-confine` on Windows creates `kqvm` in its job**: a `kqvm-confine` killed between
+  `kqvm`'s creation and its entry in the job left `kqvm` suspended, in no job, for good. Born in
+  the job, `kqvm` ends with it. Spec kqvm-confine §4.
 - **`kqvm-confine` on Windows keeps the grant of a directory it reads**, and
   `kqvm-confine --revoke <dir>` takes it back. A `--read` directory and `kqvm`'s are read through a
   capability of the directory's own, granted once by an ACE and kept, rather than an ACE for each
