@@ -537,6 +537,16 @@ static void test_isolated(kqvm_actor_registry_t* reg, uint64_t proxy) {
     close_peer(&p);
 }
 
+/* The messages `actor` handled to their end (kqvm_actor_t.busy_messages), read as another thread
+ * writes it. */
+static uint64_t handled_by(const kqvm_actor_t* actor) {
+#if defined(_MSC_VER)
+    return *(volatile const uint64_t*)&actor->busy_messages;
+#else
+    return __atomic_load_n(&actor->busy_messages, __ATOMIC_ACQUIRE);
+#endif
+}
+
 /* A MESSAGE from the peer: to `target`, `method` with `arg` (none when < 0). */
 /* the next MESSAGEs' call id (NULL: one of every call) and delay */
 static const char* g_call_id = NULL;
@@ -686,7 +696,7 @@ static uint64_t test_coming_in(kqvm_actor_registry_t* reg) {
     const char* const bad_values[2] = {long_value, "acme"};
     static const char* const bad_texts[2] = {"the message cannot be read", "a value of the call context cannot be read"};
     kqvm_actor_t* held = kqvm_actor_lookup(reg, counter);
-    uint64_t handled = held != NULL ? __atomic_load_n(&held->busy_messages, __ATOMIC_ACQUIRE) : 0;
+    uint64_t handled = held != NULL ? handled_by(held) : 0;
     for (int i = 0; i < 2; i++) {
         g_ctx_key = bad_keys[i];
         g_ctx_value = bad_values[i];
@@ -706,12 +716,12 @@ static uint64_t test_coming_in(kqvm_actor_registry_t* reg) {
     CHECK(f != NULL && f[4] == KQVM_FRAME_REPLY && kqvm_frame_read_reply(f + 5, len - 5, &reply) == KQVM_FRAME_OK &&
           reply.correlation == 86, "the next reply is the next call's (%llu)", (unsigned long long)reply.correlation);
     free(f);
-    for (int i = 0; i < 200 && held != NULL && __atomic_load_n(&held->busy_messages, __ATOMIC_ACQUIRE) == handled; i++) {
-        usleep(10000);   /* its handling counted as it ends, after its reply went */
+    for (int i = 0; i < 200 && held != NULL && handled_by(held) == handled; i++) {
+        pal_sleep_ms(10);   /* its handling counted as it ends, after its reply went */
     }
-    CHECK(held != NULL && __atomic_load_n(&held->busy_messages, __ATOMIC_ACQUIRE) == handled + 1,
+    CHECK(held != NULL && handled_by(held) == handled + 1,
           "one message handled: the two refused were never posted (%llu)",
-          (unsigned long long)(held != NULL ? __atomic_load_n(&held->busy_messages, __ATOMIC_ACQUIRE) - handled : 0));
+          (unsigned long long)(held != NULL ? handled_by(held) - handled : 0));
     uint64_t late = kqvm_remote_late_dropped();
     send_message(&p, "cnx://node-a/counter", "node-b", "sum", g_sig_sum, 1, 1, 81);   /* sequence 1 again */
     f = read_control(&p, &len);
