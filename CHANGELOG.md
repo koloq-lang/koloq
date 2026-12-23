@@ -9,6 +9,13 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`kqvm-confine` on Windows creates `kqvm` in its job**: a `kqvm-confine` killed between
+  `kqvm`'s creation and its entry in the job left `kqvm` suspended, in no job, for good. Born in
+  the job, `kqvm` ends with it. Spec kqvm-confine §4.
+- **`koloq doc` names no directory of the machine that built it**: each symbol's source is written
+  relative to its package (`Source: src/lib.kq:7`), in the HTML and Markdown pages, where it was
+  the absolute path; the same sources documented from two directories give the same bytes.
+  `koloq-doc build --source-root <dir>` makes the paths relative to `<dir>`.
 - **`scheduleAt` instants already past fire in their own order**: two timers whose instants are
   past when armed fire the oldest first, where they fired in the order they were armed. An
   instant a few milliseconds ahead when computed, past by the time the actor arms it, no longer

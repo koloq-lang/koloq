@@ -69,7 +69,7 @@ Generate documentation from one or more `.kq` files.
 
 ```bash
 koloq-doc build <path> --format <md|html> -d <DIR> [--private] [--name <NAME>] [--version <VER>] [--doc-dir <DIR>]
-            [--ancestor <NAME> <URL>]... [--link <PACKAGE> <URL>]... [--css <FILE>]
+            [--ancestor <NAME> <URL>]... [--link <PACKAGE> <URL>]... [--css <FILE>] [--source-root <DIR>]
 ```
 
 `koloq-doc` is a native tool, installed with the others by `build/build.sh tools`
@@ -91,6 +91,7 @@ is refused with the names it begins; a usage error exits with status 2.
 | `--ancestor <NAME> <URL>` | HTML only, repeatable: a leading breadcrumb crumb on every page, linking to an enclosing site at *URL* (relative to `--out-dir`), outermost first. |
 | `--css <FILE>` | HTML only: a stylesheet written as `assets/koloq_doc.css` in place of the default theme (the theme when the file is missing or empty). |
 | `--link <PACKAGE> <URL>` | HTML only, repeatable: link `PACKAGE.Type` in signatures and `@see PACKAGE.Symbol` references to that symbol's page in another package's koloq-doc site at *URL* (relative to `--out-dir`), found through that site's `search-index.json`. Used by `koloq doc` to link the packages of a project together. |
+| `--source-root <DIR>` | The directory each symbol's source path is written relative to, `/`-separated (`src/math.kq:8`); without it, the path as found from `path`. `koloq doc` gives each package's directory, so that a reference names no directory of the machine that built it and the same sources give the same bytes wherever they are. |
 
 #### Messages and exit status
 
