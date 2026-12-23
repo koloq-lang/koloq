@@ -1401,6 +1401,14 @@ int pal_fs_mode(const char* path) {
     return (int)(st.st_mode & 07777);
 }
 
+int pal_fs_is_private(const char* path) {
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        return -1;
+    }
+    return st.st_uid == geteuid() && (st.st_mode & 077) == 0;
+}
+
 int pal_fs_set_mode(const char* path, int mode) {
     return chmod(path, (mode_t)(mode & 07777)) == 0;
 }
