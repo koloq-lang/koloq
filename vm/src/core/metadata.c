@@ -190,6 +190,10 @@ static int meta_bus_text(meta_reader_t* r, char** keep) {
     for (size_t i = from; i < r->pos; i++) {
         unsigned char c = r->data[i];
         if (c == '\t' || c == '\n' || c == ',' || c == '\0') {
+            if (keep != NULL) {
+                pal_free(*keep);
+                *keep = NULL;
+            }
             r->pos = i;
             return meta_fail(r, "a name, a kind or a contract holds a tab, a line feed, a comma or a NUL");
         }
