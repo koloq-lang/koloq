@@ -32,6 +32,45 @@ fn increment(var n: int8) -> int8 {
 }
 ```
 
+A struct given to a `var` parameter is such a copy: a field assigned through the
+parameter is a field of the copy. A function that assigns one and never reads the
+parameter would lose what it wrote, and is refused (`KQC-E378`):
+
+```koloq no-check
+struct Status { ok : int32, fail : int32 }
+
+fn add_status(var total : struct Status, ok : bool) {
+    if ok { total.ok += 1 } else { total.fail += 1 }
+    // error[KQC-E378]: A field of the var parameter 'total' is assigned, and 'total' is never read ...
+}
+```
+
+Return the struct, and let the caller assign it -- or make `Status` a class, which the
+function and its caller share:
+
+```koloq
+struct Status { ok : int32, fail : int32 }
+
+fn add_status(total : struct Status, ok : bool) -> struct Status {
+    var next = total
+    if ok { next.ok += 1 } else { next.fail += 1 }
+    return next
+}
+
+fn show() {
+    var total : struct Status = { ok: 0, fail: 0 }
+    total = add_status(total, true)
+    total = add_status(total, false)
+    io.println("{total.ok} {total.fail}")   // 1 1
+}
+
+show()
+```
+
+The array, the map or the object a field of the struct holds is shared, as a parameter of
+that type would be: `total.codes.append(200)` reaches the caller's array, while
+`total.codes = [200]` gives the copy another array.
+
 ## 30.3 Explicitly Immutable Arguments with `val`
 
 You may also annotate a parameter with `val` to emphasize immutability (the default). It

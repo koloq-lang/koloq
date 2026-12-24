@@ -29,8 +29,13 @@ Error tests named `core/…` are in `tests/lang/core/programs/`; run-time tests 
 2. **What a parameter receives.** A value type (3.1) is copied: a `var` parameter
    changes its own copy only. A reference type is shared: through a `var` parameter, the
    function changes the caller's array, map or object (an element, a field, `append`);
-   assigning the parameter itself (`a = [7]`) changes only the parameter.
-   *(tested by `vmlang/45_var_arg_inplace_mutation`, `vmlang/309_spec_functions`)*
+   assigning the parameter itself (`a = [7]`) changes only the parameter. A struct or a
+   tuple is copied field by field, and what a field holds is given as a parameter is: the
+   array, the map or the instance a field holds is shared with the caller (an element
+   appended or written through the parameter reaches the caller), while the field itself
+   given another array, like every other field, changes the copy only.
+   *(tested by `vmlang/45_var_arg_inplace_mutation`, `vmlang/309_spec_functions`,
+   `regression/var_copy__*`)*
 3. A fixed-size array is not accepted for a parameter `array<T>` (3.5 rule 3).
 4. **Default values.** `p : T = e` gives `p` a default value, used when the call omits
    the argument. `e` is a constant expression -- a tuple or an array literal of constants
@@ -80,6 +85,46 @@ Error tests named `core/…` are in `tests/lang/core/programs/`; run-time tests 
    by a call (`list.get(i)`) or a loop variable; nor what an accessor (a method returning
    a field) gives. The rule holds for a function of a library, whose metadata says which
    parameters are `var`.
+
+7. **A field assigned through a `var` copy is read.** A `var` parameter of a struct or of
+   a tuple is the function's own copy (rule 2): a field of it assigned (`total.ok += 1`,
+   `total.last.n = 0`, `range[0] = 1`, the array field given another array) changes the
+   copy, never what the caller holds. A function, a method or a lambda that assigns a
+   field of such a parameter and never reads the parameter loses what it wrote: a
+   compile-time error, `KQC-E378`, at the first of these assignments. The message names
+   the parameter and says what to write: return the struct and let the caller assign it
+   (`total = add_status(total, …)`), or make the type a class, which is shared.
+   Reading the parameter is naming it anywhere else: a field in an expression
+   (`return total.ok`, `total.fail = total.ok + 1`, a formatted string), the parameter
+   returned, given to a call, copied into a variable or captured by a lambda. A name that
+   resolves to another variable -- a local of an inner block or a parameter of a lambda
+   that bears the parameter's name -- is no reading of it. Nor is the place of an
+   assignment named in the value it is given, read to be written back: `+=`, `++` and the
+   other compound assignments, and the same written out (`total.ok = total.ok + 1`), for
+   a field or an element of a primitive type (3.2, 3.3). Nor is a change of what the copy
+   shares with the caller: an element written or a `var` method called on an array, a map
+   or an instance a field holds (`total.codes.append(c)`). A field given a map or an
+   instance that another may hold -- a variable, what a call returns, a conversion, a
+   choice between two (`total.box = other`, `total.box = first ? a : b`) -- then changed
+   through that field (`total.box.v = 8`), is not counted among the assignments lost: the
+   other holder sees the change. A field given an array, which an assignment copies, or a
+   value the assignment builds (a map literal, a call of a constructor, a `clone`, `nil`)
+   is counted, changed afterwards or not.
+   *(tested by `regression/var_copy__a_field_assigned_and_never_read`,
+   `regression/var_copy__a_parameter_read_is_accepted`)*
+
+   The rule looks at one function at a time and at what its names resolve to, not at the
+   order of its statements, except that a field is changed through after it is given, in
+   the order the statements are written: in a loop, `total.box.v = 1` written before
+   `total.box = other` is not seen as coming after it on the next turn, and the function
+   is refused.
+   Its limits: a field assigned then read only inside the function (`total.ok += 1` then
+   `if total.ok > 9 { … }`) is accepted, the copy being used as a variable of the
+   function, though the caller sees nothing of it either; a field named in the value it
+   is given inside a call or a formatted string (`total.ok = next(total.ok)`) is a
+   reading; a function that is itself generic, and a method of a generic class, are not
+   checked. A parameter whose type is a generic struct with its type arguments
+   (`var pair : struct Pair<int32>`) is checked as any other.
 
 ## 7.3 Calls
 

@@ -16,7 +16,11 @@ What the next published build brings, gathered here until it is cut.
   their type when the type has a text, a string quoted with its invisible characters escaped and
   cut past 200 characters: `assert_eq failed: got 5, expected 4 (int32)`; for another type, its
   name (`values of struct Pair`).
-
+- **A function that assigns a field of a `var` struct parameter and never reads it is refused**
+  (`KQC-E378`): the parameter is the function's own copy, so `fn add_status(var total : struct
+  Status, …) { total.ok += 1 }` changed nothing for its caller, without a word. The message says
+  what to write: return the struct and let the caller assign it, or make the type a class (spec
+  7.2 rule 7). A tuple parameter is checked the same way.
 - **`koloq add bus-actor <Class> --name <name> --kind <kind>` publishes an actor class on the
   bus without an editor**: it writes the `[[bus.actor]]` element in `koloq.toml` and, for an
   anchored "on-demand" or "actor-pool", a factory of the right signature in the file of the
@@ -182,7 +186,9 @@ What the next published build brings, gathered here until it is cut.
   `package_name()`, `package_version()` and `bus_names()` read what `koloq build` writes into
   the program -- its package, and each `[[bus.actor]]` of its manifest with its kind and the
   actor interfaces its class implements, in a new `bus_data` record of the `.kqx` metadata
-  (`kqc --bus-actor`). A program built without them reads `""` and no names.
+  (`kqc --bus-actor`). A program built without them reads `""` and no names. A `--bus-actor` kqc
+  cannot write is refused with `KQC-E379`; the VM refuses a `bus_data` whose name, kind or
+  contract holds a tab, a line feed, a comma or a NUL (KQVM-E008).
 - **`lang.actor.remaining_ms()`**: the milliseconds left before the deadline of the call the
   current message belongs to, next to `cancelled()`: `0` once it has passed, `-1` without a
   deadline. A call from another node brings its deadline (the time limit of its `await`), and

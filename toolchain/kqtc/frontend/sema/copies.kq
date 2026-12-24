@@ -1,0 +1,308 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/#
+A `var` parameter of a struct or of a tuple is the function's own copy (spec 3.1, 7.2):
+a field assigned through it changes the copy, never what the caller holds. A function
+that assigns a field of such a parameter and never reads the parameter does nothing
+with what it wrote: `KQC-E378`, which says to return the value or to make the type a
+class.
+
+The assignments are noted while the statements are met (`note_copy_write`), the `var`
+methods called on an array, a map or an instance the parameter holds too
+(`note_copy_call`): those reach the caller, who shares them, and are no reading of the
+parameter. Once the body is validated, every other identifier that resolved to the parameter
+is a reading of it (`copy_only_written`): a field in an expression, the parameter
+returned, given, copied or captured. A field named in the value it is assigned
+(`p.n = p.n + 1`, `p.n += 1`) is not one.
+#/
+module kqtc.frontend.sema
+
+import kqtc.frontend.ast
+import kqtc.frontend.syntax
+
+/# Diagnostic code of a `var` parameter of a struct or a tuple whose fields are assigned and that is never read. #/
+export const COPY_ONLY_WRITTEN : string = "KQC-E378"
+
+/# What a noted path changes: a field of the copy itself. #/
+const _COPY_FIELD : int32 = 1
+/# What a noted path changes: an array, a map or an instance the copy holds, which the caller shares. #/
+const _COPY_THROUGH : int32 = 2
+/# The place of an assignment named in its own value (`p.f = p.f + 1`, `p.f += 1`), read to be written again: it goes nowhere else. #/
+const _COPY_AGAIN : int32 = 3
+/# What a noted path changes: a field of the copy, given a map or an instance that another may hold. #/
+const _COPY_GIVEN : int32 = 4
+
+/# Whether `decl` is a `var` parameter that holds a struct or a tuple. #/
+fn _copy_param(s : Sema, decl : int32) -> bool {
+    if decl < 0 or s.tree.kinds[decl] != kqtc.frontend.ast.NodeKind.ARGUMENT or not s.tree.flag(decl, kqtc.frontend.ast.Attr.MUTABLE) {
+        return false
+    }
+    var code : uint16 = kqtc.frontend.sema.true_code(s, s.type_in(s.decl_type, decl))
+    return code == kqtc.frontend.syntax.SYN_STRUCT or code == kqtc.frontend.syntax.SYN_TUPLE
+}
+
+/#
+What the steps `steps` (after the head's name) change, from a value of the type `t`:
+`_COPY_FIELD` when they name fields of structs and at last an element of a tuple only,
+`_COPY_THROUGH` when they go through an array, a map or an instance, 0 for a path that
+is not followed. With `receiver`, the steps name what a `var` method is called on:
+`_COPY_THROUGH` when it is an array, a map or an instance, 0 otherwise.
+#/
+fn _copy_walk(var s : Sema, t : int32, steps : array<string>, receiver : bool) -> int32 {
+    var cur : int32 = kqtc.frontend.sema.true_type(s, t)
+    var at : int32 = 1
+    while at < steps.len() {
+        if cur < 0 {
+            return 0
+        }
+        var code : uint16 = s.types.codes[cur]
+        if steps[at] == "[]" {
+            if code == kqtc.frontend.syntax.SYN_ARRAY or code == kqtc.frontend.syntax.SYN_MAP {
+                return _COPY_THROUGH
+            }
+            if code == kqtc.frontend.syntax.SYN_TUPLE and at == steps.len() - 1 and not receiver {
+                return _COPY_FIELD
+            }
+            return 0
+        }
+        if code == kqtc.frontend.syntax.SYN_STRUCT {
+            var field : int32 = kqtc.frontend.sema.struct_field(s, s.types.decls[cur], steps[at])
+            if field < 0 {
+                return 0
+            }
+            cur = kqtc.frontend.sema.true_type(s, kqtc.frontend.sema.field_type(s, field))
+        } else if kqtc.frontend.sema._alias_shared(s, cur) {
+            return _COPY_THROUGH
+        } else {
+            return 0
+        }
+        at = at + 1
+    }
+    if not receiver {
+        return _COPY_FIELD
+    }
+    if cur >= 0 and (s.types.codes[cur] == kqtc.frontend.syntax.SYN_ARRAY or kqtc.frontend.sema._alias_shared(s, cur)) {
+        return _COPY_THROUGH
+    }
+    return 0
+}
+
+/# Note the path `node`, which starts at the parameter `decl` and follows `steps`, as changing `kind`. #/
+fn _copy_note(var s : Sema, decl : int32, node : int32, kind : int32, steps : array<string>) {
+    var path : string = ""
+    var at : int32 = 1
+    while at < steps.len() {
+        path = path + "." + steps[at]
+        at = at + 1
+    }
+    s.copy_heads.append(decl)
+    s.copy_nodes.append(node)
+    s.copy_kinds.append(kind)
+    s.copy_fields.append(path)
+}
+
+/# Whether the nodes `a` and `b` are written alike: the same kinds and texts, all the way down. #/
+fn _copy_same(s : Sema, a : int32, b : int32) -> bool {
+    if s.tree.kinds[a] != s.tree.kinds[b] or s.tree.texts[a] != s.tree.texts[b] {
+        return false
+    }
+    var x : int32 = s.tree.firsts[a]
+    var y : int32 = s.tree.firsts[b]
+    while x >= 0 and y >= 0 {
+        if not kqtc.frontend.sema._copy_same(s, x, y) {
+            return false
+        }
+        x = s.tree.nexts[x]
+        y = s.tree.nexts[y]
+    }
+    return x < 0 and y < 0
+}
+
+/#
+Whether the value the assignment of the path `target` gives is one it builds, held by no
+other: a call of a constructor, a `new`, a `clone`, a map literal, `nil`. Any other value of a map
+or an instance (a name, a call, a conversion, a choice between two) may be held elsewhere.
+#/
+fn _copy_built(s : Sema, target : int32) -> bool {
+    var parts : array<int32> = s.tree.children(s.tree.child(s.tree.parents[target], kqtc.frontend.ast.Role.VALUE), kqtc.frontend.ast.Role.PARTS)
+    if parts.len() != 1 {
+        return false
+    }
+    var kind : enum kqtc.frontend.ast.NodeKind = s.tree.kinds[parts[0]]
+    return s.expr_ctor.contains(parts[0]) or kind == kqtc.frontend.ast.NodeKind.KEY_VALUES or kind == kqtc.frontend.ast.NodeKind.NEW or kind == kqtc.frontend.ast.NodeKind.CLONE or kind == kqtc.frontend.ast.NodeKind.LIT_NIL
+}
+
+/#
+The statement `n` writes into the path `target`, a place of the type `into` that starts
+at `decl`: noted when `decl` is a `var` parameter of a struct or a tuple.
+#/
+export fn note_copy_write(var s : Sema, decl : int32, target : int32, n : int32, into : int32) {
+    if not kqtc.frontend.sema._copy_param(s, decl) {
+        return
+    }
+    var steps : array<string> = kqtc.frontend.sema._alias_steps(s, target, -1)
+    if steps.len() < 2 {
+        return
+    }
+    var kind : int32 = kqtc.frontend.sema._copy_walk(s, s.type_in(s.decl_type, decl), steps, false)
+    if kind == 0 {
+        return
+    }
+    var parts : array<int32> = []
+    if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.ASSIGN_STMT {
+        parts = s.tree.children(s.tree.child(n, kqtc.frontend.ast.Role.VALUE), kqtc.frontend.ast.Role.PARTS)
+    }
+    var held : int32 = kqtc.frontend.sema.true_type(s, into)
+    if kind == _COPY_FIELD and held >= 0 and parts.len() > 0 and kqtc.frontend.sema._alias_shared(s, held) {
+        // `p.box = other`: the field now names a map or an instance another may hold, unless the value builds it (`_copy_built`); an array is copied when it is assigned
+        kind = _COPY_GIVEN
+    }
+    kqtc.frontend.sema._copy_note(s, decl, target, kind, steps)
+    if kind == _COPY_FIELD and held >= 0 and kqtc.frontend.sema.is_primitive(s.types.codes[held]) {
+        // `p.f = p.f + 1`, `p.f *= 2`: the place itself, read to be written back
+        for var part in parts {
+            if s.tree.kinds[part] == kqtc.frontend.ast.NodeKind.IDENT and kqtc.frontend.sema._copy_same(s, part, target) {
+                kqtc.frontend.sema._copy_note(s, decl, part, _COPY_AGAIN, steps)
+            }
+        }
+    }
+}
+
+/#
+A `var` method is called by `call` on the path `id`: noted when the path starts at a
+`var` parameter of a struct or a tuple and names an array, a map or an instance it holds.
+#/
+export fn note_copy_call(var s : Sema, id : int32, call : int32) {
+    if not s.expr_ref.contains(id) or s.receiver_field.contains(id) or not kqtc.frontend.sema._copy_param(s, s.expr_ref[id]) {
+        return
+    }
+    var decl : int32 = s.expr_ref[id]
+    var steps : array<string> = kqtc.frontend.sema._alias_steps(s, id, call)
+    if steps.len() < 2 {
+        return
+    }
+    if kqtc.frontend.sema._copy_walk(s, s.type_in(s.decl_type, decl), steps, true) == _COPY_THROUGH {
+        kqtc.frontend.sema._copy_note(s, decl, id, _COPY_THROUGH, steps)
+    }
+}
+
+/# The name the path `id` starts with (`p` of `p.f`, of `p.t[0]`), -1 when it starts with something else. #/
+fn _copy_head(s : Sema, id : int32) -> int32 {
+    var parts : array<int32> = kqtc.frontend.sema.flat_parts(s, id)
+    if parts.len() == 0 {
+        return -1
+    }
+    if s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.NAME {
+        return parts[0]
+    }
+    if s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.ACCESSOR {
+        var base : int32 = s.tree.child(parts[0], kqtc.frontend.ast.Role.IDENT)
+        if base >= 0 and s.tree.kinds[base] == kqtc.frontend.ast.NodeKind.IDENT {
+            return kqtc.frontend.sema._copy_head(s, base)
+        }
+    }
+    return -1
+}
+
+/#
+Whether a node under `n` reads the parameter `arg`, named `name`: an identifier that
+resolved to it and is none of `heads`, the paths noted. An identifier that resolved to
+another variable of that name (a local of an inner block, a parameter of a lambda) is
+not one, and its name joins `heads`; a declaration's own name is not one either. What
+did not resolve to a variable is taken as a reading, and so is a multi-assignment that
+names `name`.
+#/
+fn _copy_read(s : Sema, n : int32, arg : int32, name : string, var heads : array<int32>) -> bool {
+    if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.IDENT and s.tree.roles[n] != kqtc.frontend.ast.Role.NAME {
+        var head : int32 = kqtc.frontend.sema._copy_head(s, n)
+        if head >= 0 and s.tree.texts[head] == name and not heads.contains(head) {
+            if not s.expr_ref.contains(n) or s.expr_ref[n] == arg {
+                return true
+            }
+            var other : int32 = s.expr_ref[n]
+            if (s.tree.kinds[other] != kqtc.frontend.ast.NodeKind.VAR_DECL and s.tree.kinds[other] != kqtc.frontend.ast.NodeKind.ARGUMENT) or s.name_of(other) != name {
+                return true
+            }
+            heads.append(head)
+        }
+    }
+    if s.tree.has_text_list(n) and s.tree.text_list(n).contains(name) {
+        return true
+    }
+    var child : int32 = s.tree.firsts[n]
+    while child >= 0 {
+        if kqtc.frontend.sema._copy_read(s, child, arg, name, heads) {
+            return true
+        }
+        child = s.tree.nexts[child]
+    }
+    return false
+}
+
+/#
+The body `body` of the function or the lambda `n`, validated without an error: each of
+its `var` parameters of a struct or a tuple whose fields are assigned is read somewhere,
+or the assignments are lost with the copy (`KQC-E378`, at the first of them).
+#/
+export fn copy_only_written(var s : Sema, n : int32, body : int32) {
+    if body < 0 or s.copy_heads.len() == 0 {
+        return
+    }
+    for var arg in s.tree.children(n, kqtc.frontend.ast.Role.ARGUMENTS) {
+        if not kqtc.frontend.sema._copy_param(s, arg) {
+            continue
+        }
+        var first : int32 = -1
+        var heads : array<int32> = []
+        var i : int32 = 0
+        while i < s.copy_heads.len() {
+            if s.copy_heads[i] == arg {
+                heads.append(kqtc.frontend.sema._copy_head(s, s.copy_nodes[i]))
+                var lost : bool = s.copy_kinds[i] == _COPY_FIELD
+                if s.copy_kinds[i] == _COPY_GIVEN {
+                    // What the field was given is changed through it afterwards: another may see that. Otherwise the assignment is lost as any other.
+                    lost = true
+                    var j : int32 = i + 1
+                    if kqtc.frontend.sema._copy_built(s, s.copy_nodes[i]) {
+                        j = s.copy_heads.len()
+                    }
+                    while j < s.copy_heads.len() {
+                        if s.copy_heads[j] == arg and s.copy_kinds[j] == _COPY_THROUGH and (s.copy_fields[j] == s.copy_fields[i] or s.copy_fields[j].starts_with(s.copy_fields[i] + ".")) {
+                            lost = false
+                        }
+                        j = j + 1
+                    }
+                }
+                if lost and first < 0 {
+                    first = s.copy_nodes[i]
+                }
+            }
+            i = i + 1
+        }
+        if first < 0 {
+            continue
+        }
+        var name : string = s.name_of(arg)
+        var at : int32 = s.tree.lines[first] * 65536 + s.tree.columns[first]
+        if s.copy_reported.contains(at) or kqtc.frontend.sema._copy_read(s, body, arg, name, heads) {
+            continue
+        }
+        s.copy_reported[at] = true
+        var t : int32 = kqtc.frontend.sema.true_type(s, s.type_in(s.decl_type, arg))
+        var kind : string = "tuple"
+        var part : string = "An element"
+        var fix : string = "return the tuple and let the caller assign it"
+        if s.types.codes[t] == kqtc.frontend.syntax.SYN_STRUCT {
+            kind = "struct"
+            part = "A field"
+            var type_name : string = s.name_of(s.types.decls[t])
+            if type_name.contains("#") {
+                // `struct#Point`: the struct a `typedef Point struct {…}` names
+                var cut : array<string> = type_name.split("#")
+                type_name = cut[cut.len() - 1]
+            }
+            fix = "return the struct and let the caller assign it, or make '" + type_name + "' a class"
+        }
+        s.error(first, kqtc.frontend.sema.COPY_ONLY_WRITTEN, part + " of the var parameter '" + name + "' is assigned, and '" + name + "' is never read: a " + kind + " is copied, the caller's is not changed; " + fix)
+    }
+}

@@ -182,7 +182,7 @@ The optional debug section has the format of the `.kqo` debug section ([`kqo.md`
 The optional metadata section is a metadata block of the `.kqo` format, block header included ([`kqo.md`](kqo.md) §4, §5), with **four kinds of records**:
 
 - `package_data` (`name`, `version`, `checksum`), when the program was built by `koloq`;
-- `bus_data` (tag 23), when the program was built by `koloq` from a manifest whose schema publishes names (`published-as`, `koloq` specification 2.19): the names the package declares, their kind and their contracts, after the first `package_data`. The VM reads it with `package_data` for `lang.vm` (`package_name`, `package_version`, `bus_names`): a name is published only if it is declared. A malformed `bus_data`, or two, fails the load (KQVM-E008);
+- `bus_data` (tag 23), when the program was built by `koloq` from a manifest whose schema publishes names (`published-as`, `koloq` specification 2.19): the names the package declares, their kind and their contracts, after the first `package_data`. The VM reads it with `package_data` for `lang.vm` (`package_name`, `package_version`, `bus_names`): a name is published only if it is declared. A malformed `bus_data` (including a name, kind or contract holding a tab, line feed, comma or NUL), or two, fails the load (KQVM-E008);
 - one `dependency_data` per library the program was compiled against that carries a package identity;
 - one `api_data` (tag 20) per library whose declarations the program used: the API fingerprint the tools compare (`koloq` specification 9.9); the VM checks a dynamic library by the compatibility section (§10 bis).
 
