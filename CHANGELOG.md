@@ -17,6 +17,12 @@ What the next published build brings, gathered here until it is cut.
   its own checksum; a path inside the package's own `subdir` is recorded so too, where the lock
   named a directory of the store. A path that is absolute, leaves the repository or goes through
   a symbolic link is refused, status 1. Spec koloq 5.3 rule 5.
+- **`koloq add bus-actor <Class> --name <name> --kind <kind>` publishes an actor class on the
+  bus without an editor**: it writes the `[[bus.actor]]` element in `koloq.toml` and, for an
+  anchored "on-demand" or "actor-pool", a factory of the right signature in the file of the
+  class; it first checks the result as `koloq build` does, against the package's code read from
+  its sources, and refuses what the build would refuse, with its KAM-E codes (spec `koloq`
+  6.3.1).
 - **A node that ends while one of its links is being lost ends with its own code**: the links are
   closed and their threads ended before the actors, their registry and their schedulers are given
   back, where they were closed last. A loss or a frame read in between was told to an actor of a
@@ -150,6 +156,15 @@ What the next published build brings, gathered here until it is cut.
   `HEARTBEAT` on a quiet link, and loses a link whose peer is silent for `retired_after`. Both
   delays are the new `[membership]` keys of `runtime.toml`, `heartbeat` (1 s) and
   `retired_after` (30 s) (guide chapter 141.4, language 11.12).
+- **`koloq-lsp` gives the classes and functions of a package**: the request
+  `koloq/actorClasses` answers, for a file or a directory of a package, its classes with what
+  they extend and the actor interfaces they implement, and its functions with their signature
+  -- what the checks of its manifests read, from its sources as they are now, without a
+  build (spec `koloq-lsp` 1.4). An editor completes an Actor Mesh manifest's `class`,
+  `factory` and `expose` from it.
+- **The checks of a manifest name the classes of a nested module in full**: a class of
+  `module shop.store` is `shop.store.Store` for `class`, `factory` and `expose`, as the code
+  names it; it was read as `store.Store`.
 - **A node's identity over TLS is the one its certificate proves**: `net.link.adopt` refuses
   a peer whose certificate does not name the node it announces, as Actor Mesh writes a node's
   identity -- a subject alternative name URI `spiffe://<domain>/node/<node>`, in the domain of

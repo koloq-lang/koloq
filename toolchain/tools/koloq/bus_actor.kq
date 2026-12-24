@@ -1,0 +1,349 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+program koloq
+
+// koloq: `add bus-actor`: a class of the package published on the bus, its `[[bus.actor]]`
+// element and, for an anchored "on-demand" or "actor-pool", its factory (spec 6.3.1). What is
+// written is checked first as `koloq build` checks it (spec 2.19), against the package's code
+// read from its sources as `koloq-lsp` reads it (`koloq/actorClasses`).
+
+import io
+import io.file
+import fs
+import encoding.json
+import encoding.toml
+import kqtc.argparse
+import kqtc.names
+import kqtc.driver
+import kqtc.lsp.analysis
+import kqtc.lsp.features
+import kqtc.lsp.workspace
+import kqtc.pkg.edit
+import kqtc.pkg.extschema
+import kqtc.pkg.globals
+import kqtc.pkg.manifest
+import kqtc.pkg.util
+
+// — add bus-actor —
+
+fn cmd_add_bus_actor(var args : kqtc.argparse.Args) -> int32 {
+    var roots : array<string> = []
+    var package_dir : string = package_dir_of(args, roots)
+    var manifest : kqtc.pkg.manifest.Manifest = load_manifest(package_dir)
+    if manifest.is_virtual() {
+        cli_error("a virtual workspace publishes no class: pass -p <member>")
+    }
+    val class_name : string = args.get("class")
+    val name : string = args.get("bus_name")
+    val kind : string = args.get("kind")
+    if name.len() == 0 or kind.len() == 0 {
+        cli_error("add bus-actor needs --name <name> and --kind <kind>")
+    }
+    val path : string = manifest_path(package_dir)
+    val text : string = io.file.read_bytes(path).from_utf8()
+    val imports : array<string> = _source_imports(manifest, package_dir)
+    val has_mesh : bool = encoding.toml.parse(text).has("mesh")
+    var imports_mesh : bool = false
+    for var i in imports {
+        if i == "mesh" or i.starts_with("mesh.") {
+            imports_mesh = true
+        }
+    }
+    if not has_mesh and not imports_mesh {
+        cli_error("[[bus.actor]] would have no effect: the package declares none of [mesh]")
+    }
+    // The package's code, from its sources, as koloq-lsp reads it.
+    var own : array<string> = kqtc.lsp.workspace.package_lib_dirs(path, kqtc.lsp.workspace.toolchain_key(), args.get("home"))
+    var none_open : map<string, string> = {}
+    var facts : kqtc.pkg.extschema.CodeFacts = kqtc.lsp.features.package_facts(path,
+        kqtc.lsp.workspace.with_libraries(kqtc.lsp.analysis.default_imports(), own), own, none_open)
+    val module_name : string = manifest.name()
+    var qualified : string = class_name
+    if facts.class_index(module_name + "." + class_name) >= 0 {
+        qualified = module_name + "." + class_name
+    }
+    var keys : array<string> = ["name", "class", "kind"]
+    var values : array<string> = [name, class_name, kind]
+    // The factory: an anchored "on-demand" or "actor-pool" needs one; given elsewhere, the
+    // schema refuses it.
+    val needs_factory : bool = not has_mesh and (kind == "on-demand" or kind == "actor-pool")
+    var factory : string = args.get("factory")
+    if needs_factory and factory.len() == 0 {
+        factory = "make_" + name.replace(".", "_").replace("-", "_")
+        var parts : array<string> = class_name.split(".")
+        if parts.len() > 1 {
+            factory = parts.slice(0, parts.len() - 1).join(".") + "." + factory
+        }
+    }
+    if factory.len() > 0 {
+        keys.append("factory")
+        values.append(factory)
+    }
+    var factory_file : string = ""
+    var factory_text : string = ""
+    var cls : int32 = facts.class_index(qualified)
+    if needs_factory and cls >= 0 and facts.classes[cls].own and not facts.functions.contains(module_name + "." + factory)
+            and not facts.functions.contains(factory) {
+        // Written in the module of the class, it must be named in it.
+        val class_module : string = _module_part(class_name)
+        if _module_part(factory) != class_module {
+            var simple_name : array<string> = factory.split(".")
+            var suggested : string = simple_name[simple_name.len() - 1]
+            if class_module.len() > 0 {
+                suggested = class_module + "." + suggested
+            }
+            cli_error("the factory {factory} would be written in the module of {class_name}: name it {suggested}, or write it by hand first")
+        }
+        // Not there yet: written in the file of the class, and checked as if it were.
+        factory_file = _class_file(manifest.source_root(package_dir), qualified, module_name)
+        if factory_file.len() == 0 {
+            cli_error("no source file of {manifest.name()} declares the class {class_name}: write the factory {factory} by hand, then add it with --factory")
+        }
+        var simple : array<string> = factory.split(".")
+        var class_simple : array<string> = class_name.split(".")
+        factory_text = _factory_text(simple[simple.len() - 1], class_simple[class_simple.len() - 1], name, kind,
+            io.file.read_bytes(factory_file).from_utf8())
+        facts.functions.append(module_name + "." + factory)
+        if kind == "on-demand" {
+            facts.signatures.append("fn (string) -> " + qualified)
+        } else {
+            facts.signatures.append("fn () -> " + qualified)
+        }
+    }
+    val edited : string = kqtc.pkg.edit.add_element(text, "bus.actor", keys, values)
+    // What a build would refuse that it does not refuse now.
+    var schemas : array<kqtc.pkg.extschema.Schema> = kqtc.pkg.extschema.shipped(kqtc.names.env("STD_LIB", ""))
+    var runtime_dir : string = ""
+    if manifest.has_runtime() or fs.is_dir(kqtc.pkg.util.join(package_dir, kqtc.pkg.manifest.DEFAULT_RUNTIME_DIR)) {
+        runtime_dir = manifest.runtime_dir()
+    }
+    var known : array<string> = []
+    for var f in _errors(package_dir, text, runtime_dir, schemas, imports, facts) {
+        known.append(f.code + "\t" + _without_lines(f.detail))
+    }
+    var refused : int32 = 0
+    for var f in _errors(package_dir, edited, runtime_dir, schemas, imports, facts) {
+        // Each known error excuses one occurrence only: one more of the same is a new error.
+        val key : string = f.code + "\t" + _without_lines(f.detail)
+        val at : int32 = known.index_of(key)
+        if at >= 0 {
+            known.remove(at)
+        } else {
+            io.eprintln(f.text())
+            refused = refused + 1
+        }
+    }
+    if refused > 0 {
+        var read : bool = false
+        for var c in facts.classes {
+            read = read or c.own
+        }
+        if not read {
+            io.eprintln("hint: no class of {manifest.name()} could be read from its sources: their imports are found once its dependencies are built (koloq build)")
+        }
+        return 1
+    }
+    var shown_file : string = ""
+    if factory_file.len() > 0 {
+        shown_file = kqtc.pkg.util.slashes(kqtc.pkg.util.relpath(factory_file, package_dir))
+    }
+    val dry_run : bool = args.flag("dry_run")
+    if dry_run and not args.flag("json") {
+        // The element as written, whatever the file around it.
+        io.println("would add to koloq.toml:")
+        io.print("\n" + kqtc.pkg.edit.element_text("bus.actor", keys, values, "\n"))
+        if factory_text.len() > 0 {
+            io.println("would add to {shown_file}:")
+            io.print(factory_text)
+        }
+        return 0
+    }
+    if not dry_run {
+        // The factory first, then koloq.toml; the factory's file is given back its text when
+        // koloq.toml cannot be written.
+        var source : string = ""
+        if factory_text.len() > 0 {
+            source = io.file.read_bytes(factory_file).from_utf8()
+            io.file.write_file(factory_file, source + factory_text)
+        }
+        try {
+            io.file.write_file(path, edited)
+        } catch (e : Exception) {
+            if factory_text.len() > 0 {
+                io.file.write_file(factory_file, source)
+            }
+            throw e
+        }
+    }
+    if args.flag("json") {
+        var out : encoding.json.JsonValue = encoding.json.json_object()
+        out.set("dry_run", encoding.json.json_bool(dry_run))
+        out.set("manifest", encoding.json.json_string(kqtc.names.manifest()))
+        var element : encoding.json.JsonValue = encoding.json.json_object()
+        var i : int32 = 0
+        while i < keys.len() {
+            element.set(keys[i], encoding.json.json_string(values[i]))
+            i = i + 1
+        }
+        out.set("element", element)
+        if factory.len() > 0 and needs_factory {
+            var f : encoding.json.JsonValue = encoding.json.json_object()
+            f.set("name", encoding.json.json_string(factory))
+            f.set("file", encoding.json.json_string(shown_file))
+            f.set("written", encoding.json.json_bool(factory_text.len() > 0))
+            out.set("factory", f)
+        }
+        io.println(encoding.json.stringify_pretty(out, 2))
+        return 0
+    }
+    io.println("Published '{class_name}' as '{name}' ({kind})")
+    if factory_text.len() > 0 {
+        io.println("  factory {factory} written in {shown_file}")
+    } else if factory.len() > 0 and needs_factory {
+        io.println("  factory {factory} (already in the package)")
+    }
+    return 0
+}
+
+// The errors a build would find in the package at `dir` were its manifest `text`: before
+// compiling, then against the code facts.
+fn _errors(dir : string, text : string, runtime_dir : string, schemas : array<kqtc.pkg.extschema.Schema>,
+           imports : array<string>, facts : kqtc.pkg.extschema.CodeFacts) -> array<kqtc.pkg.extschema.Finding> {
+    var out : array<kqtc.pkg.extschema.Finding> = []
+    for var has_facts in [false, true] {
+        var check : kqtc.pkg.extschema.PackageCheck = kqtc.pkg.extschema.check_package_as(dir, text, runtime_dir, schemas, imports, facts, has_facts)
+        for var f in check.findings {
+            if f.error {
+                out.append(f)
+            }
+        }
+    }
+    return out
+}
+
+// The modules the package's sources import, as `koloq build` reads them for `[applies] modules`.
+fn _source_imports(manifest : kqtc.pkg.manifest.Manifest, dir : string) -> array<string> {
+    var out : array<string> = []
+    val root : string = manifest.source_root(dir)
+    if not fs.is_dir(root) {
+        return out
+    }
+    for var ref in kqtc.pkg.globals.scan_sources(kqtc.pkg.globals.kq_files(root)).imports {
+        if not out.contains(ref.name) {
+            out.append(ref.name)
+        }
+    }
+    return out
+}
+
+// The source file under `root` that declares the class `qualified` (`<module>.<Class>`), a
+// program's module being its package `package`; "" when none.
+fn _class_file(root : string, qualified : string, package : string) -> string {
+    if not fs.is_dir(root) {
+        return ""
+    }
+    var parts : array<string> = qualified.split(".")
+    val simple : string = parts[parts.len() - 1]
+    // A program's classes are read without its module: its package's.
+    var module_name : string = parts.slice(0, parts.len() - 1).join(".")
+    if module_name.len() == 0 {
+        module_name = package
+    }
+    for var dir in kqtc.driver.source_tree(root) {
+        for var file in kqtc.driver.dir_kq_files(dir) {
+            val text : string = io.file.read_bytes(file).from_utf8()
+            val header : string = kqtc.lsp.analysis.header_of(text)
+            var declared : string = package
+            if header.starts_with("module ") {
+                declared = header.substring(7, header.len()).trim()
+            }
+            if declared == module_name and _declares(text, simple) {
+                return file
+            }
+        }
+    }
+    return ""
+}
+
+// Whether `text` declares a class `simple` (`class X`, `export partial actor class X extends …`).
+fn _declares(text : string, simple : string) -> bool {
+    for var line in text.split("\n") {
+        // The words, between any blanks.
+        var words : array<string> = []
+        for var w in line.replace("\t", " ").replace("\r", " ").split(" ") {
+            if w.len() > 0 {
+                words.append(w)
+            }
+        }
+        var i : int32 = 0
+        while i < words.len() and ["export", "partial", "actor", "abstract", "final", "sealed"].contains(words[i]) {
+            i = i + 1
+        }
+        if i + 1 < words.len() and words[i] == "class" {
+            var n : string = words[i + 1]
+            for var stop in ["<", "{{", ":", "("] {
+                val at : int32 = n.find(stop)
+                if at >= 0 {
+                    n = n.substring(0, at)
+                }
+            }
+            if n == simple {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// The factory written at the end of the file whose text is `source`: `fn (key : string) -> <Class>`
+// for "on-demand", `fn () -> <Class>` for "actor-pool", exported: the checks read only what
+// the package exports.
+fn _factory_text(function_name : string, class_name : string, name : string, kind : string, source : string) -> string {
+    var eol : string = "\n"
+    if source.contains("\r\n") {
+        eol = "\r\n"
+    }
+    var head : string = ""
+    if source.len() > 0 and not source.ends_with("\n") {
+        head = eol
+    }
+    var params : string = ""
+    var tags : string = "@returns The actor."
+    if kind == "on-demand" {
+        params = "key : string"
+        tags = "@param key Its key. @returns The actor."
+    }
+    var lines : array<string> = [
+        "/# Creates the actor published as `" + name + "` (koloq add bus-actor). " + tags + " #/",
+        "export fn " + function_name + "(" + params + ") -> " + class_name + " {{",
+        "    return spawn<" + class_name + ">()",
+        "}}"]
+    return head + eol + lines.join(eol) + eol
+}
+
+// The module part of `store.Basket` or `store.make_basket`: `store`; "" for none.
+fn _module_part(dotted : string) -> string {
+    var parts : array<string> = dotted.split(".")
+    return parts.slice(0, parts.len() - 1).join(".")
+}
+
+// `detail` without its line numbers (`already declared at line 7`): the same error before
+// and after the edit, whose lines move.
+fn _without_lines(detail : string) -> string {
+    var out : string = ""
+    var i : int32 = 0
+    while i < detail.len() {
+        if detail.substring(i, detail.len()).starts_with("line ") {
+            out = out + "line "
+            i = i + 5
+            while i < detail.len() and "0123456789".find(detail.substring(i, i + 1)) >= 0 {
+                i = i + 1
+            }
+            out = out + "N"
+            continue
+        }
+        out = out + detail.substring(i, i + 1)
+        i = i + 1
+    }
+    return out
+}
