@@ -85,6 +85,7 @@ export class Source {
     private var _value : string
     private var _subdir : string
     private var _has_subdir : bool
+    private var _by_path : bool
     private var _location : string
     private var _checksum : string
     private var _signer : string
@@ -103,6 +104,7 @@ export class Source {
         self._value = ""
         self._subdir = ""
         self._has_subdir = false
+        self._by_path = false
         self._location = ""
         self._checksum = ""
         self._signer = ""
@@ -192,6 +194,21 @@ export class Source {
         return s
     }
 
+    /#
+    A package of a git package's repository, which that package names by a `path` (spec
+    5.3 rule 5): at the same commit, in the directory the path reaches.
+    @param name    The package.
+    @param url     The repository.
+    @param commit  The commit its dependent was resolved to.
+    @param subdir  Its directory in the repository, normalized; "" for the root.
+    @returns       The source.
+    #/
+    static fn of_repo_path(name : string, url : string, commit : string, subdir : string) -> Source {
+        var s : Source = Source.of_git(name, url, "rev", commit, subdir, subdir.len() > 0)
+        s._by_path = true
+        return s
+    }
+
     /# `"git"`, `"path"` or `"kqp"`. @returns The kind. #/
     fn kind() -> string { return self._kind }
     /# The dependency's package name. @returns The name. #/
@@ -215,14 +232,17 @@ export class Source {
     fn has_subdir() -> bool { return self._has_subdir }
     /# The sub-directory. @returns It, "" if none. #/
     fn subdir() -> string { return self._subdir }
+    /# A git source a git package's `path` reaches (spec 5.3 rule 5): its version is its manifest's. @returns The flag. #/
+    fn by_path() -> bool { return self._by_path }
     /# A built package's URL or file. @returns It, "" for git and path. #/
     fn location() -> string { return self._location }
     /# A built package's checksum, as its manifest gives it. @returns `sha256:<hex>`, "" for none. #/
     fn kqp_checksum() -> string { return self._checksum }
 
     /#
-    How `koloq.lock` writes the source: `git+<url>?tag=v1.2.0[&subdir=...]` or
-    `path+<dir>` (the resolver makes a path source relative to the project).
+    How `koloq.lock` writes the source: `git+<url>?tag=v1.2.0[&subdir=...]`,
+    `git+<url>?rev=<commit>[&subdir=...]&by=path` for a package a git package's `path`
+    reaches, or `path+<dir>` (the resolver makes a path source relative to the project).
     @returns The text.
     #/
     fn lock_source() -> string {
@@ -235,6 +255,9 @@ export class Source {
         var suffix : string = ""
         if self._subdir.len() > 0 {
             suffix = "&subdir=" + self._subdir
+        }
+        if self._by_path {
+            suffix = suffix + "&by=path"
         }
         return "git+" + self._url + "?" + self._selector + "=" + self._value + suffix
     }
@@ -326,7 +349,11 @@ export class Source {
         var sha : string = ""
         var unreachable : string = ""
         try {
-            self._sync(bare, offline)
+            // A package its dependent's `path` reaches is at a commit already fetched:
+            // one fetch per commit (spec 5.3 rule 5).
+            if not self._by_path or not fs.is_dir(bare) or _try_rev_parse(bare, self._value + "^{{commit}}").len() == 0 {
+                self._sync(bare, offline)
+            }
             sha = self._resolve_ref(bare, offline)
         } catch (e : kqtc.pkg.errors.SourceException) {
             // The repository, the tag or the network is gone: the index's copy of the
@@ -339,21 +366,50 @@ export class Source {
         if unreachable.len() > 0 {
             return self._materialize_mirror(store, expected_checksum, unreachable)
         }
-        var version : semver.Version = self._resolve_version(bare, sha)
-        fs.mkdir_all(store.tmp_dir())
-        var export_root : string = fs.temp.create_dir_path(".git-export-", "", store.tmp_dir())
+        var version : semver.Version = semver.Version.create(0, 0, 0)
+        if not self._by_path {
+            version = self._resolve_version(bare, sha)
+        }
+        var key : string = bare + "\0" + sha
+        var export_root : string = ""
+        var shared : bool = _exports_held > 0
+        if shared and _exports.contains(key) {
+            export_root = _exports[key]
+        } else {
+            fs.mkdir_all(store.tmp_dir())
+            export_root = fs.temp.create_dir_path(".git-export-", "", store.tmp_dir())
+        }
         var result : kqtc.pkg.store.MaterializeResult = kqtc.pkg.store.MaterializeResult("", "")
         var failure : string = ""
         var failure_kind : int32 = 0
         var failure_path : string = ""
         try {
-            _export_tree(self._name, self._url, bare, sha, export_root)
+            if not (shared and _exports.contains(key)) {
+                _export_tree(self._name, self._url, bare, sha, export_root)
+                if shared {
+                    _exports[key] = export_root
+                }
+            }
             var package_dir : string = export_root
             if self._has_subdir {
+                if self._by_path {
+                    _refuse_links(self._name, self._url, sha, export_root, self._subdir)
+                }
                 package_dir = kqtc.pkg.util.join(export_root, self._subdir)
                 if not fs.is_dir(package_dir) {
+                    if self._by_path {
+                        kqtc.pkg.errors.source_error("{self._name}: path dependency not found: {kqtc.pkg.pyrepr.repr(self._subdir)} in {self._url}@{sha}", "")
+                    }
                     kqtc.pkg.errors.source_error("{self._name}: subdir {kqtc.pkg.pyrepr.repr(self._subdir)} not found in {self._url}@{sha}", "")
                 }
+            }
+            if self._by_path {
+                // Its version is its manifest's, not a pseudo-version of the commit.
+                var manifest_path : string = kqtc.pkg.util.join(package_dir, kqtc.names.manifest())
+                if not fs.is_file(manifest_path) {
+                    kqtc.pkg.errors.source_error("{self._name}: no koloq.toml at {kqtc.pkg.pyrepr.repr(self._subdir)} in {self._url}@{sha}", "")
+                }
+                version = kqtc.pkg.manifest.Manifest.load(manifest_path).version()
             }
             result = store.materialize(self._name, version, package_dir, expected_checksum)
         } catch (e : kqtc.pkg.errors.StoreException) {
@@ -364,8 +420,14 @@ export class Source {
             failure = e.detail()
             failure_path = e.path()
             failure_kind = 2
+        } catch (e : kqtc.pkg.errors.ManifestException) {
+            failure = e.detail()
+            failure_path = e.path()
+            failure_kind = 2
         }
-        fs.remove_dir(export_root, true)
+        if not _exports.contains(key) or _exports[key] != export_root {
+            fs.remove_dir(export_root, true)
+        }
         if failure_kind == 1 {
             kqtc.pkg.errors.store_error(failure, failure_path)
         }
@@ -584,8 +646,8 @@ export fn from_dependency(dep : kqtc.pkg.manifest.Dependency, base_dir : string)
 }
 
 /#
-The inverse of `lock_source` for git: `git+<url>?tag=...[&subdir=...]`, as a lock or an
-index entry writes it.
+The inverse of `lock_source` for git: `git+<url>?tag=...[&subdir=...][&by=path]`, as a
+lock or an index entry writes it (`&by=path` with a `rev` only).
 @param name        The package.
 @param source      The text.
 @param subdir      The dependency's sub-directory, used when the text has none.
@@ -608,15 +670,28 @@ export fn from_lock_source(name : string, source : string, subdir : string, has_
                         var value : string = tail
                         var recorded : string = ""
                         var ok : bool = true
+                        var by_path : bool = false
                         if amp >= 0 {
                             value = tail.substring(0, amp)
                             var after : string = tail.substring(amp, tail.len())
-                            ok = after.starts_with("&subdir=") and after.len() > 8
-                            if ok {
-                                recorded = after.substring(8, after.len())
+                            if after.ends_with("&by=path") {
+                                by_path = true
+                                after = after.substring(0, after.len() - 8)
+                            }
+                            if after.len() > 0 {
+                                ok = after.starts_with("&subdir=") and after.len() > 8
+                                if ok {
+                                    recorded = after.substring(8, after.len())
+                                }
                             }
                         }
+                        if ok and by_path and kind != "rev" {
+                            ok = false
+                        }
                         if ok and value.len() > 0 {
+                            if by_path {
+                                return Source.of_repo_path(name, body.substring(0, q), value, recorded)
+                            }
                             if recorded.len() > 0 {
                                 return git_source(name, body.substring(0, q), kind, value, recorded, true)
                             }
@@ -630,6 +705,77 @@ export fn from_lock_source(name : string, source : string, subdir : string, has_
     }
     kqtc.pkg.errors.source_error("{name}: not a git lock-source string: {kqtc.pkg.pyrepr.repr(source)}", "")
     return git_source(name, "", "tag", "", "", false)
+}
+
+// — Packages a git package's path reaches (spec 5.3 rule 5) —
+
+// The trees exported while a resolution holds them, by `<bare clone>\0<commit>`: one
+// export per commit, however many of its packages are taken.
+var _exports : map<string, string> = {}
+var _exports_held : int32 = 0
+
+/# A resolution begins: the trees it exports are kept for its other packages until `release_exports`. #/
+export fn hold_exports() {
+    _exports_held = _exports_held + 1
+}
+
+/# A resolution ends: the trees it kept are removed when no other one holds them. #/
+export fn release_exports() {
+    if _exports_held > 0 {
+        _exports_held = _exports_held - 1
+    }
+    if _exports_held > 0 {
+        return
+    }
+    for var k in _exports.keys() {
+        fs.remove_dir(_exports[k], true)
+    }
+    _exports = {}
+}
+
+/#
+The directory a git package's `path` dependency reaches in its repository (spec 5.3
+rule 5): `<subdir>/<path>` normalized, "" for the repository's root.
+@param name    The dependency.
+@param url     The repository.
+@param commit  Its dependent's commit.
+@param subdir  Its dependent's directory, "" for the root.
+@param path    The `path` it is declared with.
+@returns       The directory.
+@throws SourceException  If the path is absolute or leaves the repository.
+#/
+export fn repo_path(name : string, url : string, commit : string, subdir : string, path : string) -> string {
+    var p : string = path.replace("\\", "/")
+    if kqtc.pkg.util.is_absolute(p) or (p.len() >= 2 and p[1] == ':') {
+        kqtc.pkg.errors.source_error("{name}: path dependency {kqtc.pkg.pyrepr.repr(path)} of a package taken by git is absolute: a path in its repository ({url}@{commit}) is relative", "")
+    }
+    var base : string = _subdir_prefix(subdir)
+    var joined : string = kqtc.pkg.util.normpath(p)
+    if base.len() > 0 and base != "." {
+        joined = kqtc.pkg.util.normpath(base + "/" + p)
+    }
+    if joined == ".." or joined.starts_with("../") {
+        var shown : string = "the root"
+        if subdir.len() > 0 {
+            shown = "subdir " + kqtc.pkg.pyrepr.repr(subdir)
+        }
+        kqtc.pkg.errors.source_error("{name}: path dependency {kqtc.pkg.pyrepr.repr(path)} leaves the repository of the package that declares it ({url}@{commit}, {shown}): depend on it by git or from an index", "")
+    }
+    if joined == "." {
+        return ""
+    }
+    return joined
+}
+
+/# Refuses a directory reached through a symbolic link of the exported tree (spec 5.3 rule 5). #/
+fn _refuse_links(name : string, url : string, sha : string, export_root : string, subdir : string) {
+    var at : string = export_root
+    for var c in subdir.split("/") {
+        at = kqtc.pkg.util.join(at, c)
+        if fs.is_symlink(at) {
+            kqtc.pkg.errors.source_error("{name}: path dependency {kqtc.pkg.pyrepr.repr(subdir)} goes through a symbolic link in {url}@{sha}", "")
+        }
+    }
 }
 
 // — Tags —
