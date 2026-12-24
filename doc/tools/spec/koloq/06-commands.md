@@ -834,6 +834,26 @@ with `--doc`, the doc tests only. The runs go through the toolchain's test engin
       `did not compile`, or `error` (the program could not be started); then what the
       engine reports, each line indented by four spaces: the first differing lines, or
       the end of the program's outputs.
+    - for a test that ran, before what the engine reports: `    cases:`, then each line of
+      its **whole** standard output that starts with `[FAIL] ` or `[ERROR] `, with the lines
+      of its message that follow it up to the next `[PASS] `, `[FAIL] `, `[ERROR] ` or
+      `[SKIP] ` line or the summary, and the summary
+      `<n> cases: <p> PASS, <f> FAIL, <e> ERROR, <s> SKIP` of the `test` module's runner,
+      in their order, each indented by four spaces -- however long the output, the
+      red cases are named; a line the end of the outputs also holds is shown twice. Nothing
+      when there is none of them.
+
+      ```
+      test calc ... FAILED (exit 1)
+          cases:
+          [FAIL] case_10 : assert_eq failed: got 7, expected 6 (int32)
+          20 cases: 19 PASS, 1 FAIL, 0 ERROR, 0 SKIP
+          rc=1
+          stderr(tail):
+          stdout(tail):
+          [PASS] case_15 (0 ms)
+          …
+      ```
 
     A passing test's output is not shown. An interruption stops the run with status 130.
 12. Prints `koloq test: <p> passed, <f> failed (test programs and doc examples)` and the
