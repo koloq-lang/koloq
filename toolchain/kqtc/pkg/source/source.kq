@@ -51,6 +51,8 @@ export class MaterializedSource {
     private var _version : semver.Version
     /# A built package's signer, `ed25519:<hex>`, "" for none or another kind (spec 9.7). #/
     var signer : string
+    /# Taken from an index's source mirror (spec 5.4 rule 7): its files only, not its repository's. #/
+    var mirrored : bool
 
     /# A materialized source. @param path Its files. @param checksum `kqsum2:<hex>`. @param resolved The commit (git) or the directory (path). @param version Its version. #/
     fn init(path : string, checksum : string, resolved : string, version : semver.Version) var {
@@ -59,6 +61,7 @@ export class MaterializedSource {
         self._resolved = resolved
         self._version = version
         self.signer = ""
+        self.mirrored = false
     }
 
     /# Where its files are. @returns The directory. #/
@@ -86,6 +89,7 @@ export class Source {
     private var _subdir : string
     private var _has_subdir : bool
     private var _by_path : bool
+    private var _mirrored_dependent : string
     private var _location : string
     private var _checksum : string
     private var _signer : string
@@ -105,6 +109,7 @@ export class Source {
         self._subdir = ""
         self._has_subdir = false
         self._by_path = false
+        self._mirrored_dependent = ""
         self._location = ""
         self._checksum = ""
         self._signer = ""
@@ -234,6 +239,16 @@ export class Source {
     fn subdir() -> string { return self._subdir }
     /# A git source a git package's `path` reaches (spec 5.3 rule 5): its version is its manifest's. @returns The flag. #/
     fn by_path() -> bool { return self._by_path }
+
+    /#
+    The package whose `path` this source is was taken from its source mirror (spec 5.4
+    rule 7): its repository is unreachable, and the mirror holds none of this package's
+    files; the commit is taken from the clone only, never fetched.
+    @param dependent  That package.
+    #/
+    fn set_mirrored_dependent(dependent : string) var {
+        self._mirrored_dependent = dependent
+    }
     /# A built package's URL or file. @returns It, "" for git and path. #/
     fn location() -> string { return self._location }
     /# A built package's checksum, as its manifest gives it. @returns `sha256:<hex>`, "" for none. #/
@@ -351,7 +366,11 @@ export class Source {
         try {
             // A package its dependent's `path` reaches is at a commit already fetched:
             // one fetch per commit (spec 5.3 rule 5).
-            if not self._by_path or not fs.is_dir(bare) or _try_rev_parse(bare, self._value + "^{{commit}}").len() == 0 {
+            var local : bool = self._by_path and fs.is_dir(bare) and _try_rev_parse(bare, self._value + "^{{commit}}").len() > 0
+            if self._mirrored_dependent.len() > 0 and not local {
+                kqtc.pkg.errors.source_error("{self._name}: path dependency of {self._mirrored_dependent} ({kqtc.pkg.pyrepr.repr(self._subdir)} in {self._url}@{self._value}) cannot be fetched: {self._mirrored_dependent} was taken from its source mirror, which holds only its own files", "")
+            }
+            if not local {
                 self._sync(bare, offline)
             }
             sha = self._resolve_ref(bare, offline)
@@ -486,7 +505,9 @@ export class Source {
             kqtc.pkg.errors.source_error(failure, "")
         }
         io.eprintln("warning: {what}: {self._url} cannot be fetched: taken from its mirror")
-        return MaterializedSource(result.path(), result.checksum(), self._mirror_resolved, version)
+        var m : MaterializedSource = MaterializedSource(result.path(), result.checksum(), self._mirror_resolved, version)
+        m.mirrored = true
+        return m
     }
 
     /#
@@ -499,6 +520,7 @@ export class Source {
             if offline {
                 return
             }
+            _syncs = _syncs + 1
             // Explicit refspecs: a `clone --bare` records none, and a plain fetch would
             // leave `refs/heads/*` as they were at the first clone.
             _ = run_git(["--git-dir", bare, "fetch", "--quiet", "--force", "origin", "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"], NETWORK_TIMEOUT, true)
@@ -508,6 +530,7 @@ export class Source {
             kqtc.pkg.errors.source_error("{self._name}: --offline and no cached clone of {self._url}", "")
         }
         fs.mkdir_all(kqtc.pkg.util.dirname(bare))
+        _syncs = _syncs + 1
         _ = run_git(["clone", "--quiet", "--bare", "--tags", self._url, bare], NETWORK_TIMEOUT, true)
     }
 
@@ -713,6 +736,19 @@ export fn from_lock_source(name : string, source : string, subdir : string, has_
 // export per commit, however many of its packages are taken.
 var _exports : map<string, string> = {}
 var _exports_held : int32 = 0
+// The clones and fetches, and the trees exported, since the process began.
+var _syncs : int32 = 0
+var _exports_made : int32 = 0
+
+/# The clones and fetches of repositories this process made: one per commit (spec 5.3 rule 5), as the tests check. @returns The count. #/
+export fn sync_count() -> int32 {
+    return _syncs
+}
+
+/# The trees this process exported from a clone: one per commit in a resolution. @returns The count. #/
+export fn export_count() -> int32 {
+    return _exports_made
+}
 
 /# A resolution begins: the trees it exports are kept for its other packages until `release_exports`. #/
 export fn hold_exports() {
@@ -742,10 +778,13 @@ rule 5): `<subdir>/<path>` normalized, "" for the repository's root.
 @param subdir  Its dependent's directory, "" for the root.
 @param path    The `path` it is declared with.
 @returns       The directory.
-@throws SourceException  If the path is absolute or leaves the repository.
+@throws SourceException  If the path holds `&` or `?`, is absolute or leaves the repository.
 #/
 export fn repo_path(name : string, url : string, commit : string, subdir : string, path : string) -> string {
     var p : string = path.replace("\\", "/")
+    if p.contains("&") or p.contains("?") {
+        kqtc.pkg.errors.source_error("{name}: path dependency {kqtc.pkg.pyrepr.repr(path)} of a package taken by git holds '&' or '?', which koloq.lock cannot write in its source: rename the directory", "")
+    }
     if kqtc.pkg.util.is_absolute(p) or (p.len() >= 2 and p[1] == ':') {
         kqtc.pkg.errors.source_error("{name}: path dependency {kqtc.pkg.pyrepr.repr(path)} of a package taken by git is absolute: a path in its repository ({url}@{commit}) is relative", "")
     }
@@ -1146,6 +1185,7 @@ fn _try_rev_parse(bare : string, ref : string) -> string {
 
 /# `git archive` of the commit, unpacked by `tar` into `dest` (through a file in `dest`'s parent). #/
 fn _export_tree(name : string, url : string, bare : string, sha : string, dest : string) {
+    _exports_made = _exports_made + 1
     var git : string = kqtc.pkg.util.which("git")
     if git.len() == 0 {
         kqtc.pkg.errors.source_error("git is not installed or not on PATH", "")
