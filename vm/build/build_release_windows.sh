@@ -62,7 +62,8 @@ fi
 echo "== $ARCH, $(cl 2>&1 | head -1 | tr -d '\r')"
 src="$WORK/src"
 mkdir -p "$src"
-cp -R "$C99/CMakeLists.txt" "$C99/src" "$C99/include" "$C99/third_party" "$C99/tests" "$src/"
+# vm/Makefile too: vm/tests/CMakeLists.txt checks its list of tests against `make test`.
+cp -R "$C99/CMakeLists.txt" "$C99/Makefile" "$C99/src" "$C99/include" "$C99/third_party" "$C99/tests" "$src/"
 # The static libraries want their headers' static forms (no __declspec(dllimport)); the
 # static OpenSSL wants the system libraries it calls into.
 KOLOQ_VCPKG_ROOT="$VCPKG" bash "$HERE/cmake_windows.sh" "$src" "$WORK/build" \
