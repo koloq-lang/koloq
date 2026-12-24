@@ -26,6 +26,25 @@ Every assertion throws `AssertException` (extends `Exception`, see
 [`root`](48-root.md)) on failure — a test case is simply a `fn()` that throws to
 fail.
 
+The message of a failed `assert_eq` (its first argument is the value obtained, the second
+the one expected) or `assert_ne` shows the values and their type when the type has a
+text — a number, a `bool`, a `char`, a `string`, an enum by its number — a string or a
+`char` quoted as a literal, its invisible characters escaped (`\n`, `\r`, `\t`, `\0`,
+`\xHH` for another control character, `\u0xHHHH` for a no-break space, a zero-width or
+direction mark, a byte-order mark); for another type, its name alone:
+
+```text
+assert_eq failed: got 5, expected 4 (int32)
+assert_eq failed: got "a b", expected "a\tb\n" (string)
+assert_eq failed: got 1, expected 0 (enum Size)
+assert_eq failed: values of type Point are not equal
+assert_ne failed: both values are 4 (int32)
+assert_ne failed: both values of type Point are equal
+```
+
+`koloq test` shows every `[FAIL]` and `[ERROR]` line of a red test program, and its summary,
+however long its output (koloq specification, 6.13 rule 11).
+
 `assert_throws` / `assert_throws_t` take a `fn()` **value**: pass a named
 top-level function by reference, or a zero-parameter lambda whose body is a call
 (`| | { f() }`) — see [Lambdas](29-lambdas.md); an inline `fn() { ... }` literal is not

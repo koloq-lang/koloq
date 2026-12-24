@@ -135,7 +135,7 @@ fn main() -> int32 {
 Open the **Testing** view (the flask in the activity bar): it lists `tally`'s tests as
 `koloq test` finds them, here the test program `tally`. Run them with ▶: each turns green.
 Now break one on purpose: expect `3` for `"the"`, and run again. The test turns red, and
-says why: `[FAIL] add : assert_eq failed: values are not equal`. Put `2` back.
+says why: `[FAIL] add : assert_eq failed: got 2, expected 3 (int64)`. Put `2` back.
 
 ![The tests of a package, run from the Testing view](../guide/images/vscode/testing.png)
 
