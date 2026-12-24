@@ -17,7 +17,8 @@ isolated (no two actors ever share a mutable reference) without any hidden copy.
 A `struct` is a value type, but its copy shares the references it holds: a struct
 that holds a map, a class instance or a string shares it. Arrays are the exception:
 copying a struct or a tuple copies every array it holds, at any depth (spec 3.1
-rule 3). That is why such an aggregate counts as a **reference** at an actor
+rule 3) -- but for a parameter, which shares them with the caller, as it shares an array
+it is given (§30.2). That is why such an aggregate counts as a **reference** at an actor
 boundary -- but for a string, which no one can change: an aggregate whose only references
 are strings crosses as it is (42.4).
 

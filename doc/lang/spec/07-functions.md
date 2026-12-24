@@ -35,7 +35,7 @@ Error tests named `core/…` are in `tests/lang/core/programs/`; run-time tests 
    appended or written through the parameter reaches the caller), while the field itself
    given another array, like every other field, changes the copy only.
    *(tested by `vmlang/45_var_arg_inplace_mutation`, `vmlang/309_spec_functions`,
-   `regression/var_copy__*`)*
+   `regression/var_copy__*`, `regression/struct_array__copied_or_shared`)*
 3. A fixed-size array is not accepted for a parameter `array<T>` (3.5 rule 3).
 4. **Default values.** `p : T = e` gives `p` a default value, used when the call omits
    the argument. `e` is a constant expression -- a tuple or an array literal of constants
