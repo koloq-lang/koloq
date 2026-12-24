@@ -58,7 +58,7 @@ kqc [options] [sources…] (--kqx NAME | --kqs NAME | --kqd NAME)
 | `--warn-doc off\|basic\|strict` | `off` | warnings about missing documentation |
 | `--warn-unused` | off | a warning (`KQC-W003`) for each declaration of a unit it compiles that nothing names (the rule: guide, Appendix I) |
 | `--package-name N`, `--package-version V`, `--package-checksum C` | — | the package identity recorded in a library (`koloq` gives it) |
-| `--bus-actor NAME:KIND:CLASS` | — | with `--kqx`, repeated: a name the program declares on the bus, its kind and its actor class (relative to the package's module, `web.Gateway`, or qualified); kqc writes them into the program's `bus_data` record, each with the actor interfaces its class implements (`doc/format/kqo.md` §5). A class the program does not have, or that is no actor, is an error (`koloq` gives them, from the manifest's `published-as` table) |
+| `--bus-actor NAME:KIND:CLASS` | — | with `--kqx`, repeated: a name the program declares on the bus, its kind and its actor class (relative to the package's module, `web.Gateway`, or qualified); kqc writes them into the program's `bus_data` record, each with the actor interfaces its class implements (`doc/format/kqo.md` §5). A value of another form, a name or a kind that holds a tab, a line feed, a comma or a NUL, a name given twice, a class the program does not have, or that is no actor class, is an error, `KQC-E378` (`koloq` gives them, from the manifest's `published-as` table) |
 | `-v`, `--verbose` | — | print the build's log (units compiled, skipped, linked) |
 | `-q`, `--quiet` | — | print nothing, errors included; only the status tells |
 | `--json` | — | the diagnostics written on standard error as JSON, one object a line (§6.4), instead of text (§6) |
