@@ -5293,7 +5293,9 @@ acme.policy.toml:6: error[KQC-E377]: unknown effect "forbid" (allow, deny, host,
 A `var` parameter of a struct or of a tuple is the function's own copy (spec 7.2 rules 2
 and 7): a field assigned through it changes the copy, not what the caller holds. A
 function that assigns a field of such a parameter and never reads the parameter loses what
-it wrote.
+it wrote. A field named in the value it is given (`total.ok = total.ok + 1`, as
+`total.ok += 1`) is no reading of the parameter, nor is a local variable of an inner block
+that bears its name.
 
 **Messages**
 - `A field of the var parameter 'NAME' is assigned, and 'NAME' is never read: a struct is copied, the caller's is not changed; return the struct and let the caller assign it, or make 'TYPE' a class`

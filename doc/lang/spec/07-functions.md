@@ -95,20 +95,30 @@ Error tests named `core/…` are in `tests/lang/core/programs/`; run-time tests 
    the parameter and says what to write: return the struct and let the caller assign it
    (`total = add_status(total, …)`), or make the type a class, which is shared.
    Reading the parameter is naming it anywhere else: a field in an expression
-   (`return total.ok`, `total.ok = total.ok + 1`, a formatted string), the parameter
-   returned, given to a call, copied into a variable or captured by a lambda. The place of
-   `+=`, `++` and the other compound assignments, read to be written back, is no reading.
-   Nor is a change of what the copy shares with the caller -- an element written or a `var`
-   method called on an array, a map or an instance a field holds (`total.codes.append(c)`)
-   -- unless the function also assigns that field. *(tested by
-   `regression/var_copy__a_field_assigned_and_never_read`,
+   (`return total.ok`, `total.fail = total.ok + 1`, a formatted string), the parameter
+   returned, given to a call, copied into a variable or captured by a lambda. A name that
+   resolves to another variable -- a local of an inner block or a parameter of a lambda
+   that bears the parameter's name -- is no reading of it. Nor is the place of an
+   assignment named in the value it is given, read to be written back: `+=`, `++` and the
+   other compound assignments, and the same written out (`total.ok = total.ok + 1`), for
+   a field or an element of a primitive type (3.2, 3.3). Nor is a change of what the copy
+   shares with the caller: an element written or a `var` method called on an array, a map
+   or an instance a field holds (`total.codes.append(c)`). A field given a map or an
+   instance held by a variable or returned by a function (`total.box = other`), then
+   changed through that field (`total.box.v = 8`), is not counted among the assignments
+   lost: the other holder sees the change. A field given an array, which an assignment
+   copies, a literal or an instance just built is counted, changed afterwards or not.
+   *(tested by `regression/var_copy__a_field_assigned_and_never_read`,
    `regression/var_copy__a_parameter_read_is_accepted`)*
 
-   The rule looks at one function at a time and at the names it writes, not at the order
-   of its statements. Its limits: a field assigned then read only inside the function
-   (`total.ok += 1` then `if total.ok > 9 { … }`) is accepted, the copy being used as a
-   variable of the function, though the caller sees nothing of it either; a parameter of a
-   generic struct, and a function that is itself generic, are not checked.
+   The rule looks at one function at a time and at what its names resolve to, not at the
+   order of its statements, except that a field is changed through after it is given.
+   Its limits: a field assigned then read only inside the function (`total.ok += 1` then
+   `if total.ok > 9 { … }`) is accepted, the copy being used as a variable of the
+   function, though the caller sees nothing of it either; a field named in the value it
+   is given inside a call or a formatted string (`total.ok = next(total.ok)`) is a
+   reading; a parameter of a generic struct, and a function that is itself generic, are
+   not checked.
 
 ## 7.3 Calls
 
