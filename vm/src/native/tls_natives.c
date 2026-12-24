@@ -1355,6 +1355,15 @@ static int kqvm_tls_call_waits(kqvm_tls_io_ctx_t* ctx, int ret) {
     return 1;
 }
 
+/* Before each SSL call that does I/O (SSL_do_handshake, SSL_read, SSL_write, SSL_shutdown):
+ * SSL_get_error reads the thread's OpenSSL error queue, and an error another call left there
+ * (a native of crypto or x509, of any actor on this thread) would be read as this call's -- a
+ * read that waits would end as a lost session. The queue is emptied, then the system's cause. */
+static void kqvm_tls_call_begin(void) {
+    ERR_clear_error();
+    pal_os_error_clear();
+}
+
 /* Whether a failed SSL call failed in the socket, with the system's cause. Read through the PAL:
  * a Winsock failure (a read whose time limit passed, WSAETIMEDOUT) sets WSAGetLastError and
  * never errno. Every SSL call is preceded by pal_os_error_clear. */
@@ -1398,7 +1407,7 @@ static kqvm_val_t kqvm_tls_handshake_call(kqvm_cpu_t* cpu, void* raw, uint32_t* 
     *out_faulted = 0;
     (void)cpu;
     int32_t result;
-    pal_os_error_clear();
+    kqvm_tls_call_begin();
     int rc = SSL_do_handshake(ctx->ssl);
     if (rc != 1 && kqvm_tls_call_waits(ctx, rc)) {
         if (kqvm_tls_hand_wait(ctx, again)) {
@@ -1483,7 +1492,7 @@ static kqvm_val_t kqvm_tls_send_call(kqvm_cpu_t* cpu, void* raw, uint32_t* again
     kqvm_tls_io_ctx_t* ctx = (kqvm_tls_io_ctx_t*)raw;
     *out_faulted = 0;
     (void)cpu;
-    pal_os_error_clear();
+    kqvm_tls_call_begin();
     /* Over a non-blocking socket a write may go out in part, and one that waited is made
      * again from the bytes that did not leave, in another array: OpenSSL is told both. */
     if (ctx->nonblocking) {
@@ -1615,7 +1624,7 @@ static kqvm_val_t kqvm_tls_recv_call(kqvm_cpu_t* cpu, void* raw, uint32_t* again
     if (kept > 0) {
         got = (int)kept;
     } else if (want > 0 && buf != NULL) {
-        pal_os_error_clear();
+        kqvm_tls_call_begin();
         got = SSL_read(ctx->ssl, buf, (int)want);
         if (got <= 0 && kqvm_tls_call_waits(ctx, got)) {
             if (kqvm_tls_hand_wait(ctx, again)) {
@@ -1742,7 +1751,7 @@ static kqvm_val_t kqvm_tls_recv_text_call(kqvm_cpu_t* cpu, void* raw, uint32_t* 
     int failed = buf == NULL;
     if (buf != NULL) {
         len = kqvm_tls_take_held(ctx->handle, buf, 4);
-        pal_os_error_clear();
+        kqvm_tls_call_begin();
         if (want > 0) {
             kqvm_tls_text_read(ctx, SSL_read(ctx->ssl, buf + len, (int)want), &len, &waits, &ended, &failed);
         }
@@ -1752,7 +1761,7 @@ static kqvm_val_t kqvm_tls_recv_text_call(kqvm_cpu_t* cpu, void* raw, uint32_t* 
                 break;
             }
             int need = (int)(kqvm_tls_utf8_length(buf[cut]) - (len - cut));
-            pal_os_error_clear();
+            kqvm_tls_call_begin();
             kqvm_tls_text_read(ctx, SSL_read(ctx->ssl, buf + len, need), &len, &waits, &ended, &failed);
         }
     }
@@ -2033,6 +2042,7 @@ static kqvm_val_t kqvm_tls_shutdown_attempt(kqvm_cpu_t* cpu, void* raw, uint32_t
     /* 0 means "our close_notify went out, the peer's has not come back yet";
      * a second call waits for it, which is what makes the descriptor safe to
      * keep using afterwards. Made again after a wait, the call goes on from where it is. */
+    kqvm_tls_call_begin();
     int ret = SSL_shutdown(ctx->ssl);
     if (ret == 0 && !ctx->nonblocking) {
         ret = SSL_shutdown(ctx->ssl);
@@ -2220,11 +2230,13 @@ static long kqvm_tls_link_io(SSL* ssl, int ret) {
 
 static long kqvm_tls_link_read(void* tls, void* buf, size_t cap) {
     int n = cap > 0x40000000u ? 0x40000000 : (int)cap;
+    ERR_clear_error();
     return kqvm_tls_link_io((SSL*)tls, SSL_read((SSL*)tls, buf, n));
 }
 
 static long kqvm_tls_link_write(void* tls, const void* buf, size_t len) {
     int n = len > 0x40000000u ? 0x40000000 : (int)len;
+    ERR_clear_error();
     return kqvm_tls_link_io((SSL*)tls, SSL_write((SSL*)tls, buf, n));
 }
 
