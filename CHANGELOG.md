@@ -9,6 +9,13 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A red test names its cases and its values**: `koloq test` shows, before the end of a red
+  test program's outputs, every `[FAIL]` and `[ERROR]` line of its whole standard output and the
+  summary of the `test` module's runner, where a long output hid them (spec `koloq` 6.13 rule
+  11). A failed `test.assert_eq` or `assert_ne` shows both values and their type when the type has
+  a text, a string quoted with its invisible characters escaped:
+  `assert_eq failed: got 5, expected 4 (int32)`; for another type, its name.
+
 - **`koloq add bus-actor <Class> --name <name> --kind <kind>` publishes an actor class on the
   bus without an editor**: it writes the `[[bus.actor]]` element in `koloq.toml` and, for an
   anchored "on-demand" or "actor-pool", a factory of the right signature in the file of the
