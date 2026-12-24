@@ -837,7 +837,8 @@ with `--doc`, the doc tests only. The runs go through the toolchain's test engin
     - for a test that ran, before what the engine reports: `    cases:`, then each line of
       its **whole** standard output that starts with `[FAIL] ` or `[ERROR] `, with the lines
       of its message that follow it up to the next `[PASS] `, `[FAIL] `, `[ERROR] ` or
-      `[SKIP] ` line or the summary, and the summary
+      `[SKIP] ` line or the summary -- the first 20 such cases, then one line
+      `… and <n> more` for the others --, and the summary
       `<n> cases: <p> PASS, <f> FAIL, <e> ERROR, <s> SKIP` of the `test` module's runner,
       in their order, each indented by four spaces -- however long the output, the
       red cases are named; a line the end of the outputs also holds is shown twice. Nothing
