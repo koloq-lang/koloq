@@ -388,6 +388,17 @@ if [ $# -eq 0 ] && [ -z "${KOLOQ_LSP_SERVER:-}" ]; then
             echo "async: $line"
         fi
     done
+    # The sessions that hold only without --sync (sessions/async): a request cancelled while
+    # an actor reads its answer.
+    for session in "$HERE"/sessions/async/*.jsonl; do
+        session="$(prepared "$session")"
+        if line="$(cd "$HERE" && "$KQVM" --heap-size 512M "$RUNNER" --timeout 30000 "$session" -- "$KQVM" --heap-size 2G "$NXLSP" 2>&1)"; then
+            aok=$((aok + 1))
+        else
+            ko=$((ko + 1))
+            echo "async: $line"
+        fi
+    done
     echo "lsp sessions without --sync ok=$aok"
 fi
 [ "$ko" = 0 ]

@@ -148,9 +148,11 @@ A function's `signature` is written as the metadata writes it, the types qualifi
    were read (`reads`) and given again (`hits`) since the server started, for the tests.
    *(tested by `actor_classes_cache.jsonl`)*
 5. Without `--sync` it is read outside the server's handling of the messages: the requests
-   after it are answered meanwhile, and it can be cancelled (`$/cancelRequest`).
+   after it are answered meanwhile. It can be cancelled (`$/cancelRequest`): it is answered
+   `RequestCancelled` at once, and the reading already started goes on to its end -- its answer
+   is dropped, and kept for the next request (rule 4). *(tested by `async/actor_classes_cancel.jsonl`)*
 
-*(tested by `actor_classes.jsonl`, `actor_classes_cache.jsonl`)*
+*(tested by `actor_classes.jsonl`, `actor_classes_cache.jsonl`, `async/actor_classes_cancel.jsonl`)*
 
 ## 2. Identifiers the server sends
 
