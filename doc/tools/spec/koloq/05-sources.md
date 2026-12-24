@@ -75,7 +75,9 @@ Tests named `T/…` are the programs of `tests/pkg/programs/` (`T/cli` is
    store entry (5.2), with its own checksum; the lock records it as
    `git+<url>?rev=<commit>[&subdir=<dir>]&by=path` (4.2). One resolution fetches a
    repository once per commit and exports each commit's tree once, whatever number of
-   its packages it takes. It is an error, status 1, when the path is absolute
+   its packages it takes. It is an error, status 1, when the path holds `&` or `?`,
+   which the lock's source text cannot hold (`<name>: path dependency '<path>' of a
+   package taken by git holds '&' or '?', ...`), is absolute
    (`<name>: path dependency '<path>' of a package taken by git is absolute: ...`), leaves
    the repository (`<name>: path dependency '<path>' leaves the repository of the package
    that declares it (<url>@<commit>, subdir '<subdir>'): depend on it by git or from an
@@ -83,8 +85,15 @@ Tests named `T/…` are the programs of `tests/pkg/programs/` (`T/cli` is
    `[patch]` of the root gives (2.9), or that a path package declares, stays a path.
    This holds a path inside the dependent's own `subdir` too (`./vendor/x`): it is
    locked by its commit, not by a directory of the store.
+   When its dependent was taken from its source mirror (5.4 rule 7), the package is
+   taken from the store if it is there (the lock's checksum), or from the commit if the
+   clone has it; otherwise it is an error, status 1, and nothing is fetched: the mirror
+   holds only its package's own files (5.1 rule 2), neither a nested package nor
+   another directory of the repository (`<name>: path dependency of <dependent>
+   ('<dir>' in <url>@<commit>) cannot be fetched: <dependent> was taken from its source
+   mirror, which holds only its own files`).
 
-*(tested by `NT/git_source_test.kq`, `T/checksum_and_lock` (rule 5))*
+*(tested by `NT/git_source_test.kq`, `T/checksum_and_lock` and `T/source_mirror` (rule 5))*
 
 ## 5.4 The package index
 

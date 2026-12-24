@@ -15,8 +15,9 @@ What the next published build brings, gathered here until it is cut.
   found". The path is taken in the package's repository, at its commit, and the lock records it as
   `git+<url>?rev=<commit>&subdir=compat/metrics&by=path`, with the version of its own manifest and
   its own checksum; a path inside the package's own `subdir` is recorded so too, where the lock
-  named a directory of the store. A path that is absolute, leaves the repository or goes through
-  a symbolic link is refused, status 1. Spec koloq 5.3 rule 5.
+  named a directory of the store. A path that is absolute, leaves the repository, goes through
+  a symbolic link or holds `&` or `?` is refused, status 1; so is one whose package came from its
+  source mirror, when the store does not have it. Spec koloq 5.3 rule 5.
 - **`koloq add bus-actor <Class> --name <name> --kind <kind>` publishes an actor class on the
   bus without an editor**: it writes the `[[bus.actor]]` element in `koloq.toml` and, for an
   anchored "on-demand" or "actor-pool", a factory of the right signature in the file of the
