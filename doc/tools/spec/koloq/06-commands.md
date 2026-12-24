@@ -144,7 +144,10 @@ Publishes an actor class of the package on the bus, without an editor: writes it
 `[[bus.actor]]` element (2.19, Actor Mesh A.1 §3.2) and, for an anchored "on-demand" or
 "actor-pool", its factory. In a workspace, it acts on the member chosen as in 1.3. The form is
 told by its second argument: `koloq add bus-actor` alone stays the dependency of that name
-(6.3), and `--name`, `--kind`, `--factory` and `--dry-run` are refused there.
+(6.3), and `--name`, `--kind`, `--factory` and `--dry-run` are refused there. With a class,
+a dependency's options (`--version`, `--git`, `--tag`, `--rev`, `--branch`, `--subdir`,
+`--path`, `--kqp`, `--checksum`, `--mirror`, `--features`, `--optional`, `--test`,
+`--tool`) are refused: `--<option> is for a dependency, not for `koloq add bus-actor <Class>``.
 
 1. `<Class>` is written as given in `class`, relative to the package's module (`Cart`,
    `store.Basket`); `--name` in `name`; `--kind` in `kind` -- `single`, `group`,
@@ -161,7 +164,11 @@ told by its second argument: `koloq add bus-actor` alone stays the dependency of
 4. **The factory**, for "on-demand" and "actor-pool" in a package without `[mesh]`:
    `--factory`, else `make_<name>` (each `.` and `-` of the name a `_`), in the module of the
    class (`store.make_basket` for `store.Basket`). A function of the package of that name is
-   taken as it is; otherwise it is written at the end of the file that declares the class:
+   taken as it is; otherwise it is written at the end of the file that declares the class,
+   and must then be named in the module of the class: `--factory make` for `store.Basket` is
+   refused (`the factory make would be written in the module of store.Basket: name it
+   store.make, or write it by hand first`). A class is found in a file by its declaration,
+   its modifiers before `class` (`export partial actor class Basket`), between any blanks:
 
    ```
    /# Creates the actor published as `cart` (koloq add bus-actor). @param key Its key. @returns The actor. #/
@@ -175,10 +182,14 @@ told by its second argument: `koloq add bus-actor` alone stays the dependency of
 5. The manifest with the element is checked **as `koloq build` checks it** (2.19 rules 4, 5
    and 8), against the code read and the factory to be written: an error the current manifest
    does not have refuses the command, with the build's message and code, and nothing is
-   written. An error already there does not stop it.
-6. The factory is written first, then `koloq.toml`, edited as text: the element after the last
-   `[[bus.actor]]` (before the table that follows it), else at the end of the file, a blank
-   line before it; the rest of the file stays as it was.
+   written. An error already there does not stop it, whatever line it is now told at.
+6. The factory is written first, then `koloq.toml`, edited as text; when `koloq.toml` cannot be
+   written, the factory's file is given back its text, and the command fails. The element goes
+   after the last `[[bus.actor]]` and its sub-tables (`[bus.actor.expose]`,
+   `[[bus.actor.expose.http]]` …), before the table that follows them and the comment lines
+   just above it, a blank line before it and one after it; else at the end of the file, a
+   blank line before it. The keys of those sub-tables are the element's, not a
+   `[[bus.actor]]` written inline. The rest of the file stays as it was.
 
    ```toml
    [[bus.actor]]
@@ -191,9 +202,10 @@ told by its second argument: `koloq add bus-actor` alone stays the dependency of
    Nothing is locked, nothing is compiled.
 7. Prints `Published '<Class>' as '<name>' (<kind>)`, then `  factory <function> written in
    <file>` or `  factory <function> (already in the package)`. With `--json`: `manifest`,
-   `element` (its keys) and, with a factory, `factory` (`name`, `file`, `written`). With
-   `--dry-run`: `would add to koloq.toml:` and the element, `would add to <file>:` and the
-   factory, and nothing is written.
+   `dry_run`, `element` (its keys) and, with a factory, `factory` (`name`, `file`, `written`:
+   whether it is written, or would be). With `--dry-run`: `would add to koloq.toml:` and the
+   element as it is written, `would add to <file>:` and the factory, and nothing is written;
+   `--dry-run --json` prints the JSON above, `"dry_run": true`, and writes nothing.
 
 **Errors** (status 1, nothing written), the build's:
 
@@ -204,8 +216,8 @@ told by its second argument: `koloq add bus-actor` alone stays the dependency of
 | a name already published | `error[KAM-E121]: koloq.toml:12: the name `cart` is already declared at line 7` |
 | a class already published | `… class: the class Cart is already named by another [[bus.actor]]` (KAM-E102) |
 | a name of another form | `… name must match '…', not "Cart"` (KAM-E102) |
-| a kind not known | the schema's message on `values` (KAM-E102) |
-| `private` without `[mesh]` | KAM-E101 |
+| a kind not known | `… "lonely" is not allowed for kind ("single", "group", …)`, the schema's message on `values` (KAM-E102) |
+| `private` without `[mesh]` | `… kind = "private" is not allowed in a package without [mesh]: only a nomad is private` (KAM-E101) |
 | a factory of another signature | `… factory: open is fn (string) -> Holder, not fn () -> app.Worker` (KAM-E102) |
 | a factory with `[mesh]` | `… factory is not allowed with [mesh]` (KAM-E102) |
 
