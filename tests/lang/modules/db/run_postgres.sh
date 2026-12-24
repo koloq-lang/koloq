@@ -7,7 +7,7 @@
 # It creates a server in a temporary directory (SCRAM-SHA-256, TLS with a certificate made for
 # `localhost`, on a free port), then runs the cases of tests/lang/modules/db three times, one per
 # `sslmode` (disable, require, verify-full), with KOLOQ_DB_PG_DSN and KOLOQ_DB_PG_PASSWORD naming
-# it. `pg_real` and `conformance` say `skipped` when they have no server: here, that is a
+# it. `pg_real`, `pg_bytea` and `conformance` say `skipped` when they have no server: here, that is a
 # failure. The CI's job db-postgres runs it; it runs as well on a machine that has PostgreSQL.
 #
 # Usage: tests/lang/modules/db/run_postgres.sh [--pg-bin <dir>] [--port <n>]
@@ -99,10 +99,10 @@ KQVM="${KOLOQ_KQVM:-$REPO/vm/bin/kqvm}"
 [ -x "$KQVM" ] || KQVM="$(command -v kqvm)"
 status=0
 
-# pg_real and conformance, built once, then run directly: their output says whether they
+# pg_real, pg_bytea and conformance, built once, then run directly: their output says whether they
 # reached the server, which the suite's verdict does not.
 mkdir -p "$WORK/build"
-for p in pg_real conformance; do
+for p in pg_real pg_bytea conformance; do
     if ! "$KQC" -q -d "$WORK/build" -c "$WORK/build/cache" --kqx "$p" "$HERE/programs/$p.kq" >"$WORK/$p.build.log" 2>&1; then
         echo "run_postgres: $p does not build:" >&2
         cat "$WORK/$p.build.log" >&2
@@ -113,7 +113,7 @@ done
 for mode in disable require verify-full; do
     dsn="postgres://koloq@localhost:$PORT/postgres?sslmode=$mode&sslrootcert=$WORK/root.crt"
     export KOLOQ_DB_PG_DSN="$dsn" KOLOQ_DB_PG_PASSWORD="$PASSWORD"
-    for p in pg_real conformance; do
+    for p in pg_real pg_bytea conformance; do
         "$KQVM" --heap-size 256M "$WORK/build/$p.kqx" >"$WORK/$p.$mode.out" 2>&1
         code=$?
         oks=$(grep -c '^ok ' "$WORK/$p.$mode.out")
