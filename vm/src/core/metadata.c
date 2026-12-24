@@ -29,11 +29,12 @@ typedef struct meta_reader {
     char* why;
     size_t why_size;
     kqvm_meta_t* out;
+    const char* context; /* the record a fault is told in (`bus_data: `), or NULL */
 } meta_reader_t;
 
 static int meta_fail(meta_reader_t* r, const char* reason) {
     if (!r->error && r->why != NULL && r->why_size > 0) {
-        snprintf(r->why, r->why_size, "metadata: %s at byte %zu", reason, r->pos);
+        snprintf(r->why, r->why_size, "metadata: %s%s at byte %zu", r->context != NULL ? r->context : "", reason, r->pos);
     }
     r->error = 1;
     return 0;
@@ -179,8 +180,26 @@ static int meta_append(char** buf, size_t* used, size_t* cap, const char* s, siz
     return 1;
 }
 
+/* A `str` of a `bus_data` record, kept: none of the bytes `lang.vm.bus_names()` splits its
+ * text on (tab, line feed, comma) nor a NUL, which would cut it short. */
+static int meta_bus_text(meta_reader_t* r, char** keep) {
+    size_t from = r->pos + 4;
+    if (!meta_text(r, keep)) {
+        return 0;
+    }
+    for (size_t i = from; i < r->pos; i++) {
+        unsigned char c = r->data[i];
+        if (c == '\t' || c == '\n' || c == ',' || c == '\0') {
+            r->pos = i;
+            return meta_fail(r, "a name, a kind or a contract holds a tab, a line feed, a comma or a NUL");
+        }
+    }
+    return 1;
+}
+
 /* A `bus_data` record: the names a program declares, kept as `lang.vm` gives them, one line
- * `name\tkind\tcontract,contract` per name, the lines joined by `\n`. */
+ * `name\tkind\tcontract,contract` per name, the lines joined by `\n`; none for a count of 0.
+ * A fault met within it is told as the record's: `bus_data: ...`. */
 static int meta_bus(meta_reader_t* r) {
     kqvm_meta_t* m = r->out;
     if (m->has_bus) {
@@ -191,11 +210,13 @@ static int meta_bus(meta_reader_t* r) {
     size_t used = 0;
     size_t cap = 0;
     int ok = meta_append(&text, &used, &cap, "", 0);
+    const char* outer = r->context;
+    r->context = "bus_data: ";
     uint16_t count = (uint16_t)meta_le(r, 2);
     for (uint16_t i = 0; ok && !r->error && i < count; i++) {
         char* name = NULL;
         char* kind = NULL;
-        if (!meta_text(r, &name) || !meta_text(r, &kind)) {
+        if (!meta_bus_text(r, &name) || !meta_bus_text(r, &kind)) {
             pal_free(name);
             pal_free(kind);
             break;
@@ -208,7 +229,7 @@ static int meta_bus(meta_reader_t* r) {
         uint16_t contracts = (uint16_t)meta_le(r, 2);
         for (uint16_t c = 0; ok && !r->error && c < contracts; c++) {
             char* contract = NULL;
-            if (!meta_text(r, &contract)) {
+            if (!meta_bus_text(r, &contract)) {
                 break;
             }
             ok = (c == 0 || meta_append(&text, &used, &cap, ",", 1)) && meta_append(&text, &used, &cap, contract, strlen(contract));
@@ -217,12 +238,14 @@ static int meta_bus(meta_reader_t* r) {
     }
     m->bus_names = text;
     if (!ok) {
+        r->context = outer;
         return meta_fail(r, "out of memory");
     }
     /* Read whole: the names a program may publish, never grown at its end. */
     if (!r->error && r->pos != r->size) {
-        return meta_fail(r, "bytes past the names of bus_data");
+        meta_fail(r, "bytes past the names");
     }
+    r->context = outer;
     return !r->error;
 }
 

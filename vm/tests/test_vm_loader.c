@@ -989,10 +989,11 @@ static void test_kqd_reclaim_held_by_a_transfer(const char* abi) {
 }
 
 /* A metadata section of one block (doc/format/kqo.md section 5): a `package_data` record, then
- * `bus` bus_data records naming "cart" (on-demand, shop.Cart) and "log" (single, no contract);
- * `cut` bytes taken off the end of the last bus_data's content, its length kept, and `extra`
- * bytes added within its length after the names. */
-static buf_t write_identity_section(int bus, size_t cut, size_t extra) {
+ * `bus` bus_data records naming "cart" (of kind `cart_kind`, shop.Cart) and "log" (single, no
+ * contract), or no name when `named` is 0; `cut` bytes taken off the end of the last bus_data's
+ * content, its length counting what is left, and `extra` bytes added within its length after
+ * the names. */
+static buf_t write_identity_section(int bus, int named, const char* cart_kind, size_t cut, size_t extra) {
     buf_t payload = {0};
     put_u16(&payload, 18);
     size_t at = payload.size;
@@ -1005,23 +1006,23 @@ static buf_t write_identity_section(int bus, size_t cut, size_t extra) {
         put_u16(&payload, 23);
         at = payload.size;
         put_u32(&payload, 0);
-        put_u16(&payload, 2);
-        put_str(&payload, "cart");
-        put_str(&payload, "on-demand");
-        put_u16(&payload, 1);
-        put_str(&payload, "shop.Cart");
-        put_str(&payload, "log");
-        put_str(&payload, "single");
-        put_u16(&payload, 0);
+        put_u16(&payload, named ? 2 : 0);
+        if (named) {
+            put_str(&payload, "cart");
+            put_str(&payload, cart_kind);
+            put_u16(&payload, 1);
+            put_str(&payload, "shop.Cart");
+            put_str(&payload, "log");
+            put_str(&payload, "single");
+            put_u16(&payload, 0);
+        }
         if (i == bus - 1) {
             for (size_t e = 0; e < extra; e++) {
                 put_u8(&payload, 7);
             }
-        }
-        patch_u32(&payload, at, (uint32_t)(payload.size - at - 4));
-        if (i == bus - 1) {
             payload.size -= cut;
         }
+        patch_u32(&payload, at, (uint32_t)(payload.size - at - 4));
     }
     put_u16(&payload, 15);
     while (payload.size % 8 != 0) {
@@ -1038,12 +1039,12 @@ static buf_t write_identity_section(int bus, size_t cut, size_t extra) {
 }
 
 /* The package and the names on the bus that `lang.vm` gives: what the reader keeps of
- * `package_data` and `bus_data`, nothing without them, and a malformed or second `bus_data`
- * refused. */
+ * `package_data` and `bus_data`, nothing without them, a `bus_data` of no name kept empty, and
+ * a malformed or second `bus_data` refused, with a message that names it. */
 static void test_metadata_identity(void) {
     kqvm_meta_t meta;
     char why[256];
-    buf_t s = write_identity_section(1, 0, 0);
+    buf_t s = write_identity_section(1, 1, "on-demand", 0, 0);
     CHECK(kqvm_meta_read(s.data, s.size, &meta, why, sizeof why), "bus_data: %s", why);
     CHECK(meta.package_name != NULL && strcmp(meta.package_name, "app") == 0, "package name");
     CHECK(meta.package_version != NULL && strcmp(meta.package_version, "0.3.1") == 0, "package version");
@@ -1052,23 +1053,52 @@ static void test_metadata_identity(void) {
     kqvm_meta_destroy(&meta);
     free(s.data);
 
-    s = write_identity_section(0, 0, 0);
+    s = write_identity_section(0, 1, "on-demand", 0, 0);
     CHECK(kqvm_meta_read(s.data, s.size, &meta, why, sizeof why), "no bus_data: %s", why);
     CHECK(!meta.has_bus && meta.bus_names == NULL, "no bus_data: names kept");
     kqvm_meta_destroy(&meta);
     free(s.data);
 
-    s = write_identity_section(2, 0, 0);
+    /* count = 0: accepted, a program that declares no name (bus_names() gives none). */
+    s = write_identity_section(1, 0, "on-demand", 0, 0);
+    CHECK(kqvm_meta_read(s.data, s.size, &meta, why, sizeof why), "bus_data of no name: %s", why);
+    CHECK(meta.has_bus && meta.bus_names != NULL && meta.bus_names[0] == '\0', "bus_data of no name: '%s'",
+          meta.bus_names != NULL ? meta.bus_names : "(null)");
+    kqvm_meta_destroy(&meta);
+    free(s.data);
+
+    s = write_identity_section(2, 1, "on-demand", 0, 0);
     CHECK(!kqvm_meta_read(s.data, s.size, &meta, why, sizeof why) && strstr(why, "two bus_data") != NULL, "two bus_data: '%s'", why);
     free(s.data);
 
-    s = write_identity_section(1, 3, 0);
-    CHECK(!kqvm_meta_read(s.data, s.size, &meta, why, sizeof why), "truncated bus_data accepted");
+    /* Cut within its names: bus_data's reader refuses it, before the terminator is reached. */
+    s = write_identity_section(1, 1, "on-demand", 3, 0);
+    CHECK(!kqvm_meta_read(s.data, s.size, &meta, why, sizeof why) && strstr(why, "metadata: bus_data: string truncated") != NULL,
+          "truncated bus_data: '%s'", why);
     free(s.data);
 
-    s = write_identity_section(1, 0, 3);
-    CHECK(!kqvm_meta_read(s.data, s.size, &meta, why, sizeof why) && strstr(why, "bytes past the names") != NULL,
+    s = write_identity_section(1, 1, "on-demand", 0, 3);
+    CHECK(!kqvm_meta_read(s.data, s.size, &meta, why, sizeof why) && strstr(why, "bus_data: bytes past the names") != NULL,
           "bytes past bus_data's names: '%s'", why);
+    free(s.data);
+
+    /* A byte lang.vm.bus_names() splits on, or a NUL, in a name, a kind or a contract. */
+    const char* kinds[] = {"on\tdemand", "on\ndemand", "on,demand"};
+    for (size_t k = 0; k < sizeof kinds / sizeof kinds[0]; k++) {
+        s = write_identity_section(1, 1, kinds[k], 0, 0);
+        CHECK(!kqvm_meta_read(s.data, s.size, &meta, why, sizeof why) && strstr(why, "bus_data: a name, a kind or a contract holds") != NULL,
+              "kind %zu: '%s'", k, why);
+        free(s.data);
+    }
+    s = write_identity_section(1, 1, "on-demand", 0, 0);
+    size_t contract = 0;
+    while (contract + 9 <= s.size && memcmp(s.data + contract, "shop.Cart", 9) != 0) {
+        contract++;
+    }
+    CHECK(contract + 9 <= s.size, "the contract is written");
+    s.data[contract + 4] = '\0';
+    CHECK(!kqvm_meta_read(s.data, s.size, &meta, why, sizeof why) && strstr(why, "bus_data: a name, a kind or a contract holds") != NULL,
+          "a NUL in a contract: '%s'", why);
     free(s.data);
 }
 
