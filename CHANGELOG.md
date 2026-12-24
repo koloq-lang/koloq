@@ -15,6 +15,12 @@ What the next published build brings, gathered here until it is cut.
   class; it first checks the result as `koloq build` does, against the package's code read from
   its sources, and refuses what the build would refuse, with its KAM-E codes (spec `koloq`
   6.3.1).
+- **An operation on a certificate no longer makes a TLS session's read fail**: OpenSSL keeps its
+  errors on a queue of the thread, and `SSL_get_error` read one that `Certificate.from_pem` had
+  left there (its DER attempt) as the read's own, so a read that should have waited for its time
+  limit failed at once, "the TLS session is closed, or the connection was lost" -- for any actor
+  on that thread. The queue is now emptied before each handshake, read, write and shutdown of a
+  session, and after every native of `crypto` and `crypto.x509`.
 - **A node that ends while one of its links is being lost ends with its own code**: the links are
   closed and their threads ended before the actors, their registry and their schedulers are given
   back, where they were closed last. A loss or a frame read in between was told to an actor of a

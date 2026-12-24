@@ -321,7 +321,7 @@ static void test_going_out(uint64_t proxy, pairs_t* p) {
     cpu.msg_trace = kqvm_trace_make(parent, sizeof parent - 1, "vendor=1", 8);   /* the program's trace */
     CHECK(cpu.msg_trace != NULL, "a trace for the program");
     pal_thread_t* t = start_main(&r, 1);   /* await p.sum(7) */
-    kqvm_frame_message_t m;
+    kqvm_frame_message_t m = {0};
     uint8_t* frame = NULL;
     CHECK(read_message(p, &m, &frame), "a MESSAGE on the data lane");
     uint8_t id_bytes[KQVM_CALL_ID_BYTES];
@@ -403,7 +403,7 @@ static void test_going_out(uint64_t proxy, pairs_t* p) {
     free(frame);
     size_t clen = 0;
     uint8_t* f = read_control(p, &clen);
-    kqvm_frame_str_t cancelled;
+    kqvm_frame_str_t cancelled = {0};
     CHECK(f != NULL && f[4] == KQVM_FRAME_CANCEL && kqvm_frame_read_cancel(f + 5, clen - 5, &cancelled) == KQVM_FRAME_OK &&
           str_is(cancelled, id), "a CANCEL of that call id");
     free(f);
@@ -627,7 +627,7 @@ static uint64_t test_coming_in(kqvm_actor_registry_t* reg) {
     send_message(&p, "cnx://node-a/counter", "node-b", "sum", g_sig_sum, 10, 1, 77);
     size_t len = 0;
     uint8_t* f = read_frame(p.data[1], &len);
-    kqvm_frame_reply_t reply;
+    kqvm_frame_reply_t reply = {0};
     CHECK(f != NULL && f[4] == KQVM_FRAME_REPLY && kqvm_frame_read_reply(f + 5, len - 5, &reply) == KQVM_FRAME_OK,
           "a REPLY on the data lane");
     if (f != NULL && f[4] == KQVM_FRAME_REPLY) {
@@ -647,7 +647,7 @@ static uint64_t test_coming_in(kqvm_actor_registry_t* reg) {
     f = read_control(&p, &len);
     uint64_t frame = 0;
     uint8_t reason = 0;
-    kqvm_frame_str_t text;
+    kqvm_frame_str_t text = {0};
     CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text, NULL) ==
           KQVM_FRAME_OK && reason == KQVM_REFUSED_RIGHT, "a caller not of the link's node: refused, reason %u", reason);
     free(f);

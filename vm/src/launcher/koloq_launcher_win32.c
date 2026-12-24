@@ -329,7 +329,7 @@ static char* nl_run_command(const wchar_t* command, size_t* len, DWORD* status) 
     si.hStdInput = in;
     si.hStdOutput = out_w;
     si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-    PROCESS_INFORMATION pi;
+    PROCESS_INFORMATION pi = {0};
     BOOL started = CreateProcessW(cmd_exe, line, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
     CloseHandle(out_w);
     CloseHandle(in);
@@ -585,7 +585,7 @@ static DWORD nl_vm_answer(const wchar_t* vm, const wchar_t* args, wchar_t* line,
     si.hStdInput = nul;
     si.hStdOutput = out_w;
     si.hStdError = nul;
-    PROCESS_INFORMATION pi;
+    PROCESS_INFORMATION pi = {0};
     BOOL started = CreateProcessW(vm, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
     CloseHandle(out_w);
     CloseHandle(nul);
@@ -936,7 +936,7 @@ static void WINAPI nl_service_main(DWORD argc, LPWSTR* argv) {
     wchar_t vm[MAX_PATH];
     int status = nl_prepare(g_svc.dir, L"", cmd, vm);
     HANDLE job = NULL;
-    PROCESS_INFORMATION pi;
+    PROCESS_INFORMATION pi = {0};
     if (status == -1 && !nl_start(vm, cmd, nul, log, log, CREATE_NO_WINDOW, &job, &pi)) {
         status = 1;
     }
@@ -1025,7 +1025,7 @@ int wmain(void) {
 
     /* The VM gets this process's own standard handles. */
     HANDLE job = NULL;
-    PROCESS_INFORMATION pi;
+    PROCESS_INFORMATION pi = {0};
     if (!nl_start(vm, cmd, GetStdHandle(STD_INPUT_HANDLE), GetStdHandle(STD_OUTPUT_HANDLE),
                   GetStdHandle(STD_ERROR_HANDLE), 0, &job, &pi)) {
         return 1;

@@ -36,6 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <openssl/err.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
@@ -722,7 +723,7 @@ static int kqvm_native_crypto_hash_bind(kqvm_cpu_t* cpu) {
 }
 
 
-int kqvm_native_dispatch_crypto(kqvm_cpu_t* cpu, uint32_t native_id) {
+static int kqvm_native_run_crypto(kqvm_cpu_t* cpu, uint32_t native_id) {
     switch (native_id) {
         case 0x0F01u: return kqvm_crypto_one_shot(cpu, KQVM_CRYPTO_ALGO_SHA256);
         case 0x0F02u: return kqvm_crypto_one_shot(cpu, KQVM_CRYPTO_ALGO_SHA512);
@@ -742,6 +743,15 @@ int kqvm_native_dispatch_crypto(kqvm_cpu_t* cpu, uint32_t native_id) {
     cpu->fault_opcode = KQVM_OP_CALLN;
     cpu->status = KQVM_STATUS_FAULTED;
     return 0;
+}
+
+/* What OpenSSL left on the thread's error queue (a DER read before the PEM one, a failed
+ * check) is not left to the next call on this thread: SSL_get_error would read it as a TLS
+ * session's own, of any actor that runs here. */
+int kqvm_native_dispatch_crypto(kqvm_cpu_t* cpu, uint32_t native_id) {
+    int rc = kqvm_native_run_crypto(cpu, native_id);
+    ERR_clear_error();
+    return rc;
 }
 
 #endif /* KQVM_ENABLE_CRYPTO */
