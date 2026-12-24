@@ -21,6 +21,33 @@
 #include "kqvm/pal.h"
 #include "test_socketpair.h"
 
+/* T456 TRACE (temporary): every blocking call of the test, with its line */
+static long tr_recv(pal_socket_t fd, void* b, size_t n, int line) {
+    fprintf(stderr, "[test] %d recv fd %llu...\n", line, (unsigned long long)fd);
+    long r = pal_socket_recv(fd, b, n);
+    fprintf(stderr, "[test] %d recv fd %llu: %ld\n", line, (unsigned long long)fd, r);
+    return r;
+}
+static void tr_join(pal_thread_t* t, int line) {
+    fprintf(stderr, "[test] %d join...\n", line);
+    pal_thread_join(t);
+    fprintf(stderr, "[test] %d joined\n", line);
+}
+static void tr_close(uint64_t h, int line) {
+    fprintf(stderr, "[test] %d close %llu...\n", line, (unsigned long long)h);
+    kqvm_link_close(h);
+    fprintf(stderr, "[test] %d closed\n", line);
+}
+static void tr_shutdown(int line) {
+    fprintf(stderr, "[test] %d shutdown...\n", line);
+    kqvm_link_shutdown();
+    fprintf(stderr, "[test] %d shut down\n", line);
+}
+#define pal_socket_recv(f, b, n) tr_recv((f), (b), (n), __LINE__)
+#define pal_thread_join(t) tr_join((t), __LINE__)
+#define kqvm_link_close(h) tr_close((h), __LINE__)
+#define kqvm_link_shutdown() tr_shutdown(__LINE__)
+
 static int failures = 0;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; printf("  FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
@@ -189,7 +216,9 @@ static void reset_seen(void) {
 }
 
 /* Waits for `*what` to reach `n`, 5 s at most. */
-static int wait_for(int* what, int n) {
+#define wait_for(w, n) wait_for_at((w), (n), __LINE__)
+static int wait_for_at(int* what, int n, int line) {
+    fprintf(stderr, "[test] %d wait_for %d\n", line, n);
     uint64_t until = pal_time_monotonic_ns() + 5000000000u;
     pal_mutex_lock(g_mutex);
     while (*what < n) {
@@ -712,6 +741,8 @@ static void test_shutdown(void) {
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);   /* T456 TRACE */
+    setvbuf(stderr, NULL, _IONBF, 0);
     pal_runtime_init();   /* SIGPIPE ignored, as in kqvm: a write to a closed peer fails */
     pal_net_init();
     g_mutex = pal_mutex_create();
