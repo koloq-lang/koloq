@@ -140,8 +140,13 @@ A function's `signature` is written as the metadata writes it, the types qualifi
 4. The answer is kept and given again while what it was read from is the same: the texts of
    the package's open sources, the dates of modification and sizes of the others, of its
    `koloq.toml` and of the libraries it links and of the standard library. An edit of an open
-   source, a file saved, added or removed, a library built again: it is read again. An edit of
-   the open `koloq.toml` that is not saved does not count. *(tested by `actor_classes_cache.jsonl`)*
+   source, a file saved, added or removed: it is read again. A library built again in the
+   directories the server found for the package is read again too; the directories themselves
+   are found again only after `workspace/didChangeWatchedFiles` (a library built elsewhere, a
+   new lock), as for the analyses. An edit of the open `koloq.toml` that is not saved does not
+   count. With `"counts": true` in its params, the answer also holds `cache`: how many answers
+   were read (`reads`) and given again (`hits`) since the server started, for the tests.
+   *(tested by `actor_classes_cache.jsonl`)*
 5. Without `--sync` it is read outside the server's handling of the messages: the requests
    after it are answered meanwhile, and it can be cancelled (`$/cancelRequest`).
 

@@ -82,16 +82,25 @@ mkdir -p "$KEEP/lib" "$KEEP/bin"
     echo "error: kqtc.kqs does not build:" >&2; tail -20 "$WORK/lib.log" >&2; exit 1; }
 
 # prepared <session>: the session as it is played -- `@FIXTURES@` replaced by the
-# directory of the files a session opens from disk (tests/lsp/fixtures); prints its path.
+# directory of the files a session opens from disk (tests/lsp/fixtures), `@SCRATCH@` by
+# a fresh copy of it, for a session that writes files (`write`); prints its path.
 prepared() {
     mkdir -p "$WORK/played"
     # The paths as the server reads them (`C:/...` under Windows), and in a `file:`
     # URI with the `/` before a drive (`file:///C:/...`); unchanged elsewhere.
-    local fx repo fxu repou
+    local fx repo fxu repou sc scu
     fx="$(kq_native_path "$HERE/fixtures")"; repo="$(kq_native_path "$REPO_ROOT")"
     fxu="$fx"; case "$fxu" in /*) ;; *) fxu="/$fxu" ;; esac
     repou="$repo"; case "$repou" in /*) ;; *) repou="/$repou" ;; esac
+    sc=""
+    if grep -q "@SCRATCH@" "$1"; then
+        sc="$(mktemp -d "$WORK/scratch.XXXXXX")"
+        cp -R "$HERE/fixtures/." "$sc"
+        sc="$(kq_native_path "$sc")"
+    fi
+    scu="$sc"; case "$scu" in /*) ;; *) scu="/$scu" ;; esac
     sed -e "s|file://@FIXTURES@|file://$fxu|g" -e "s|file://@REPO@|file://$repou|g" \
+        -e "s|file://@SCRATCH@|file://$scu|g" -e "s|@SCRATCH@|$sc|g" \
         -e "s|@FIXTURES@|$fx|g" -e "s|@REPO@|$repo|g" "$1" >"$WORK/played/$(basename "$1")"
     echo "$WORK/played/$(basename "$1")"
 }
