@@ -370,7 +370,7 @@ echo "lsp sessions ok=$ok ko=$ko"
 # answers do not depend on when an analysis ends: what crosses the actors.
 if [ $# -eq 0 ] && [ -z "${KOLOQ_LSP_SERVER:-}" ]; then
     aok=0
-    for name in lifecycle documents_utf16 documents_utf8 diagnostics early_requests stale_requests watched_files units_bound handover cancel references workspace fresh_references open_without_request actor_classes; do
+    for name in lifecycle documents_utf16 documents_utf8 diagnostics early_requests stale_requests watched_files units_bound handover cancel references workspace fresh_references open_without_request actor_classes actor_classes_cache; do
         session="$(prepared "$HERE/sessions/$name.jsonl")"
         if line="$(cd "$HERE" && "$KQVM" --heap-size 512M "$RUNNER" --timeout 30000 "$session" -- "$KQVM" --heap-size 2G "$NXLSP" 2>&1)"; then
             aok=$((aok + 1))

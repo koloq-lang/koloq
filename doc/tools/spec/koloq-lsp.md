@@ -137,8 +137,15 @@ A function's `signature` is written as the metadata writes it, the types qualifi
 3. A unit whose imports are not found gives nothing: a module of the package that imports
    another one of it, while the package has never been built. An error in a body does not
    stop it.
+4. The answer is kept and given again while what it was read from is the same: the texts of
+   the package's open sources, the dates of modification and sizes of the others, of its
+   `koloq.toml` and of the libraries it links and of the standard library. An edit of an open
+   source, a file saved, added or removed, a library built again: it is read again. An edit of
+   the open `koloq.toml` that is not saved does not count. *(tested by `actor_classes_cache.jsonl`)*
+5. Without `--sync` it is read outside the server's handling of the messages: the requests
+   after it are answered meanwhile, and it can be cancelled (`$/cancelRequest`).
 
-*(tested by `actor_classes.jsonl`)*
+*(tested by `actor_classes.jsonl`, `actor_classes_cache.jsonl`)*
 
 ## 2. Identifiers the server sends
 
