@@ -34,7 +34,7 @@ Contents:
 - [I.8 Classes (KQC-E270–E277)](#i8-classes-kqc-e270e277)
 - [I.9 Loops, exceptions and patterns (KQC-E280–E291)](#i9-loops-exceptions-and-patterns-kqc-e280e291)
 - [I.10 Actors (KQC-E293–E299)](#i10-actors-kqc-e293e299)
-- [I.11 Modules, libraries, interfaces and other rules (KQC-E301–E378)](#i11-modules-libraries-interfaces-and-other-rules-kqc-e301e378)
+- [I.11 Modules, libraries, interfaces and other rules (KQC-E301–E379)](#i11-modules-libraries-interfaces-and-other-rules-kqc-e301e379)
 - [I.12 Unsupported constructs (KQC-E900)](#i12-unsupported-constructs-kqc-e900)
 - [I.13 Warnings (KQC-W001–W100)](#i13-warnings-kqc-w001w100)
 
@@ -2852,7 +2852,7 @@ The other messages come from `t.cancelAllTimers()` written outside the actor, an
 
 ---
 
-## I.11 Modules, libraries, interfaces and other rules (KQC-E301–E378)
+## I.11 Modules, libraries, interfaces and other rules (KQC-E301–E379)
 
 | Code | Meaning |
 |---|---|
@@ -2931,7 +2931,7 @@ The other messages come from `t.cancelAllTimers()` written outside the actor, an
 | [KQC-E375](#kqc-e375--the-type-of-a-lambdas-parameter-is-known-from-nowhere) | The type of a lambda's parameter is known from nowhere |
 | [KQC-E376](#kqc-e376--a-use-a-compilation-policy-refuses) | A use a compilation policy refuses |
 | [KQC-E377](#kqc-e377--a-compilation-policy-that-is-not-valid) | A compilation policy that is not valid |
-| [KQC-E378](#kqc-e378--a---bus-actor-that-cannot-be-written) | A `--bus-actor` that cannot be written |
+| [KQC-E379](#kqc-e379--a---bus-actor-that-cannot-be-written) | A `--bus-actor` that cannot be written |
 
 ### KQC-E301 — Library not found
 
@@ -5288,7 +5288,7 @@ acme.policy.toml:6: error[KQC-E377]: unknown effect "forbid" (allow, deny, host,
 
 **Fix.** Correct the file at the line given.
 
-### KQC-E378 — A `--bus-actor` that cannot be written
+### KQC-E379 — A `--bus-actor` that cannot be written
 
 A name `kqc --bus-actor NAME:KIND:CLASS` gives for the program's `bus_data` record
 ([`kqo.md`](../../format/kqo.md) §5), which `lang.vm.bus_names()` reads (chapter 144), and
@@ -5309,7 +5309,7 @@ Nothing is linked.
 
 **Example**
 ```text
-error[KQC-E378]: --bus-actor shop.carts:group:Cart: app.Cart is an interface, not an actor class
+error[KQC-E379]: --bus-actor shop.carts:group:Cart: app.Cart is an interface, not an actor class
 ```
 
 **Fix.** Name the actor class that implements the interface (`shop.carts:group:Holder`),

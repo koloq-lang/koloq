@@ -175,7 +175,7 @@ What the next published build brings, gathered here until it is cut.
   the program -- its package, and each `[[bus.actor]]` of its manifest with its kind and the
   actor interfaces its class implements, in a new `bus_data` record of the `.kqx` metadata
   (`kqc --bus-actor`). A program built without them reads `""` and no names. A `--bus-actor` kqc
-  cannot write is refused with `KQC-E378`; the VM refuses a `bus_data` whose name, kind or
+  cannot write is refused with `KQC-E379`; the VM refuses a `bus_data` whose name, kind or
   contract holds a tab, a line feed, a comma or a NUL (KQVM-E008).
 - **`lang.actor.remaining_ms()`**: the milliseconds left before the deadline of the call the
   current message belongs to, next to `cancelled()`: `0` once it has passed, `-1` without a
