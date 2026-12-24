@@ -179,6 +179,26 @@ static int meta_append(char** buf, size_t* used, size_t* cap, const char* s, siz
     return 1;
 }
 
+/* A string of a `bus_data` record: it goes into a line `name\tkind\tcontract,contract`, so it
+ * holds no tab, line feed, comma nor NUL, which would split the line or the text (KQVM-E008). */
+static int meta_bus_text(meta_reader_t* r, char** keep) {
+    size_t at = r->pos;
+    if (!meta_text(r, keep)) {
+        return 0;
+    }
+    for (size_t i = at + 4; i < r->pos; i++) {
+        unsigned char c = r->data[i];
+        if (c == '\t' || c == '\n' || c == ',' || c == '\0') {
+            if (keep != NULL) {
+                pal_free(*keep);
+                *keep = NULL;
+            }
+            return meta_fail(r, "a name, kind or contract of bus_data holds a tab, line feed, comma or NUL");
+        }
+    }
+    return 1;
+}
+
 /* A `bus_data` record: the names a program declares, kept as `lang.vm` gives them, one line
  * `name\tkind\tcontract,contract` per name, the lines joined by `\n`. */
 static int meta_bus(meta_reader_t* r) {
@@ -195,7 +215,7 @@ static int meta_bus(meta_reader_t* r) {
     for (uint16_t i = 0; ok && !r->error && i < count; i++) {
         char* name = NULL;
         char* kind = NULL;
-        if (!meta_text(r, &name) || !meta_text(r, &kind)) {
+        if (!meta_bus_text(r, &name) || !meta_bus_text(r, &kind)) {
             pal_free(name);
             pal_free(kind);
             break;
@@ -208,7 +228,7 @@ static int meta_bus(meta_reader_t* r) {
         uint16_t contracts = (uint16_t)meta_le(r, 2);
         for (uint16_t c = 0; ok && !r->error && c < contracts; c++) {
             char* contract = NULL;
-            if (!meta_text(r, &contract)) {
+            if (!meta_bus_text(r, &contract)) {
                 break;
             }
             ok = (c == 0 || meta_append(&text, &used, &cap, ",", 1)) && meta_append(&text, &used, &cap, contract, strlen(contract));

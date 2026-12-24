@@ -988,10 +988,45 @@ static void test_kqd_reclaim_held_by_a_transfer(const char* abi) {
     pal_mem_release(buf, page * 6u);
 }
 
+/* A section holding one bus_data of `count` names, each with the given name, kind and one
+ * contract (none when NULL), the strings given with their lengths so that they may hold a NUL. */
+static buf_t write_bus_section(unsigned count, const char* name, size_t name_len, const char* kind, size_t kind_len,
+                               const char* contract, size_t contract_len) {
+    buf_t payload = {0};
+    put_u16(&payload, 23);
+    size_t at = payload.size;
+    put_u32(&payload, 0);
+    put_u16(&payload, (uint16_t)count);
+    for (unsigned i = 0; i < count; i++) {
+        put_u32(&payload, (uint32_t)name_len);
+        put_bytes(&payload, (const unsigned char*)name, name_len);
+        put_u32(&payload, (uint32_t)kind_len);
+        put_bytes(&payload, kind, kind_len);
+        put_u16(&payload, contract != NULL ? 1 : 0);
+        if (contract != NULL) {
+            put_u32(&payload, (uint32_t)contract_len);
+            put_bytes(&payload, (const unsigned char*)contract, contract_len);
+        }
+    }
+    patch_u32(&payload, at, (uint32_t)(payload.size - at - 4));
+    put_u16(&payload, 15);
+    while (payload.size % 8 != 0) {
+        put_u8(&payload, 0);
+    }
+    buf_t section = {0};
+    put_u16(&section, 1);
+    put_u8(&section, 1);
+    put_u8(&section, 1);
+    put_u32(&section, (uint32_t)payload.size);
+    put_bytes(&section, payload.data, payload.size);
+    free(payload.data);
+    return section;
+}
+
 /* A metadata section of one block (doc/format/kqo.md section 5): a `package_data` record, then
  * `bus` bus_data records naming "cart" (on-demand, shop.Cart) and "log" (single, no contract);
- * `cut` bytes taken off the end of the last bus_data's content, its length kept, and `extra`
- * bytes added within its length after the names. */
+ * `cut` bytes taken off the end of the last bus_data's content, its length following (the
+ * content ends inside the last name), and `extra` bytes added within its length after the names. */
 static buf_t write_identity_section(int bus, size_t cut, size_t extra) {
     buf_t payload = {0};
     put_u16(&payload, 18);
@@ -1018,10 +1053,10 @@ static buf_t write_identity_section(int bus, size_t cut, size_t extra) {
                 put_u8(&payload, 7);
             }
         }
-        patch_u32(&payload, at, (uint32_t)(payload.size - at - 4));
         if (i == bus - 1) {
             payload.size -= cut;
         }
+        patch_u32(&payload, at, (uint32_t)(payload.size - at - 4));
     }
     put_u16(&payload, 15);
     while (payload.size % 8 != 0) {
@@ -1063,7 +1098,33 @@ static void test_metadata_identity(void) {
     free(s.data);
 
     s = write_identity_section(1, 3, 0);
-    CHECK(!kqvm_meta_read(s.data, s.size, &meta, why, sizeof why), "truncated bus_data accepted");
+    CHECK(!kqvm_meta_read(s.data, s.size, &meta, why, sizeof why) && strstr(why, "string truncated") != NULL,
+          "truncated bus_data: refused by reading its names, not by what follows: '%s'", why);
+    free(s.data);
+
+    /* count = 0: a bus_data that declares no name is accepted, the program declaring none */
+    s = write_bus_section(0, "", 0, "", 0, NULL, 0);
+    CHECK(kqvm_meta_read(s.data, s.size, &meta, why, sizeof why), "bus_data, count 0: %s", why);
+    CHECK(meta.has_bus && meta.bus_names != NULL && meta.bus_names[0] == '\0', "bus_data, count 0: no names");
+    kqvm_meta_destroy(&meta);
+    free(s.data);
+
+    /* a tab, a line feed, a comma or a NUL in a name, a kind or a contract: refused (KQVM-E008) */
+    static const char* const bad[] = {"a\tb", "a\nb", "a,b", "a\0b"};
+    for (size_t i = 0; i < 4; i++) {
+        s = write_bus_section(1, bad[i], 3, "single", 6, "x.Y", 3);
+        CHECK(!kqvm_meta_read(s.data, s.size, &meta, why, sizeof why) && strstr(why, "holds a tab") != NULL, "bad name %zu: '%s'", i, why);
+        free(s.data);
+        s = write_bus_section(1, "ok", 2, bad[i], 3, "x.Y", 3);
+        CHECK(!kqvm_meta_read(s.data, s.size, &meta, why, sizeof why) && strstr(why, "holds a tab") != NULL, "bad kind %zu: '%s'", i, why);
+        free(s.data);
+        s = write_bus_section(1, "ok", 2, "single", 6, bad[i], 3);
+        CHECK(!kqvm_meta_read(s.data, s.size, &meta, why, sizeof why) && strstr(why, "holds a tab") != NULL, "bad contract %zu: '%s'", i, why);
+        free(s.data);
+    }
+    s = write_bus_section(1, "ok", 2, "single", 6, "x.Y", 3);
+    CHECK(kqvm_meta_read(s.data, s.size, &meta, why, sizeof why), "a plain name: %s", why);
+    kqvm_meta_destroy(&meta);
     free(s.data);
 
     s = write_identity_section(1, 0, 3);
