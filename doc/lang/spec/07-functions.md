@@ -104,21 +104,27 @@ Error tests named `core/…` are in `tests/lang/core/programs/`; run-time tests 
    a field or an element of a primitive type (3.2, 3.3). Nor is a change of what the copy
    shares with the caller: an element written or a `var` method called on an array, a map
    or an instance a field holds (`total.codes.append(c)`). A field given a map or an
-   instance held by a variable or returned by a function (`total.box = other`), then
-   changed through that field (`total.box.v = 8`), is not counted among the assignments
-   lost: the other holder sees the change. A field given an array, which an assignment
-   copies, a literal or an instance just built is counted, changed afterwards or not.
+   instance that another may hold -- a variable, what a call returns, a conversion, a
+   choice between two (`total.box = other`, `total.box = first ? a : b`) -- then changed
+   through that field (`total.box.v = 8`), is not counted among the assignments lost: the
+   other holder sees the change. A field given an array, which an assignment copies, or a
+   value the assignment builds (a map literal, a call of a constructor, a `clone`, `nil`)
+   is counted, changed afterwards or not.
    *(tested by `regression/var_copy__a_field_assigned_and_never_read`,
    `regression/var_copy__a_parameter_read_is_accepted`)*
 
    The rule looks at one function at a time and at what its names resolve to, not at the
-   order of its statements, except that a field is changed through after it is given.
+   order of its statements, except that a field is changed through after it is given, in
+   the order the statements are written: in a loop, `total.box.v = 1` written before
+   `total.box = other` is not seen as coming after it on the next turn, and the function
+   is refused.
    Its limits: a field assigned then read only inside the function (`total.ok += 1` then
    `if total.ok > 9 { … }`) is accepted, the copy being used as a variable of the
    function, though the caller sees nothing of it either; a field named in the value it
    is given inside a call or a formatted string (`total.ok = next(total.ok)`) is a
-   reading; a parameter of a generic struct, and a function that is itself generic, are
-   not checked.
+   reading; a function that is itself generic, and a method of a generic class, are not
+   checked. A parameter whose type is a generic struct with its type arguments
+   (`var pair : struct Pair<int32>`) is checked as any other.
 
 ## 7.3 Calls
 
