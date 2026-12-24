@@ -10,9 +10,10 @@ class.
 The assignments are noted while the statements are met (`note_copy_write`), the `var`
 methods called on an array, a map or an instance the parameter holds too
 (`note_copy_call`): those reach the caller, who shares them, and are no reading of the
-parameter. Once the body is validated, every other place that names the parameter is a
-reading of it (`copy_only_written`): a field in an expression, the parameter returned,
-given, copied or captured.
+parameter. Once the body is validated, every other identifier that resolved to the parameter
+is a reading of it (`copy_only_written`): a field in an expression, the parameter
+returned, given, copied or captured. A field named in the value it is assigned
+(`p.n = p.n + 1`, `p.n += 1`) is not one.
 #/
 module kqtc.frontend.sema
 
@@ -26,8 +27,10 @@ export const COPY_ONLY_WRITTEN : string = "KQC-E378"
 const _COPY_FIELD : int32 = 1
 /# What a noted path changes: an array, a map or an instance the copy holds, which the caller shares. #/
 const _COPY_THROUGH : int32 = 2
-/# The place of a compound assignment, read to be written again: it goes nowhere else. #/
+/# The place of an assignment named in its own value (`p.f = p.f + 1`, `p.f += 1`), read to be written again: it goes nowhere else. #/
 const _COPY_AGAIN : int32 = 3
+/# What a noted path changes: a field of the copy, given a map or an instance that another may hold. #/
+const _COPY_GIVEN : int32 = 4
 
 /# Whether `decl` is a `var` parameter that holds a struct or a tuple. #/
 fn _copy_param(s : Sema, decl : int32) -> bool {
@@ -84,12 +87,41 @@ fn _copy_walk(var s : Sema, t : int32, steps : array<string>, receiver : bool) -
     return 0
 }
 
-/# Note the path `node`, which starts at the parameter `decl`, its first field `field`, as changing `kind`. #/
-fn _copy_note(var s : Sema, decl : int32, node : int32, kind : int32, field : string) {
+/# Note the path `node`, which starts at the parameter `decl` and follows `steps`, as changing `kind`. #/
+fn _copy_note(var s : Sema, decl : int32, node : int32, kind : int32, steps : array<string>) {
+    var path : string = ""
+    var at : int32 = 1
+    while at < steps.len() {
+        path = path + "." + steps[at]
+        at = at + 1
+    }
     s.copy_heads.append(decl)
     s.copy_nodes.append(node)
     s.copy_kinds.append(kind)
-    s.copy_fields.append(field)
+    s.copy_fields.append(path)
+}
+
+/# Whether the nodes `a` and `b` are written alike: the same kinds and texts, all the way down. #/
+fn _copy_same(s : Sema, a : int32, b : int32) -> bool {
+    if s.tree.kinds[a] != s.tree.kinds[b] or s.tree.texts[a] != s.tree.texts[b] {
+        return false
+    }
+    var x : int32 = s.tree.firsts[a]
+    var y : int32 = s.tree.firsts[b]
+    while x >= 0 and y >= 0 {
+        if not kqtc.frontend.sema._copy_same(s, x, y) {
+            return false
+        }
+        x = s.tree.nexts[x]
+        y = s.tree.nexts[y]
+    }
+    return x < 0 and y < 0
+}
+
+/# Whether the value the assignment of the path `target` gives is an instance it builds: one held by no other. #/
+fn _copy_built(s : Sema, target : int32) -> bool {
+    var parts : array<int32> = s.tree.children(s.tree.child(s.tree.parents[target], kqtc.frontend.ast.Role.VALUE), kqtc.frontend.ast.Role.PARTS)
+    return parts.len() == 1 and s.expr_ctor.contains(parts[0])
 }
 
 /#
@@ -108,12 +140,22 @@ export fn note_copy_write(var s : Sema, decl : int32, target : int32, n : int32,
     if kind == 0 {
         return
     }
-    kqtc.frontend.sema._copy_note(s, decl, target, kind, steps[1])
-    if kind == _COPY_FIELD and s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.ASSIGN_STMT and s.tree.flag(n, kqtc.frontend.ast.Attr.COMPOUND) and kqtc.frontend.sema.is_numeric(kqtc.frontend.sema.true_code(s, into)) {
-        // `p.f *= 2`: the value starts with the place itself, a number read to be written back
-        var parts : array<int32> = s.tree.children(s.tree.child(n, kqtc.frontend.ast.Role.VALUE), kqtc.frontend.ast.Role.PARTS)
-        if parts.len() > 0 and s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.IDENT {
-            kqtc.frontend.sema._copy_note(s, decl, parts[0], _COPY_AGAIN, steps[1])
+    var parts : array<int32> = []
+    if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.ASSIGN_STMT {
+        parts = s.tree.children(s.tree.child(n, kqtc.frontend.ast.Role.VALUE), kqtc.frontend.ast.Role.PARTS)
+    }
+    var held : int32 = kqtc.frontend.sema.true_type(s, into)
+    if kind == _COPY_FIELD and held >= 0 and parts.len() == 1 and s.tree.kinds[parts[0]] == kqtc.frontend.ast.NodeKind.IDENT and kqtc.frontend.sema._alias_shared(s, held) {
+        // `p.box = other`: the field now names a map or an instance another may hold; an array is copied when it is assigned
+        kind = _COPY_GIVEN
+    }
+    kqtc.frontend.sema._copy_note(s, decl, target, kind, steps)
+    if kind == _COPY_FIELD and held >= 0 and kqtc.frontend.sema.is_primitive(s.types.codes[held]) {
+        // `p.f = p.f + 1`, `p.f *= 2`: the place itself, read to be written back
+        for var part in parts {
+            if s.tree.kinds[part] == kqtc.frontend.ast.NodeKind.IDENT and kqtc.frontend.sema._copy_same(s, part, target) {
+                kqtc.frontend.sema._copy_note(s, decl, part, _COPY_AGAIN, steps)
+            }
         }
     }
 }
@@ -132,7 +174,7 @@ export fn note_copy_call(var s : Sema, id : int32, call : int32) {
         return
     }
     if kqtc.frontend.sema._copy_walk(s, s.type_in(s.decl_type, decl), steps, true) == _COPY_THROUGH {
-        kqtc.frontend.sema._copy_note(s, decl, id, _COPY_THROUGH, steps[1])
+        kqtc.frontend.sema._copy_note(s, decl, id, _COPY_THROUGH, steps)
     }
 }
 
@@ -154,17 +196,34 @@ fn _copy_head(s : Sema, id : int32) -> int32 {
     return -1
 }
 
-/# Whether a node under `n` holds the text `name` and is none of `heads`: the name is read there, or declared again. #/
-fn _copy_named(s : Sema, n : int32, name : string, heads : array<int32>) -> bool {
-    if s.tree.texts[n] == name and not heads.contains(n) {
-        return true
+/#
+Whether a node under `n` reads the parameter `arg`, named `name`: an identifier that
+resolved to it and is none of `heads`, the paths noted. An identifier that resolved to
+another variable of that name (a local of an inner block, a parameter of a lambda) is
+not one, and its name joins `heads`; a declaration's own name is not one either. What
+did not resolve to a variable is taken as a reading, and so is a multi-assignment that
+names `name`.
+#/
+fn _copy_read(s : Sema, n : int32, arg : int32, name : string, var heads : array<int32>) -> bool {
+    if s.tree.kinds[n] == kqtc.frontend.ast.NodeKind.IDENT and s.tree.roles[n] != kqtc.frontend.ast.Role.NAME {
+        var head : int32 = kqtc.frontend.sema._copy_head(s, n)
+        if head >= 0 and s.tree.texts[head] == name and not heads.contains(head) {
+            if not s.expr_ref.contains(n) or s.expr_ref[n] == arg {
+                return true
+            }
+            var other : int32 = s.expr_ref[n]
+            if (s.tree.kinds[other] != kqtc.frontend.ast.NodeKind.VAR_DECL and s.tree.kinds[other] != kqtc.frontend.ast.NodeKind.ARGUMENT) or s.name_of(other) != name {
+                return true
+            }
+            heads.append(head)
+        }
     }
     if s.tree.has_text_list(n) and s.tree.text_list(n).contains(name) {
         return true
     }
     var child : int32 = s.tree.firsts[n]
     while child >= 0 {
-        if kqtc.frontend.sema._copy_named(s, child, name, heads) {
+        if kqtc.frontend.sema._copy_read(s, child, arg, name, heads) {
             return true
         }
         child = s.tree.nexts[child]
@@ -187,19 +246,27 @@ export fn copy_only_written(var s : Sema, n : int32, body : int32) {
         }
         var first : int32 = -1
         var heads : array<int32> = []
-        var written : array<string> = []
-        var through : array<string> = []
         var i : int32 = 0
         while i < s.copy_heads.len() {
             if s.copy_heads[i] == arg {
                 heads.append(kqtc.frontend.sema._copy_head(s, s.copy_nodes[i]))
-                if s.copy_kinds[i] == _COPY_FIELD {
-                    if first < 0 {
-                        first = s.copy_nodes[i]
+                var lost : bool = s.copy_kinds[i] == _COPY_FIELD
+                if s.copy_kinds[i] == _COPY_GIVEN {
+                    // What the field was given is changed through it afterwards: another may see that. Otherwise the assignment is lost as any other.
+                    lost = true
+                    var j : int32 = i + 1
+                    if kqtc.frontend.sema._copy_built(s, s.copy_nodes[i]) {
+                        j = s.copy_heads.len()
                     }
-                    written.append(s.copy_fields[i])
-                } else if s.copy_kinds[i] == _COPY_THROUGH {
-                    through.append(s.copy_fields[i])
+                    while j < s.copy_heads.len() {
+                        if s.copy_heads[j] == arg and s.copy_kinds[j] == _COPY_THROUGH and (s.copy_fields[j] == s.copy_fields[i] or s.copy_fields[j].starts_with(s.copy_fields[i] + ".")) {
+                            lost = false
+                        }
+                        j = j + 1
+                    }
+                }
+                if lost and first < 0 {
+                    first = s.copy_nodes[i]
                 }
             }
             i = i + 1
@@ -207,16 +274,9 @@ export fn copy_only_written(var s : Sema, n : int32, body : int32) {
         if first < 0 {
             continue
         }
-        // A field given a value, then changed through it: what it was given may be shared with another.
-        var shared : bool = false
-        for var field in through {
-            if written.contains(field) {
-                shared = true
-            }
-        }
         var name : string = s.name_of(arg)
         var at : int32 = s.tree.lines[first] * 65536 + s.tree.columns[first]
-        if shared or s.copy_reported.contains(at) or kqtc.frontend.sema._copy_named(s, body, name, heads) {
+        if s.copy_reported.contains(at) or kqtc.frontend.sema._copy_read(s, body, arg, name, heads) {
             continue
         }
         s.copy_reported[at] = true
