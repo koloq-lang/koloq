@@ -36,8 +36,6 @@
 #include <string.h>
 
 #define KQVM_LINK_WAIT_SLICE_MS 200
-/* T456 TRACE (temporary) */
-#define LTR(...) do { char ltr_[256]; int ltr_n = snprintf(ltr_, sizeof ltr_, "[link %llu ms] ", (unsigned long long)(pal_time_monotonic_ns() / 1000000u)); snprintf(ltr_ + ltr_n, sizeof ltr_ - (size_t)ltr_n, __VA_ARGS__); fprintf(stderr, "%s\n", ltr_); fflush(stderr); } while (0)
 #define KQVM_LINK_READ_CHUNK 16384u
 #define KQVM_LINK_CLOSE_WAIT_MS 2000u   /* how long `close` waits for the peer to close too */
 
@@ -282,7 +280,6 @@ static long lane_read_once(kqvm_link_lane_t* ln, void* buf, size_t cap) {
 /* Some bytes of the lane, waiting `deadline_ns` at most (0: no limit, until `*stop`). A count, 0
  * at the end of the stream, -1 on a failure, -2 when the time is up. */
 static long lane_read(kqvm_link_lane_t* ln, void* buf, size_t cap, uint64_t deadline_ns, const int* stop) {
-    int idle = 0;
     for (;;) {
         if (stop != NULL && *stop) return 0;
         int ready = 1;
@@ -295,15 +292,10 @@ static long lane_read(kqvm_link_lane_t* ln, void* buf, size_t cap, uint64_t dead
                 if ((int64_t)left_ms < slice) slice = (int64_t)left_ms;
             }
             ready = pal_socket_wait(ln->conn.fd, 0, slice);
-            if (ready < 0) LTR("fd %llu wait failed", (unsigned long long)ln->conn.fd);
             if (ready < 0) return -1;
         }
-        if (ready == 0) {
-            if (++idle % 25 == 0) LTR("fd %llu idle %d slices", (unsigned long long)ln->conn.fd, idle);
-            continue;
-        }
+        if (ready == 0) continue;
         long n = lane_read_once(ln, buf, cap);
-        LTR("fd %llu read %ld", (unsigned long long)ln->conn.fd, n);
         if (n != -2) return n;   /* -2: a TLS record not whole yet */
     }
 }
@@ -399,7 +391,6 @@ static void link_lose(kqvm_link_t* l, int status, const char* reason) {
         return;
     }
     l->open = 0;
-    LTR("link %llu lost: %d %s", (unsigned long long)l->handle, status, reason);
     count_one(&g_counts.lost);   /* before anyone is told */
     pal_cond_broadcast(l->out_cond);
     l->status = status;
@@ -779,7 +770,6 @@ static void link_writer(void* raw) {
         }
     }
     pal_mutex_unlock(l->mutex);
-    LTR("link %llu writer ends", (unsigned long long)l->handle);
     link_thread_end(l);
 }
 
@@ -858,7 +848,6 @@ static void link_reader(void* raw) {
             snprintf(why, sizeof why, "closed by this node");
         }
     }
-    LTR("link %llu reader %d ends: ok %d", (unsigned long long)l->handle, lane, ok);
     if (ok != 1) link_lose(l, status, why);
     link_thread_end(l);
 }
@@ -1421,7 +1410,6 @@ void kqvm_link_close(uint64_t link) {
         (void)pal_cond_timedwait(g_links_cond, g_links_mutex, deadline);
     }
     pal_mutex_unlock(g_links_mutex);
-    LTR("link %llu close: waited", (unsigned long long)l->handle);
     link_lose(l, KQVM_LINK_CLOSED, "closed by this node");
 }
 
@@ -1454,7 +1442,6 @@ void kqvm_link_shutdown(void) {
         int running = 0;
         for (size_t i = 0; i < g_link_count; i++) running += g_links[i]->threads;
         if (running == 0) break;
-        LTR("shutdown: %d threads running", running);
         pal_cond_wait(g_links_cond, g_links_mutex);
     }
     pal_mutex_unlock(g_links_mutex);
