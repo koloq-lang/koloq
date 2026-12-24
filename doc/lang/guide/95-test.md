@@ -31,19 +31,22 @@ the one expected) or `assert_ne` shows the values and their type when the type h
 text — a number, a `bool`, a `char`, a `string`, an enum by its number — a string or a
 `char` quoted as a literal, its invisible characters escaped (`\n`, `\r`, `\t`, `\0`,
 `\xHH` for another control character, `\u0xHHHH` for a no-break space, a zero-width or
-direction mark, a byte-order mark); for another type, its name alone:
+direction mark, a byte-order mark); for another type, its name alone (a class as
+`type Point`, a struct as `struct Pair`). A value longer than 200 characters is cut, its
+length after it (`"abab…"… (300 characters)`):
 
 ```text
 assert_eq failed: got 5, expected 4 (int32)
 assert_eq failed: got "a b", expected "a\tb\n" (string)
 assert_eq failed: got 1, expected 0 (enum Size)
 assert_eq failed: values of type Point are not equal
+assert_eq failed: values of struct Pair are not equal
 assert_ne failed: both values are 4 (int32)
 assert_ne failed: both values of type Point are equal
 ```
 
-`koloq test` shows every `[FAIL]` and `[ERROR]` line of a red test program, and its summary,
-however long its output (koloq specification, 6.13 rule 11).
+`koloq test` shows the `[FAIL]` and `[ERROR]` lines of a red test program (the first 20, then
+`… and <n> more`), and its summary, however long its output (koloq specification, 6.13 rule 11).
 
 `assert_throws` / `assert_throws_t` take a `fn()` **value**: pass a named
 top-level function by reference, or a zero-parameter lambda whose body is a call
