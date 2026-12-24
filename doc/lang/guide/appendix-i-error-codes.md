@@ -34,7 +34,7 @@ Contents:
 - [I.8 Classes (KQC-E270–E277)](#i8-classes-kqc-e270e277)
 - [I.9 Loops, exceptions and patterns (KQC-E280–E291)](#i9-loops-exceptions-and-patterns-kqc-e280e291)
 - [I.10 Actors (KQC-E293–E299)](#i10-actors-kqc-e293e299)
-- [I.11 Modules, libraries, interfaces and other rules (KQC-E301–E377)](#i11-modules-libraries-interfaces-and-other-rules-kqc-e301e377)
+- [I.11 Modules, libraries, interfaces and other rules (KQC-E301–E378)](#i11-modules-libraries-interfaces-and-other-rules-kqc-e301e378)
 - [I.12 Unsupported constructs (KQC-E900)](#i12-unsupported-constructs-kqc-e900)
 - [I.13 Warnings (KQC-W001–W100)](#i13-warnings-kqc-w001w100)
 
@@ -2852,7 +2852,7 @@ The other messages come from `t.cancelAllTimers()` written outside the actor, an
 
 ---
 
-## I.11 Modules, libraries, interfaces and other rules (KQC-E301–E377)
+## I.11 Modules, libraries, interfaces and other rules (KQC-E301–E378)
 
 | Code | Meaning |
 |---|---|
@@ -2931,6 +2931,7 @@ The other messages come from `t.cancelAllTimers()` written outside the actor, an
 | [KQC-E375](#kqc-e375--the-type-of-a-lambdas-parameter-is-known-from-nowhere) | The type of a lambda's parameter is known from nowhere |
 | [KQC-E376](#kqc-e376--a-use-a-compilation-policy-refuses) | A use a compilation policy refuses |
 | [KQC-E377](#kqc-e377--a-compilation-policy-that-is-not-valid) | A compilation policy that is not valid |
+| [KQC-E378](#kqc-e378--a-field-of-a-var-copy-assigned-and-never-read) | A field of a `var` copy assigned and never read |
 
 ### KQC-E301 — Library not found
 
@@ -5286,6 +5287,36 @@ acme.policy.toml:6: error[KQC-E377]: unknown effect "forbid" (allow, deny, host,
 ```
 
 **Fix.** Correct the file at the line given.
+
+### KQC-E378 — A field of a `var` copy assigned and never read
+
+A `var` parameter of a struct or of a tuple is the function's own copy (spec 7.2 rules 2
+and 7): a field assigned through it changes the copy, not what the caller holds. A
+function that assigns a field of such a parameter and never reads the parameter loses what
+it wrote.
+
+**Messages**
+- `A field of the var parameter 'NAME' is assigned, and 'NAME' is never read: a struct is copied, the caller's is not changed; return the struct and let the caller assign it, or make 'TYPE' a class`
+- `An element of the var parameter 'NAME' is assigned, and 'NAME' is never read: a tuple is copied, the caller's is not changed; return the tuple and let the caller assign it`
+
+**Example**
+```koloq no-check
+program example
+
+struct Status { ok : int32, fail : int32 }
+
+fn add_status(var total : struct Status, ok : bool) {
+    if ok { total.ok += 1 } else { total.fail += 1 }
+}
+```
+```text
+example.kq:6:13: error[KQC-E378]: A field of the var parameter 'total' is assigned, and 'total' is never read: a struct is copied, the caller's is not changed; return the struct and let the caller assign it, or make 'Status' a class
+```
+
+**Fix.** Return the struct and let the caller assign it
+(`fn add_status(total : struct Status, ok : bool) -> struct Status`, then
+`total = add_status(total, true)`), or declare `Status` as a class: an instance is shared by
+the function and its caller.
 
 ## I.12 Unsupported constructs (KQC-E900)
 

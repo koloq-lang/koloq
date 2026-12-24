@@ -121,7 +121,9 @@ fn unit_segment() -> struct Segment {
 A parameter of a struct type is written like a variable of it: `p : struct Person`, or the
 `typedef`'s name. A struct is a value: the function gets a copy, and what it changes in it
 does not reach the caller. To change a struct, return the new one
-([30.2](30-argument-mutability.md#302-mutable-arguments-with-var)).
+([30.2](30-argument-mutability.md#302-mutable-arguments-with-var)). A function that
+assigns a field of a `var` struct parameter and never reads the parameter is refused
+(`KQC-E378`): what it wrote would be lost with the copy.
 
 ```koloq
 fn greeting(p : struct Person) -> string {

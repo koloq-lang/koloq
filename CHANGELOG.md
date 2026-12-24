@@ -9,6 +9,11 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A function that assigns a field of a `var` struct parameter and never reads it is refused**
+  (`KQC-E378`): the parameter is the function's own copy, so `fn add_status(var total : struct
+  Status, …) { total.ok += 1 }` changed nothing for its caller, without a word. The message says
+  what to write: return the struct and let the caller assign it, or make the type a class (spec
+  7.2 rule 7). A tuple parameter is checked the same way.
 - **`koloq add bus-actor <Class> --name <name> --kind <kind>` publishes an actor class on the
   bus without an editor**: it writes the `[[bus.actor]]` element in `koloq.toml` and, for an
   anchored "on-demand" or "actor-pool", a factory of the right signature in the file of the
