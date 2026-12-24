@@ -182,7 +182,9 @@ a dependency's options (`--version`, `--git`, `--tag`, `--rev`, `--branch`, `--s
 5. The manifest with the element is checked **as `koloq build` checks it** (2.19 rules 4, 5
    and 8), against the code read and the factory to be written: an error the current manifest
    does not have refuses the command, with the build's message and code, and nothing is
-   written. An error already there does not stop it, whatever line it is now told at.
+   written. An error already there does not stop it, whatever line it is now told at; but errors are
+   counted: one more of the same code and message (a third `[[bus.actor]]` named `a` when two already
+   are) is a new error, and refuses the command.
 6. The factory is written first, then `koloq.toml`, edited as text; when `koloq.toml` cannot be
    written, the factory's file is given back its text, and the command fails. The element goes
    after the last `[[bus.actor]]` and its sub-tables (`[bus.actor.expose]`,
