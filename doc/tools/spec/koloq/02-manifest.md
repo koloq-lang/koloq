@@ -69,7 +69,8 @@ hint to declare `source-dir = "."`.
    - `{ git = "<url>", tag | rev | branch = "<value>" [, subdir = "<dir>"] }`: a git
      repository, at a tag, a commit or a branch — exactly one of the three; `subdir`
      names the package's directory in a repository holding several (5.3);
-   - `{ path = "<dir>" }`: a directory, relative to the package that declares it;
+   - `{ path = "<dir>" }`: a directory, relative to the package that declares it; in a
+     package taken by git, a directory of its repository at its commit (5.3 rule 5);
    - `{ kqp = "<url> | <file>", checksum = "sha256:<hex>" }`: a built package (9.5
      rule 1), by an `https://` or `ssh://` URL (5.7 rule 10) or a file relative to the package
      that declares it;

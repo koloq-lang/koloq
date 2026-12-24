@@ -607,6 +607,13 @@ A package that lives in a sub-directory of its repository (a monorepo) adds
 `libs/foo/v1.2.0` (as Go does), which is what `koloq release` creates there; a plain
 `v1.2.0` is accepted too.
 
+Such a package may depend on another package of its repository by `path`
+(`metrics = { path = "../compat/metrics" }`): koloq takes it from the same repository, at
+the same commit, and records it in `koloq.lock` by that commit
+(`git+<url>?rev=<commit>&subdir=compat/metrics&by=path`), with the version of its own
+`koloq.toml`. A path that leaves the repository is refused: depend on that package by git
+or from an index.
+
 ### The global store
 
 Everything fetched or compiled for dependencies lives in one store per machine,

@@ -9,6 +9,14 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A path of a package taken by git is found in its repository**: a git package with `subdir`
+  whose `koloq.toml` declares `metrics = { path = "../compat/metrics" }` now builds, where koloq
+  looked for `metrics` beside the package's copy in the store and failed with "path dependency not
+  found". The path is taken in the package's repository, at its commit, and the lock records it as
+  `git+<url>?rev=<commit>&subdir=compat/metrics&by=path`, with the version of its own manifest and
+  its own checksum; a path inside the package's own `subdir` is recorded so too, where the lock
+  named a directory of the store. A path that is absolute, leaves the repository or goes through
+  a symbolic link is refused, status 1. Spec koloq 5.3 rule 5.
 - **A node that ends while one of its links is being lost ends with its own code**: the links are
   closed and their threads ended before the actors, their registry and their schedulers are given
   back, where they were closed last. A loss or a frame read in between was told to an actor of a
