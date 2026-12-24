@@ -175,7 +175,7 @@ comments (see [Appendix F](appendix-f-koloq-doc.md)).
 91. [`lang.gc`](91-lang.gc.md)
 92. [`lang.reflect`](92-lang.reflect.md)
 93. [`lang.rtti`](93-lang.rtti.md)
-   — see also Part XXII: [`lang.vm`](144-lang.vm.md) (the VM's metrics: heaps, collections, actors, mailboxes)
+   — see also Part XXII: [`lang.vm`](144-lang.vm.md) (the VM's metrics: heaps, collections, actors, mailboxes; the program's package and its names on the bus)
 
 ### Part XXI — Standard Library: Developer Tooling
 94. [`template`](94-template.md)
@@ -230,7 +230,7 @@ renumbered into their thematic Parts above.
 140. [`kqp`](140-kqp.md) — a built package (`.kqp`) read from a program: its name and version, who signed it, the C libraries it needs (Tooling)
 141. [`net.link`](141-net.link.md) — the links of a node of a cluster: two connections given to the virtual machine, which holds them; only in `kqvm --host --node` (Networking)
 143. [`display`](143-display.md) — rich output (HTML, Markdown, images) rendered by a host such as a Jupyter notebook, plain text elsewhere (I/O)
-144. [`lang.vm`](144-lang.vm.md) — the VM's metrics read by the program, whole or the calling actor's share: heaps, collections and their pauses, actors, mailboxes (Concurrency)
+144. [`lang.vm`](144-lang.vm.md) — the VM's metrics read by the program, whole or the calling actor's share: heaps, collections and their pauses, actors, mailboxes; the program's package and its names on the bus (Concurrency)
 145. [`metrics`](145-metrics.md) — counters, gauges and histograms in the Prometheus text format, shared by every actor; the liveness and readiness probes, served over HTTP (`metrics.health`) (Tooling)
 
 ### Appendices
