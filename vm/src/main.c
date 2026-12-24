@@ -140,7 +140,8 @@ static void kqvm_modules_init(void) {
 }
 
 static void kqvm_modules_destroy(void) {
-    /* the links first: their readers and TLS sessions, before the tables they came from */
+    /* the links first: their readers and TLS sessions, before the tables they came from (a run
+     * that had actors shut them down already, before its registry went) */
     kqvm_link_shutdown();
 #if KQVM_ENABLE_UNICODE && KQVM_ENABLE_UNICODE_NAMES
     /* No matching _init: the character-name file is opened on FIRST USE, never
@@ -860,6 +861,7 @@ static int kqvm_run(int argc, char** argv) {
     if (!timers_up) {
         fprintf(stderr, "kqvm: error[KQVM-E307]: failed to start the actor timer manager\n");
         kqvm_frozen_helper_stop(&frozen_region);    /* its requests post to the actors: before their scheduler goes */
+        kqvm_signal_manager_stop();                    /* its thread posts a signal to its actor: ended before the scheduler goes */
         kqvm_scheduler_shutdown(&sched);
         kqvm_scheduler_destroy(&sched);
         kqvm_signal_manager_destroy();
@@ -882,6 +884,7 @@ static int kqvm_run(int argc, char** argv) {
         fprintf(stderr, "kqvm: error[KQVM-E307]: failed to start the actor restart scheduler\n");
         kqvm_timer_manager_shutdown(&timers);
         kqvm_frozen_helper_stop(&frozen_region);    /* its requests post to the actors: before their scheduler goes */
+        kqvm_signal_manager_stop();                    /* its thread posts a signal to its actor: ended before the scheduler goes */
         kqvm_scheduler_shutdown(&sched);
         kqvm_scheduler_destroy(&sched);
         kqvm_signal_manager_destroy();
@@ -1025,9 +1028,11 @@ static int kqvm_run(int argc, char** argv) {
         kqvm_vm_free(&vm);
     }
     kqvm_remote_stop();                            /* the membership tells watchers: before the scheduler goes */
+    kqvm_link_shutdown();                          /* a link's threads tell its actor of a loss and post the frames read: ended before the scheduler and the registry go */
     kqvm_timer_manager_shutdown(&timers);          /* both stop and join their thread before the scheduler goes */
     kqvm_restart_scheduler_shutdown(&restarts);
     kqvm_frozen_helper_stop(&frozen_region);    /* its requests post to the actors: before their scheduler goes */
+    kqvm_signal_manager_stop();                    /* its thread posts a signal to its actor: ended before the scheduler goes */
     kqvm_scheduler_shutdown(&sched);
     kqvm_scheduler_destroy(&sched);
     kqvm_signal_manager_destroy();

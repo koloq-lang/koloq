@@ -15,6 +15,12 @@ What the next published build brings, gathered here until it is cut.
   class; it first checks the result as `koloq build` does, against the package's code read from
   its sources, and refuses what the build would refuse, with its KAM-E codes (spec `koloq`
   6.3.1).
+- **A node that ends while one of its links is being lost ends with its own code**: the links are
+  closed and their threads ended before the actors, their registry and their schedulers are given
+  back, where they were closed last. A loss or a frame read in between was told to an actor of a
+  registry already given back, and the process died by a segmentation fault after `main` had
+  returned. Once the links are shut down none opens any more: `net.link.adopt` is refused, "the
+  process is ending".
 - **The sender of a message from another node is a reference to it** when the actor that sent it
   is bound to an identity: `self.sender()` gives the reference `net.link.remote` would give for its
   identity and epoch, where it was `nil`, so that the receiver can answer it; its hooks and
@@ -60,7 +66,11 @@ What the next published build brings, gathered here until it is cut.
   it are compiled again instead of being reused and refused by the linker
   (`KQL-E004: ... was compiled against another API`). What earlier builds put in the build
   cache is compiled again once. `koloq gc` removes the flavours built against dependencies no
-  lock has any more, once every project's ref was written by this build.
+  lock has any more, once every project's ref was written by this build. It also removes the
+  flavours of a toolchain or standard library no known project builds with any more (each
+  build names its toolchain in its project's ref, which keeps every toolchain that built the
+  project in the last 30 days, and the one on `PATH` counts too); every profile already built
+  stays.
 - **The call context crosses nodes**: a call to an actor of another node carries the values of
   `lang.actor.context_set` its sender's handling runs under, which the handling there reads with
   `context_get` and carries on in its own calls, and whether that handling was cancelled; a

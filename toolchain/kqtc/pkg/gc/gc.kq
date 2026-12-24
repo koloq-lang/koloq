@@ -3,13 +3,17 @@
 /#
 `koloq gc`: the entries of `store/`, `build/` and `kqp/` no known
 project's lock uses any more, the build flavours compiled against dependencies no lock
-has, the clones of `git/` and `index/` no live ref names, and koloq-lsp's API views
-(`tmp/kqlsp-api/`, a cache).
+has, those of a toolchain no known project builds with any more, the clones of `git/` and
+`index/` no live ref names, and koloq-lsp's API views (`tmp/kqlsp-api/`, a cache).
 
 A project is known by the ref `Store.record_ref` wrote for it; a ref whose lock no longer
 exists is stale -- it keeps nothing alive, and is removed by a real run. While a live ref
 is in the old format (no `@git`/`@index` lines), every clone is kept; while one does not
-name its flavours (no `@deps-keys` line), every flavour is kept.
+name its flavours (no `@deps-keys` line), every state of the dependencies is kept. The
+flavours of every toolchain a live ref names (`@toolchain`) stay, and those of the one on
+`PATH`, under every profile already built; while a live ref names none, every toolchain's
+stay. A ref forgets a toolchain that built nothing for `REF_TOOLCHAIN_DAYS` days, but the
+one on `PATH`.
 @since 1.0
 #/
 module kqtc.pkg.gc
@@ -18,6 +22,7 @@ import root
 import kqtc.names
 import stdext
 import fs
+import time
 import io.file
 import semver
 import kqtc.pkg.errors
@@ -37,7 +42,7 @@ export class GcResult {
     var stale_refs : array<string>
     /# The `store/<name>/<version-hash>` entries no lock uses. #/
     var removed_sources : array<string>
-    /# The `build/<name>/<version-hash>` entries no lock uses, and the flavours of a used one built against dependencies no lock has any more. #/
+    /# The `build/<name>/<version-hash>` entries no lock uses, and the flavours of a used one built against dependencies no lock has any more or by a toolchain no live ref names (nor the one on `PATH`). #/
     var removed_build_artifacts : array<string>
     /# The `kqp/<name>/<version-hash>` built packages no lock names (their archive beside them). #/
     var removed_nxps : array<string>
@@ -45,6 +50,8 @@ export class GcResult {
     var removed_clones : array<string>
     /# The `tmp/kqlsp-api/<hash>` API views of koloq-lsp. #/
     var removed_views : array<string>
+    /# The toolchains a ref forgets, unused for `REF_TOOLCHAIN_DAYS` days: `<ref>\t<toolchain>` each. #/
+    var forgotten_toolchains : array<string>
 
     /# An empty result. #/
     fn init() var {
@@ -55,6 +62,7 @@ export class GcResult {
         self.removed_nxps = []
         self.removed_clones = []
         self.removed_views = []
+        self.forgotten_toolchains = []
     }
 }
 
@@ -68,6 +76,10 @@ class _Ref {
     // Whether it names its packages' flavours (`REF_DEPS_MARKER`), and those lines.
     var flavours_known : bool
     var flavours : array<string>
+    // The toolchains that built its project (`REF_TOOLCHAIN_PREFIX`): `<build key>[-std<s>]`,
+    // and the day each last did.
+    var toolchains : array<string>
+    var toolchain_days : array<string>
 
     fn init() var {
         self.lockfile_path = ""
@@ -77,6 +89,8 @@ class _Ref {
         self.clones = []
         self.flavours_known = false
         self.flavours = []
+        self.toolchains = []
+        self.toolchain_days = []
     }
 }
 
@@ -98,6 +112,12 @@ fn _read_ref(ref_path : string, store : kqtc.pkg.store.Store) -> _Ref {
         }
         if line == kqtc.pkg.store.REF_DEPS_MARKER {
             r.flavours_known = true
+            continue
+        }
+        if line.starts_with(kqtc.pkg.store.REF_TOOLCHAIN_PREFIX) {
+            var t : array<string> = kqtc.pkg.store.ref_toolchain(line)
+            r.toolchains.append(t[0])
+            r.toolchain_days.append(t[1])
             continue
         }
         if line.starts_with(kqtc.pkg.store.REF_DEPS_PREFIX) {
@@ -185,12 +205,31 @@ fn _flavour_deps(flavour : string) -> string {
 }
 
 /#
-The flavours of the live `<name>/<version-hash>` directories under `root` that no live ref
-names: built against dependencies no lock has any more.
+The flavour `flavour` (`<profile>-<toolchain>[-std<s>][-d<d>]`) was built by one of
+`toolchains` (`<build key>[-std<s>]` each, `kqtc.pkg.store.toolchain_part`), under any profile.
 #/
-fn _stale_flavours(root : string, live : array<string>, live_flavours : array<string>) -> array<string> {
+fn _built_by(flavour : string, toolchains : array<string>) -> bool {
+    var base : string = flavour
+    if _flavour_deps(flavour).len() > 0 {
+        base = flavour.substring(0, flavour.len() - 18)
+    }
+    for var t in toolchains {
+        val suffix : string = "-" + t
+        if base.len() > suffix.len() and base.ends_with(suffix) {
+            return true
+        }
+    }
+    return false
+}
+
+/#
+The flavours of the live `<name>/<version-hash>` directories under `root` that no live ref
+names (built against dependencies no lock has any more; checked when `by_deps`), or that
+none of `toolchains` built (checked when `by_toolchain`).
+#/
+fn _stale_flavours(root : string, live : array<string>, by_deps : bool, live_flavours : array<string>, by_toolchain : bool, toolchains : array<string>) -> array<string> {
     var out : array<string> = []
-    if not fs.is_dir(root) {
+    if not fs.is_dir(root) or not (by_deps or by_toolchain) {
         return out
     }
     for var name in _names(root) {
@@ -205,7 +244,10 @@ fn _stale_flavours(root : string, live : array<string>, live_flavours : array<st
             }
             for var flavour in _names(leaf) {
                 var dir : string = kqtc.pkg.util.join(leaf, flavour)
-                if fs.is_dir(dir) and not live_flavours.contains(leaf + "\x01" + _flavour_deps(flavour)) {
+                if not fs.is_dir(dir) {
+                    continue
+                }
+                if (by_deps and not live_flavours.contains(leaf + "\x01" + _flavour_deps(flavour))) or (by_toolchain and not _built_by(flavour, toolchains)) {
                     out.append(dir)
                 }
             }
@@ -240,13 +282,18 @@ fn _walk_clones(dir : string, git : bool, live : array<string>, var out : array<
 /#
 Computes the collection -- and performs it if `apply`. A dry run names exactly what an
 applied one removes.
-@param store  The store.
-@param apply  Remove what is found.
-@returns      What was found.
+@param store      The store.
+@param apply      Remove what is found.
+@param toolchain  The toolchain on `PATH`: its build key and its standard library's
+                  identity (`ToolchainIdentity.build_key`, `stdlib`), `[]` when none is
+                  found. Its flavours stay with those of every toolchain a live ref names.
+@param now_ns     Today, as epoch nanoseconds, 0 for now: a ref forgets a toolchain that
+                  built nothing for `REF_TOOLCHAIN_DAYS` days before it.
+@returns          What was found.
 @throws SemVerException, StoreException  If a ref holds a version or a checksum that does
                                          not parse.
 #/
-export fn collect_garbage(store : kqtc.pkg.store.Store, apply : bool) -> GcResult {
+export fn collect_garbage(store : kqtc.pkg.store.Store, apply : bool, toolchain : array<string, 0> = [], now_ns : int64 = 0) -> GcResult {
     var result : GcResult = GcResult()
     var live : array<string> = []
     var live_clones : array<string> = []
@@ -254,6 +301,17 @@ export fn collect_garbage(store : kqtc.pkg.store.Store, apply : bool) -> GcResul
     // The flavours the live refs name; while one is in an older format, every flavour is kept.
     var live_flavours : array<string> = []
     var flavours_known : bool = true
+    // The toolchains whose flavours stay: the live refs' and the one on PATH. While a live
+    // ref names none (written before refs named it), every toolchain's flavours stay.
+    var live_toolchains : array<string> = []
+    var toolchains_known : bool = true
+    var path_toolchain : string = ""
+    if toolchain.len() == 2 and toolchain[0].len() > 0 {
+        path_toolchain = kqtc.pkg.store.toolchain_part(toolchain)
+        live_toolchains.append(path_toolchain)
+    }
+    var now : int64 = now_ns != 0 ? now_ns : time.now().epoch_nanos
+    val oldest : string = kqtc.pkg.store.ref_day(now - cast<int64>(kqtc.pkg.store.REF_TOOLCHAIN_DAYS) * 86400 * 1000000000)
     var refs_dir : string = store.refs_dir()
     if fs.is_dir(refs_dir) {
         for var entry in _names(refs_dir) {
@@ -276,6 +334,23 @@ export fn collect_garbage(store : kqtc.pkg.store.Store, apply : bool) -> GcResul
             }
             if not r.flavours_known {
                 flavours_known = false
+            }
+            if r.toolchains.len() == 0 {
+                toolchains_known = false
+            }
+            var k : int32 = 0
+            while k < r.toolchains.len() {
+                val t : string = r.toolchains[k]
+                val day : string = r.toolchain_days[k]
+                k = k + 1
+                // A day before the oldest kept (`yyyy-mm-dd` sorts as the days): forgotten.
+                if day.len() > 0 and day < oldest and t != path_toolchain {
+                    result.forgotten_toolchains.append(ref_path + "\t" + t)
+                    continue
+                }
+                if not live_toolchains.contains(t) {
+                    live_toolchains.append(t)
+                }
             }
             for var line in r.flavours {
                 var fields : array<string> = line.split(" ")
@@ -319,12 +394,10 @@ export fn collect_garbage(store : kqtc.pkg.store.Store, apply : bool) -> GcResul
     }
     result.removed_sources = _prune(store.store_dir(), live)
     result.removed_build_artifacts = _prune(store.build_dir(), live)
-    if flavours_known {
-        for var p in _stale_flavours(store.build_dir(), live, live_flavours) {
-            result.removed_build_artifacts.append(p)
-        }
-        result.removed_build_artifacts = kqtc.pkg.util.sorted_strings(result.removed_build_artifacts)
+    for var p in _stale_flavours(store.build_dir(), live, flavours_known, live_flavours, toolchains_known and live_toolchains.len() > 0, live_toolchains) {
+        result.removed_build_artifacts.append(p)
     }
+    result.removed_build_artifacts = kqtc.pkg.util.sorted_strings(result.removed_build_artifacts)
     result.removed_nxps = _prune(store.kqp_dir(), live)
     // An archive whose unpacked content is gone (an interrupted unpacking) goes too.
     if fs.is_dir(store.kqp_dir()) {
@@ -359,6 +432,7 @@ export fn collect_garbage(store : kqtc.pkg.store.Store, apply : bool) -> GcResul
         result.removed_clones = kqtc.pkg.util.sorted_strings(clones)
     }
     if apply {
+        _forget_toolchains(result.forgotten_toolchains)
         var all : array<string> = []
         for var p in result.removed_sources {
             all.append(p)
@@ -387,6 +461,30 @@ export fn collect_garbage(store : kqtc.pkg.store.Store, apply : bool) -> GcResul
         }
     }
     return result
+}
+
+/# The `@toolchain` lines of `forgotten` (`<ref>\t<toolchain>` each) removed from their refs. #/
+fn _forget_toolchains(forgotten : array<string>) {
+    var refs : array<string> = []
+    for var f in forgotten {
+        val ref_path : string = f.substring(0, f.find("\t"))
+        if not refs.contains(ref_path) {
+            refs.append(ref_path)
+        }
+    }
+    for var ref_path in refs {
+        var kept : array<string> = []
+        try {
+            for var line in io.file.read_file(ref_path).replace("\r\n", "\n").split("\n") {
+                if not (line.starts_with(kqtc.pkg.store.REF_TOOLCHAIN_PREFIX) and forgotten.contains(ref_path + "\t" + kqtc.pkg.store.ref_toolchain(line)[0])) {
+                    kept.append(line)
+                }
+            }
+            fs.write_text_atomic(ref_path, kept.join("\n"))
+        } catch (e : fs.FsException) {
+            // ignored: a ref that cannot be written keeps its toolchains
+        }
+    }
 }
 
 /# The tree at `p` removed, errors ignored. #/
