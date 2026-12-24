@@ -277,11 +277,18 @@ static long lane_read_once(kqvm_link_lane_t* ln, void* buf, size_t cap) {
     return pal_socket_recv(ln->conn.fd, buf, cap);
 }
 
-/* Some bytes of the lane, waiting `deadline_ns` at most (0: no limit, until `*stop`). A count, 0
- * at the end of the stream, -1 on a failure, -2 when the time is up. */
-static long lane_read(kqvm_link_lane_t* ln, void* buf, size_t cap, uint64_t deadline_ns, const int* stop) {
+/* Some bytes of the lane, waiting `deadline_ns` at most (0: no limit), or until the link `l` is
+ * lost (NULL during the handshake). A count, 0 at the end of the stream or once `l` is lost, -1 on a
+ * failure, -2 when the time is up. The loss is looked at between two waits: on Windows, a socket
+ * shut here (link_lose) does not wake a WSAPoll, and a reader would wait for its peer forever. */
+static long lane_read(kqvm_link_lane_t* ln, void* buf, size_t cap, uint64_t deadline_ns, kqvm_link_t* l) {
     for (;;) {
-        if (stop != NULL && *stop) return 0;
+        if (l != NULL) {
+            pal_mutex_lock(l->mutex);
+            int open = l->open;
+            pal_mutex_unlock(l->mutex);
+            if (!open) return 0;
+        }
         int ready = 1;
         if (ln->conn.tls == NULL || g_tls_ops->pending(ln->conn.tls) == 0) {
             int64_t slice = KQVM_LINK_WAIT_SLICE_MS;
@@ -799,7 +806,7 @@ static void link_reader(void* raw) {
             uint64_t beat_at = written_ns + (uint64_t)beat_ms * 1000000u;
             if (beat_ms != 0 && (deadline_ns == 0 || beat_at < deadline_ns)) deadline_ns = beat_at;
         }
-        long n = lane_read(ln, chunk, sizeof chunk, deadline_ns, NULL);
+        long n = lane_read(ln, chunk, sizeof chunk, deadline_ns, l);
         pal_mutex_lock(l->mutex);
         int open = l->open;
         pal_mutex_unlock(l->mutex);
