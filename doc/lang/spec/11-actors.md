@@ -440,8 +440,13 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    `self.scheduleOnce(name, delayMs)` a single one; `cancelTimer(name)`,
    `cancelAllTimers()` and `hasTimer(name)` manage them. The name is a string literal.
    A firing calls `onTimer(name)`, as a message. A timer armed in `onStop()` is ignored.
-   An armed periodic timer keeps the program alive. *(tested by `core/actor_timers`,
-   `core/actor_timers_errors`, `vmlang/264_onstop_timer_ignored`)*
+   An armed periodic timer keeps the program alive. A periodic timer keeps the grid it was
+   armed on, and has at most one firing in the mailbox: while one waits there, the periods
+   that come due add none, so the periods an actor slower than its period misses fire once,
+   and a message waits behind that one firing at most. A timer never fires before its
+   deadline; how soon after it is the system's (its wake-ups). *(tested by `core/actor_timers`,
+   `core/actor_timers_errors`, `vmlang/264_onstop_timer_ignored`,
+   `vmlang/403_timers_periodic_late_once_queued`)*
 5a. **Delays and instants.** A delay is an `int64` of milliseconds: `intervalMs`,
    `initialDelay` and `delayMs` reach some 292 million years, past what a deadline holds,
    where a timer saturates (it never fires); a delay of 0 or less fires as soon as the

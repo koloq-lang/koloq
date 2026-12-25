@@ -61,6 +61,12 @@ What the next published build brings, gathered here until it is cut.
   200 ms of work in the same message, then an older one, ran the first one first on a slow or
   loaded machine (under TSan); an instant already past is now in the mailbox when `scheduleAt`
   returns, and a firing waiting there never runs before one due earlier.
+- **A periodic timer slower than its actor no longer delays its messages without bound**: an
+  `onTimer` that takes longer than the period piled one firing per period into the mailbox, and
+  the actor's other messages waited behind all of them (with a period of 10 ms and an `onTimer`
+  of 15 ms, 2 s of wait after 4 s; with 1 ms and 2 ms, 4 s). A periodic timer now has at most one
+  firing waiting in the mailbox, which stands for the periods missed: a message waits behind one
+  firing at most (29 ms and 4 ms in the same runs).
 - **`kqvm-confine` on Windows keeps the grant of a directory it reads**, and
   `kqvm-confine --revoke <dir>` takes it back. A `--read` directory and `kqvm`'s are read through a
   capability of the directory's own, granted once by an ACE and kept, rather than an ACE for each

@@ -272,7 +272,14 @@ reaches the fresh instance, which arms its own again, in `onStart` or `onRestart
 
 A periodic timer keeps the grid it was armed on: when a firing comes late (a busy actor, an
 actor made again from its image), the next one is due at the first deadline of the grid after
-it, and the periods it missed fire once.
+it, and the periods it missed fire once. A periodic timer has at most one firing waiting in the
+mailbox: an `onTimer` that takes longer than the period does not pile firings up, and the
+other messages of the actor wait behind one firing at most, not behind every period missed.
+
+A timer never fires before its delay, and fires a little after it: the timer thread wakes when
+the system wakes it, some 2 ms late on macOS for a timer of 10 ms, as any thread that sleeps
+does. A test of a timer moves the bench's clock with `test.clock` rather than measuring that
+delay ([95](95-test.md)).
 
 A timer is named by a string literal: the name is part of the operation, not a value
 computed when the program runs.
