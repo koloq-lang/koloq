@@ -451,7 +451,9 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    already past fires at once; timers due together fire in the order of their instants,
    whatever order they were armed in and however long the actor takes between the two
    armings: an instant already past is in the mailbox when `scheduleAt` returns, and a
-   firing waiting there never runs before one due earlier. Its name is a string literal too. The instant of a text
+   firing waiting there never runs before one due earlier. An instant already past has
+   fired when `scheduleAt` returns: `cancelTimer` does not stop it, and `hasTimer` is false.
+   Its name is a string literal too. The instant of a text
    comes from `datetime.instant` (`"tomorrow 09:00 Europe/Paris"`), the next instant of a
    calendar event from `datetime.CalendarEvent.next_after`; a recurring event is armed
    again in `onTimer` (`self.scheduleAt("report", event.next_after(now))`), the VM keeps no

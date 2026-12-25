@@ -293,7 +293,9 @@ instant of an event (`"Mon..Fri 08:00"`, `"*-*-01 00:00:00"`, `"daily"`) after a
 ([77](77-datetime.md)). The instant becomes a delay when the timer is armed: a later change
 of the wall clock does not move it, and an instant already past fires at once. Instants
 already past fire in their own order, the oldest first, whatever order they were armed in,
-even when the actor works for a while between the two `scheduleAt` calls.
+even when the actor works for a while between the two `scheduleAt` calls. An instant already
+past has fired when `scheduleAt` returns: `cancelTimer` does not stop it, and `hasTimer` is
+false.
 
 A recurring event is armed again in `onTimer`, one line; the VM keeps no calendar. This
 actor reports every working day at 08:00 (it waits for the clock, so it is not run here):
