@@ -1019,7 +1019,8 @@ static void kqvm_timer_manager_notify_change(kqvm_timer_manager_t* tm) {
  * actually runs (kqvm_actor_begin_message, below) -- keeps heap
  * allocation off the timer thread, which owns no actor heap.
  */
-static void kqvm_timer_deliver_fire(kqvm_timer_manager_t* tm, uint64_t actor_id, uint32_t name_idx, uint64_t epoch) {
+static void kqvm_timer_deliver_fire(kqvm_timer_manager_t* tm, uint64_t actor_id, uint32_t name_idx, uint64_t epoch,
+                                    uint64_t due_ns) {
     kqvm_actor_registry_t* reg = tm->registry;
     kqvm_actor_t* actor = kqvm_actor_lookup(reg, actor_id);
     if (actor == NULL) {
@@ -1068,10 +1069,18 @@ static void kqvm_timer_deliver_fire(kqvm_timer_manager_t* tm, uint64_t actor_id,
         return;
     }
     /* it arrives at its deadline: an image writes that instant as its first arrival; it runs under
-     * the epoch of the instance that armed it only */
-    kqvm_actor_mailbox_post_recorded_and_schedule(kqvm_actor_dispatch_scheduler(reg, actor), actor, target, NULL, 0,
-                                                 KQVM_ACTOR_NO_SENDER, KQVM_ACTOR_MSG_CALL, 0, name_idx,
-                                                 pal_time_wall_ms(), NULL, 0, epoch, NULL, NULL);
+     * the epoch of the instance that armed it only, and after the firings due before it */
+    kqvm_scheduler_t* sched = kqvm_actor_dispatch_scheduler(reg, actor);
+    if (sched == NULL) {
+        kqvm_actor_mailbox_post_timer(actor, target, name_idx, pal_time_wall_ms(), epoch, due_ns);
+        return;
+    }
+    pal_mutex_lock(sched->mutex);
+    if (kqvm_actor_mailbox_post_timer(actor, target, name_idx, pal_time_wall_ms(), epoch, due_ns)) {
+        sched->pending++;
+        kqvm_scheduler_enqueue_locked(sched, actor);
+    }
+    pal_mutex_unlock(sched->mutex);
 }
 
 /* Timer-thread callback for an KQVM_TIMER_KIND_INTERNAL_WAIT entry (the
@@ -1142,6 +1151,7 @@ static int kqvm_timer_manager_step_locked(kqvm_timer_manager_t* tm, uint64_t now
     uint64_t fire_actor_id = top->actor_id;
     uint32_t fire_name_idx = top->name_idx;
     uint64_t fire_epoch = top->epoch;
+    uint64_t fire_due_ns = top->deadline_ns;
     uint64_t fire_correlation_id = top->correlation_id;
     void* fire_payload = top->payload;
     int track_in_flight = 0;
@@ -1187,7 +1197,7 @@ static int kqvm_timer_manager_step_locked(kqvm_timer_manager_t* tm, uint64_t now
      * comment just above).
      */
     if (fire_kind == KQVM_TIMER_KIND_USER) {
-        kqvm_timer_deliver_fire(tm, fire_actor_id, fire_name_idx, fire_epoch);
+        kqvm_timer_deliver_fire(tm, fire_actor_id, fire_name_idx, fire_epoch, fire_due_ns);
     } else if (fire_kind == KQVM_TIMER_KIND_REPLY_DEADLINE) {
         kqvm_actor_registry_expire_reply(tm->registry, fire_correlation_id);
     } else if (fire_kind == KQVM_TIMER_KIND_NATIVE_DONE) {
@@ -1361,6 +1371,44 @@ int kqvm_timer_manager_schedule_delayed(kqvm_timer_manager_t* tm, uint64_t actor
 int kqvm_timer_manager_schedule_late(kqvm_timer_manager_t* tm, uint64_t actor_id, const uint8_t* name,
                                      uint32_t name_len, uint64_t interval_ms, int periodic, uint64_t late_ms) {
     return kqvm_timer_schedule_at(tm, actor_id, name, name_len, interval_ms, periodic, 0, late_ms);
+}
+
+int kqvm_timer_manager_fire_due(kqvm_timer_manager_t* tm, uint64_t actor_id, const uint8_t* name, uint32_t name_len,
+                                uint64_t late_ms) {
+    if (kqvm_det_on()) {
+        /* the deterministic mode fires on its virtual clock, between messages */
+        return kqvm_timer_manager_schedule_late(tm, actor_id, name, name_len, 0, 0, late_ms);
+    }
+    kqvm_actor_t* armer = tm->registry != NULL ? kqvm_actor_lookup(tm->registry, actor_id) : NULL;
+    uint64_t epoch = armer != NULL ? kqvm_actor_epoch_of(armer) : 0;
+    pal_mutex_lock(tm->mutex);
+    if (tm->manual) {
+        /* the test bench's clock decides when it is due */
+        pal_mutex_unlock(tm->mutex);
+        return kqvm_timer_manager_schedule_late(tm, actor_id, name, name_len, 0, 0, late_ms);
+    }
+    if (tm->shut_down) {
+        pal_mutex_unlock(tm->mutex);
+        return 1;
+    }
+    uint32_t name_idx = kqvm_timer_intern_name(tm, name, name_len);
+    if (name_idx == 0) {
+        pal_mutex_unlock(tm->mutex);
+        return 0;
+    }
+    kqvm_timer_entry_t* existing = kqvm_timer_active_find(tm, actor_id, name_idx);
+    if (existing != NULL) {
+        existing->cancelled = 1;      /* replaced, as an arming replaces it */
+        kqvm_timer_active_remove(tm, existing);
+    }
+    uint64_t now = kqvm_clock_monotonic_ns();
+    uint64_t late_ns = late_ms > now / 1000000ULL ? now : late_ms * 1000000ULL;
+    pal_mutex_unlock(tm->mutex);
+    kqvm_timer_deliver_fire(tm, actor_id, name_idx, epoch, now - late_ns);
+    if (existing != NULL) {
+        kqvm_timer_manager_notify_change(tm);
+    }
+    return 1;
 }
 
 /* The user timers' deadlines again from the test bench's clock, the heap made again and its thread

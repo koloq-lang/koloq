@@ -637,6 +637,7 @@ static kqvm_actor_message_t* kqvm_actor_message_new(uint64_t method_id, const kq
     msg->kind = kind;
     msg->correlation_id = correlation_id;
     msg->timer_name_idx = timer_name_idx;
+    msg->timer_due_ns = 0;
     msg->is_lifecycle = is_lifecycle;
     msg->counted = 0;
     msg->admit_token = 0;
@@ -823,6 +824,42 @@ int kqvm_actor_mailbox_post_recorded(kqvm_actor_t* actor, uint64_t method_id, co
     msg->bound_epoch = bound_epoch;
     pal_mutex_lock(actor->mailbox_mutex);
     kqvm_actor_mailbox_append_locked(actor, msg);
+    pal_mutex_unlock(actor->mailbox_mutex);
+    return 1;
+}
+
+int kqvm_actor_mailbox_post_timer(kqvm_actor_t* actor, uint64_t method_id, uint32_t timer_name_idx,
+                                  uint64_t first_arrival_ms, uint64_t bound_epoch, uint64_t due_ns) {
+    kqvm_actor_message_t* msg = kqvm_actor_message_new(method_id, NULL, 0, KQVM_ACTOR_NO_SENDER, KQVM_ACTOR_MSG_CALL, 0,
+                                                     timer_name_idx, 0);
+    if (msg == NULL) {
+        return 0;
+    }
+    msg->first_arrival_ms = first_arrival_ms;
+    msg->bound_epoch = bound_epoch;
+    msg->timer_due_ns = due_ns;
+    pal_mutex_lock(actor->mailbox_mutex);
+    kqvm_actor_message_t* tail = actor->mailbox_tail;
+    if (tail == NULL || tail->timer_due_ns <= due_ns) {
+        kqvm_actor_mailbox_append_locked(actor, msg);
+    } else {
+        /* after the last message that is not a firing due later: only the firings at the end
+         * move behind it (any other message has no deadline, 0) */
+        kqvm_actor_message_t* after = NULL;
+        for (kqvm_actor_message_t* m = actor->mailbox_head; m != NULL; m = m->next) {
+            if (m->timer_due_ns <= due_ns) {
+                after = m;
+            }
+        }
+        if (after == NULL) {
+            msg->next = actor->mailbox_head;
+            actor->mailbox_head = msg;
+        } else {
+            msg->next = after->next;
+            after->next = msg;
+        }
+        actor->mailbox_count++;   /* a firing is never counted against the bound */
+    }
     pal_mutex_unlock(actor->mailbox_mutex);
     return 1;
 }

@@ -792,9 +792,10 @@ static int kqvm_native_actor_schedule_timer_delayed(kqvm_cpu_t* cpu) {
 /* actor_schedule_at(name: string, atMs: int64): a one-shot timer of the current actor at
  * the wall-clock instant `atMs`, milliseconds since 1970 (UTC). The instant becomes a
  * delay when the timer is armed: a later change of the wall clock does not move it. An
- * instant already past fires at once, armed that far before now: timers due together fire
- * in the order of their instants, not of their arming (an instant a few milliseconds ahead
- * when computed can be past by the time the actor arms it). */
+ * instant already past fires at once: its firing is in the mailbox when this returns, before
+ * the firings due after it (an instant a few milliseconds ahead when computed can be past by
+ * the time the actor arms it), so timers due together run in the order of their instants,
+ * whatever order they were armed in and however slowly the actor arms them. */
 static int kqvm_native_actor_schedule_at(kqvm_cpu_t* cpu) {
     size_t d0;
     size_t d1;
@@ -814,8 +815,8 @@ static int kqvm_native_actor_schedule_at(kqvm_cpu_t* cpu) {
         armed = kqvm_timer_manager_schedule(cpu->actor_registry->timers, cpu->actor_id, name_bytes, name_len,
                                             (uint64_t)at_ms - (uint64_t)now_ms, 0);
     } else {
-        armed = kqvm_timer_manager_schedule_late(cpu->actor_registry->timers, cpu->actor_id, name_bytes,
-                                                 name_len, 0, 0, (uint64_t)now_ms - (uint64_t)at_ms);
+        armed = kqvm_timer_manager_fire_due(cpu->actor_registry->timers, cpu->actor_id, name_bytes, name_len,
+                                            (uint64_t)now_ms - (uint64_t)at_ms);
     }
     if (!armed) {
         cpu->fault_opcode = KQVM_OP_CALLN;

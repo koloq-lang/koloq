@@ -79,6 +79,9 @@ typedef struct kqvm_actor_message {
     kqvm_actor_msg_kind_t kind;
     uint64_t correlation_id; /* ties a WAIT/ASYNC message to a pending future/blocking call */
     uint32_t timer_name_idx; /* string-pool index naming the timer that fired this (0 = not a timer message) */
+    /* a timer's firing: its deadline on the monotonic clock, which orders it among the firings
+     * waiting at the end of the mailbox (kqvm_actor_mailbox_post_timer); 0 for any other message */
+    uint64_t timer_due_ns;
     int is_lifecycle; /* synthetic __init_fields__/init/onStart/onStop/onRestart: onBeforeMessage/onAfterMessage skip it */
     /* counted against the mailbox's bound (`[mailbox] limit`): a message of a method that
      * entered the mailbox; a lifecycle message never is */
@@ -2085,6 +2088,14 @@ int kqvm_actor_mailbox_post_recorded(kqvm_actor_t* actor, uint64_t method_id, co
                                    uint32_t fields_len, uint64_t bound_epoch,
                                    struct kqvm_call_context* ctx, struct kqvm_cancel_token* token);
 
+/* Posts the firing of the timer `timer_name_idx` (its hook `method_id`, under `bound_epoch`, due
+ * at `due_ns` on the monotonic clock). It goes at the end of the mailbox, but before the firings
+ * already waiting there that are due later: timers due together run in the order of their
+ * deadlines, whatever order they were posted in; it never overtakes another message. Returns
+ * 0/1 like kqvm_actor_mailbox_post. */
+int kqvm_actor_mailbox_post_timer(kqvm_actor_t* actor, uint64_t method_id, uint32_t timer_name_idx,
+                                  uint64_t first_arrival_ms, uint64_t bound_epoch, uint64_t due_ns);
+
 /* kqvm_actor_mailbox_post_recorded, then `actor` scheduled, as kqvm_actor_mailbox_post_and_schedule. */
 int kqvm_actor_mailbox_post_recorded_and_schedule(struct kqvm_scheduler* sched, kqvm_actor_t* actor, uint64_t method_id,
                                                 const kqvm_val_t* args, uint32_t arg_count, uint64_t sender_id,
@@ -2471,6 +2482,14 @@ void kqvm_scheduler_release_waiting(kqvm_scheduler_t* sched, kqvm_actor_t* actor
 
 int kqvm_timer_manager_schedule_delayed(kqvm_timer_manager_t* tm, uint64_t actor_id, const uint8_t* name,
                                         uint32_t name_len, uint64_t interval_ms, int periodic, uint64_t first_ms);
+/* The one-shot user timer `name` of `actor_id`, its deadline `late_ms` milliseconds past already:
+ * fired at once, posted by the calling thread -- the arming actor's -- to that actor's mailbox
+ * before it returns, so that timers already due when armed are all in the mailbox, in the order
+ * of their deadlines, before the actor's next message. It replaces a timer of that name. Under
+ * the deterministic mode or the test bench's clock, armed as kqvm_timer_manager_schedule_late
+ * does. Returns 0 when an allocation fails. */
+int kqvm_timer_manager_fire_due(kqvm_timer_manager_t* tm, uint64_t actor_id, const uint8_t* name, uint32_t name_len,
+                                uint64_t late_ms);
 /* As kqvm_timer_manager_schedule_delayed, the deadline `late_ms` milliseconds past already: it fires at
  * once, and a periodic timer keeps the grid of that deadline (an image's timer whose deadline went
  * by while it slept, doc/format/image.md section 5). */

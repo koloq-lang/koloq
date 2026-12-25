@@ -57,7 +57,10 @@ What the next published build brings, gathered here until it is cut.
 - **`scheduleAt` instants already past fire in their own order**: two timers whose instants are
   past when armed fire the oldest first, where they fired in the order they were armed. An
   instant a few milliseconds ahead when computed, past by the time the actor arms it, no longer
-  comes before an older one.
+  comes before an older one. The order holds however slowly the actor arms them: one armed, then
+  200 ms of work in the same message, then an older one, ran the first one first on a slow or
+  loaded machine (under TSan); an instant already past is now in the mailbox when `scheduleAt`
+  returns, and a firing waiting there never runs before one due earlier.
 - **`kqvm-confine` on Windows keeps the grant of a directory it reads**, and
   `kqvm-confine --revoke <dir>` takes it back. A `--read` directory and `kqvm`'s are read through a
   capability of the directory's own, granted once by an ACE and kept, rather than an ACE for each

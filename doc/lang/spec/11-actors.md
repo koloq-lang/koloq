@@ -449,11 +449,14 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    `atMs`, milliseconds since 1970-01-01 00:00:00 UTC: the instant becomes a delay when the
    timer is armed, so a later change of the wall clock does not move it, and an instant
    already past fires at once; timers due together fire in the order of their instants,
-   whatever order they were armed in. Its name is a string literal too. The instant of a text
+   whatever order they were armed in and however long the actor takes between the two
+   armings: an instant already past is in the mailbox when `scheduleAt` returns, and a
+   firing waiting there never runs before one due earlier. Its name is a string literal too. The instant of a text
    comes from `datetime.instant` (`"tomorrow 09:00 Europe/Paris"`), the next instant of a
    calendar event from `datetime.CalendarEvent.next_after`; a recurring event is armed
    again in `onTimer` (`self.scheduleAt("report", event.next_after(now))`), the VM keeps no
-   calendar. *(tested by `vmlang/386_timers_int64_and_at`, `vmlang/401_timers_at_past_in_instant_order`)*
+   calendar. *(tested by `vmlang/386_timers_int64_and_at`, `vmlang/401_timers_at_past_in_instant_order`,
+   `vmlang/402_timers_at_past_armed_slowly`)*
 6. **Stopping from outside.** `lang.actor.stop(a)` stops the actor `a` from any code
    that holds its reference, `main` included, and returns `false` when `a` is already
    stopped or already asked to stop, else `true`. It does not wait for the running
