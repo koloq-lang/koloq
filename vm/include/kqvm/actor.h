@@ -2091,10 +2091,13 @@ int kqvm_actor_mailbox_post_recorded(kqvm_actor_t* actor, uint64_t method_id, co
 /* Posts the firing of the timer `timer_name_idx` (its hook `method_id`, under `bound_epoch`, due
  * at `due_ns` on the monotonic clock). It goes at the end of the mailbox, but before the firings
  * already waiting there that are due later: timers due together run in the order of their
- * deadlines, whatever order they were posted in; it never overtakes another message. Returns
- * 0/1 like kqvm_actor_mailbox_post. */
+ * deadlines, whatever order they were posted in; it never overtakes another message. With
+ * `once_queued`, the firing of a periodic timer, nothing is posted while a firing of that timer
+ * under that epoch still waits in the mailbox: it stands for the periods missed, so that a slow
+ * actor holds at most one and the messages behind it wait no longer than one run of the hook.
+ * Returns 1 when posted, 0 when not (out of memory, or a firing already waiting). */
 int kqvm_actor_mailbox_post_timer(kqvm_actor_t* actor, uint64_t method_id, uint32_t timer_name_idx,
-                                  uint64_t first_arrival_ms, uint64_t bound_epoch, uint64_t due_ns);
+                                  uint64_t first_arrival_ms, uint64_t bound_epoch, uint64_t due_ns, int once_queued);
 
 /* kqvm_actor_mailbox_post_recorded, then `actor` scheduled, as kqvm_actor_mailbox_post_and_schedule. */
 int kqvm_actor_mailbox_post_recorded_and_schedule(struct kqvm_scheduler* sched, kqvm_actor_t* actor, uint64_t method_id,

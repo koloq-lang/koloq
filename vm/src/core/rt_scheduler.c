@@ -1018,9 +1018,12 @@ static void kqvm_timer_manager_notify_change(kqvm_timer_manager_t* tm) {
  * lazily, on the RECEIVING actor's own heap, only once this message
  * actually runs (kqvm_actor_begin_message, below) -- keeps heap
  * allocation off the timer thread, which owns no actor heap.
+ * A `periodic` timer's firing is not posted while one of it still waits in the
+ * mailbox (kqvm_actor_mailbox_post_timer): a hook slower than its period does
+ * not pile its firings up ahead of the actor's other messages.
  */
 static void kqvm_timer_deliver_fire(kqvm_timer_manager_t* tm, uint64_t actor_id, uint32_t name_idx, uint64_t epoch,
-                                    uint64_t due_ns) {
+                                    uint64_t due_ns, int periodic) {
     kqvm_actor_registry_t* reg = tm->registry;
     kqvm_actor_t* actor = kqvm_actor_lookup(reg, actor_id);
     if (actor == NULL) {
@@ -1072,11 +1075,11 @@ static void kqvm_timer_deliver_fire(kqvm_timer_manager_t* tm, uint64_t actor_id,
      * the epoch of the instance that armed it only, and after the firings due before it */
     kqvm_scheduler_t* sched = kqvm_actor_dispatch_scheduler(reg, actor);
     if (sched == NULL) {
-        kqvm_actor_mailbox_post_timer(actor, target, name_idx, pal_time_wall_ms(), epoch, due_ns);
+        kqvm_actor_mailbox_post_timer(actor, target, name_idx, pal_time_wall_ms(), epoch, due_ns, periodic);
         return;
     }
     pal_mutex_lock(sched->mutex);
-    if (kqvm_actor_mailbox_post_timer(actor, target, name_idx, pal_time_wall_ms(), epoch, due_ns)) {
+    if (kqvm_actor_mailbox_post_timer(actor, target, name_idx, pal_time_wall_ms(), epoch, due_ns, periodic)) {
         sched->pending++;
         kqvm_scheduler_enqueue_locked(sched, actor);
     }
@@ -1152,6 +1155,7 @@ static int kqvm_timer_manager_step_locked(kqvm_timer_manager_t* tm, uint64_t now
     uint32_t fire_name_idx = top->name_idx;
     uint64_t fire_epoch = top->epoch;
     uint64_t fire_due_ns = top->deadline_ns;
+    int fire_periodic = top->periodic;
     uint64_t fire_correlation_id = top->correlation_id;
     void* fire_payload = top->payload;
     int track_in_flight = 0;
@@ -1197,7 +1201,7 @@ static int kqvm_timer_manager_step_locked(kqvm_timer_manager_t* tm, uint64_t now
      * comment just above).
      */
     if (fire_kind == KQVM_TIMER_KIND_USER) {
-        kqvm_timer_deliver_fire(tm, fire_actor_id, fire_name_idx, fire_epoch, fire_due_ns);
+        kqvm_timer_deliver_fire(tm, fire_actor_id, fire_name_idx, fire_epoch, fire_due_ns, fire_periodic);
     } else if (fire_kind == KQVM_TIMER_KIND_REPLY_DEADLINE) {
         kqvm_actor_registry_expire_reply(tm->registry, fire_correlation_id);
     } else if (fire_kind == KQVM_TIMER_KIND_NATIVE_DONE) {
@@ -1404,7 +1408,7 @@ int kqvm_timer_manager_fire_due(kqvm_timer_manager_t* tm, uint64_t actor_id, con
     uint64_t now = kqvm_clock_monotonic_ns();
     uint64_t late_ns = late_ms > now / 1000000ULL ? now : late_ms * 1000000ULL;
     pal_mutex_unlock(tm->mutex);
-    kqvm_timer_deliver_fire(tm, actor_id, name_idx, epoch, now - late_ns);
+    kqvm_timer_deliver_fire(tm, actor_id, name_idx, epoch, now - late_ns, 0);
     if (existing != NULL) {
         kqvm_timer_manager_notify_change(tm);
     }

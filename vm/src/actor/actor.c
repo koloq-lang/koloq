@@ -829,7 +829,18 @@ int kqvm_actor_mailbox_post_recorded(kqvm_actor_t* actor, uint64_t method_id, co
 }
 
 int kqvm_actor_mailbox_post_timer(kqvm_actor_t* actor, uint64_t method_id, uint32_t timer_name_idx,
-                                  uint64_t first_arrival_ms, uint64_t bound_epoch, uint64_t due_ns) {
+                                  uint64_t first_arrival_ms, uint64_t bound_epoch, uint64_t due_ns, int once_queued) {
+    if (once_queued) {
+        pal_mutex_lock(actor->mailbox_mutex);
+        int waiting = 0;
+        for (const kqvm_actor_message_t* m = actor->mailbox_head; m != NULL && !waiting; m = m->next) {
+            waiting = m->timer_name_idx == timer_name_idx && m->bound_epoch == bound_epoch;
+        }
+        pal_mutex_unlock(actor->mailbox_mutex);
+        if (waiting) {
+            return 0;   /* only the timer thread posts a periodic firing: none can arrive meanwhile */
+        }
+    }
     kqvm_actor_message_t* msg = kqvm_actor_message_new(method_id, NULL, 0, KQVM_ACTOR_NO_SENDER, KQVM_ACTOR_MSG_CALL, 0,
                                                      timer_name_idx, 0);
     if (msg == NULL) {
