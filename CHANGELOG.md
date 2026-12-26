@@ -9,6 +9,13 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`sys.user_name()` gives the account the process runs as, what `id -un` prints**: under
+  Linux and macOS it gave the session's login name first (`getlogin()`), so in a session opened
+  from a root context, or after a `su`, it gave `root` where `id -un` gives the user, and a
+  program that took it for its principal was refused. It now reads the user database's entry
+  for the effective uid, and throws `SysException` when there is none, without falling back on
+  `USER`, `LOGNAME` or `getlogin()`. Under Windows it was already the process token's account;
+  it no longer falls back on `USERNAME` either.
 - **`fs.mkdir_all(path)` throws when a file stands where the directory goes**, as `mkdir -p`
   does: under Linux and macOS it accepted any existing entry as the directory, so
   `fs.mkdir_all("taken")` over a file named `taken` returned without an error and created
