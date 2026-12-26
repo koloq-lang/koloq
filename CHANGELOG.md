@@ -9,6 +9,10 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`koloq-sweep --min-timeout <s>`**: the shortest time a case's own `timeout` gives its run, for
+  a `--vm` that does more than run the program, such as a memory checker. The gate's leaks step
+  passes it: a case limited to 5 s was killed while `leaks` was still reading it on a slow Mac,
+  and failed for want of a report.
 - **A red test names its cases and its values**: `koloq test` shows, before the end of a red
   test program's outputs, the `[FAIL]` and `[ERROR]` lines of its whole standard output (the first
   20, then `… and <n> more`) and the summary of the `test` module's runner, where a long output hid
