@@ -23,6 +23,22 @@ What the next published build brings, gathered here until it is cut.
   and a node of an earlier one do not find each other's such methods (they did only when
   their ranks agreed); the fingerprints of the other methods and the frames' layout are
   unchanged.
+- **`shell.LineReader` takes Ctrl-D and Ctrl-R at a terminal**: both were inserted in the line
+  as characters, so a prompt could not be left with Ctrl-D. Ctrl-D on an empty input now ends it
+  as the end of a redirected input does (`read_line` raises `ExitRequestedException`, and
+  `Shell.run` returns the last command's status); on a line that is not empty it deletes the
+  character under the cursor. Ctrl-R searches the history backwards, as in readline: Enter runs
+  the command found, Ctrl-G or Escape gives the line back.
+- **`sys.user_name()` gives the account the process runs as, what `id -un` prints**: under
+  Linux and macOS it gave the session's login name first (`getlogin()`), so in a session opened
+  from a root context, or after a `su`, it gave `root` where `id -un` gives the user, and a
+  program that took it for its principal was refused. It now reads the user database's entry
+  for the effective uid, and throws `SysException` when there is none, without falling back on
+  `USER`, `LOGNAME` or `getlogin()`. Under Windows it was already the process token's account;
+  it no longer falls back on `USERNAME` either.
+- **`lang.rtti.type_info<T>()`** gives the `TypeInfo` of a type argument, without a value: in a
+  generic, the name of the type its parameter stands for, an actor interface included, where
+  `type_of` on a nil reference says `Actor`.
 - **A call with a reply sent to an actor that is running no longer reads that actor's VM**: to
   know whether an `async` call opens a stream, the sender looked the method up in the receiver's
   own tables of virtual methods, on its own thread, while the receiver's worker was adding to
