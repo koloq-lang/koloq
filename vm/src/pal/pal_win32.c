@@ -282,14 +282,17 @@ int pal_sys_disk_usage(const char* path, int64_t* out_total, int64_t* out_free, 
 }
 
 size_t pal_sys_user_name(char* buf, size_t buf_cap) {
-    /* The logged-on user's name (GetUserNameW), else USERNAME. */
+    /* The name of the account the process runs as: GetUserNameW reads the
+     * calling thread's token, which is the process's token (the VM does not
+     * impersonate), so a `runas` process gives the account it runs as, not the
+     * desktop's. Not USERNAME, which anyone may set: a failure gives 0, and
+     * sys.user_name() throws. */
     wchar_t name[256 + 1];
     DWORD len = (DWORD)(sizeof(name) / sizeof(name[0]));
     if (GetUserNameW(name, &len)) {
         return pal_win32_narrow_into(name, buf, buf_cap);
     }
-    const wchar_t* env = _wgetenv(L"USERNAME");
-    return (env != NULL) ? pal_win32_narrow_into(env, buf, buf_cap) : 0;
+    return 0;
 }
 
 size_t pal_tz_windows_key(char* buf, size_t buf_cap) {
