@@ -314,6 +314,12 @@ uint64_t kqvm_vm_object_vtable_word(kqvm_vm_t* vm, uint64_t addr);
  * class's secondary table for that base (an interface, a later base). NULL when `named` is
  * not a base of the object's class or the rank is past its table. */
 const kqvm_fn_t* kqvm_vm_method_through(kqvm_vm_t* vm, uint64_t start, kqvm_type_id_t named, uint32_t rank);
+/* The function the method id `method_id` (a vtable slot with bit 63, a rank in a named type with
+ * bits 63 and 59, or a function reference) names in an object of class `class_id`, NULL if none:
+ * found in `vm`'s own tables, built there on first use, with no object read. What a VM asks of
+ * a class whose instance another thread owns -- the actor a message goes to: that actor's VM and
+ * heap are its worker's alone, and its tables grow while it runs. */
+const kqvm_fn_t* kqvm_vm_class_method(kqvm_vm_t* vm, kqvm_type_id_t class_id, uint64_t method_id);
 /* The composite of type `t` whose bytes are at `src`, into the slots at `d` (its tag slot, then
  * its payload); a reply delivered as a register value (a composite by its address) into the
  * destination slot's payload (cpu.c). */

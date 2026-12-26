@@ -12,6 +12,14 @@ What the next published build brings, gathered here until it is cut.
 - **`lang.rtti.type_info<T>()`** gives the `TypeInfo` of a type argument, without a value: in a
   generic, the name of the type its parameter stands for, an actor interface included, where
   `type_of` on a nil reference says `Actor`.
+- **A call with a reply sent to an actor that is running no longer reads that actor's VM**: to
+  know whether an `async` call opens a stream, the sender looked the method up in the receiver's
+  own tables of virtual methods, on its own thread, while the receiver's worker was adding to
+  them (the first object of a class, the first call through an interface). ThreadSanitizer saw
+  the data race (`kqvm_vm_vtable_index`, `kqvm_vm_method_through`); under load the sender could
+  read a table just freed, or build one twice. The sender now finds the method from the
+  receiver's class in its own VM. The hooks the runtime calls into the VM are also set once, by
+  the program's VM, not written again at each spawn.
 - **`fs.mkdir_all(path)` throws when a file stands where the directory goes**, as `mkdir -p`
   does: under Linux and macOS it accepted any existing entry as the directory, so
   `fs.mkdir_all("taken")` over a file named `taken` returned without an error and created
