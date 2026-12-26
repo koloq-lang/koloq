@@ -18,6 +18,7 @@ Unlike most standard modules, `lang.rtti` is never implicitly imported — alway
 ```koloq no-check
 lang.rtti.type_of<T>(value: T) -> TypeInfo    // the DYNAMIC type — e.g. Dog for a
                                                  // Dog() stored in an Animal-typed variable
+lang.rtti.type_info<T>() -> TypeInfo          // the type T itself, without a value
 lang.rtti.type_by_name(name: string) -> TypeInfo
 lang.rtti.size_of<T>() -> uint64
 lang.rtti.align_of<T>() -> uint64
@@ -25,6 +26,32 @@ lang.rtti.align_of<T>() -> uint64
 
 For an actor reference, `type_of` gives the class of the actor it names while that actor lives,
 and the root class `Actor` once it has stopped, or for `nil`.
+
+`type_info<T>()` describes a type named by a type argument. In a generic it gives the type the
+parameter stands for, an actor interface included, where there is no value to ask, or only a nil
+reference, which `type_of` calls `Actor`:
+
+```koloq
+import io
+
+actor interface Greeter {
+    fn greet() -> string
+}
+
+fn contract_name<I is actor interface>() -> string {
+    var t : lang.rtti.TypeInfo = lang.rtti.type_info<I>()
+    return t.name()
+}
+
+io.println(contract_name<Greeter>())
+io.println(lang.rtti.type_info<int32>().name())    // INT32
+```
+
+The name is the one the type is registered under: the dots of its module are written `_`
+(`net_TcpStream` for `net.TcpStream`), and under `koloq-repl` a type declared in the session is
+prefixed by `repl_<n>_`. `type_by_name` finds a class, a struct, an enum and an interface by
+that name; it finds no primitive type. Arrays, maps and function types have names of the
+compiler's own, which are not meant to be read or looked up.
 
 ## 93.2 `TypeInfo`
 

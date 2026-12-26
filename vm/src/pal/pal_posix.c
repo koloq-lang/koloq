@@ -336,26 +336,39 @@ size_t pal_tz_windows_key(char* buf, size_t buf_cap) {
 }
 
 size_t pal_sys_user_name(char* buf, size_t buf_cap) {
-    const char* name = getlogin();
-    if (name == NULL || name[0] == '\0') {
-        struct passwd* pw = getpwuid(getuid());
-        name = (pw != NULL) ? pw->pw_name : NULL;
+    /* The name of the account the process runs as: its effective uid's entry
+     * in the user database. Not getlogin(), which gives the session's login
+     * name (the audit login uid, or the controlling terminal's utmp entry):
+     * after a `su`, or in a session opened from a root context, that is
+     * another account than the process's. Nor USER or LOGNAME, which anyone
+     * may set. A uid with no entry gives 0, and sys.user_name() throws.
+     */
+    long size_max = sysconf(_SC_GETPW_R_SIZE_MAX);
+    size_t cap = (size_max > 0) ? (size_t)size_max : 1024;
+    for (;;) {
+        char* scratch = malloc(cap);
+        if (scratch == NULL) {
+            return 0;
+        }
+        struct passwd entry;
+        struct passwd* found = NULL;
+        int err = getpwuid_r(geteuid(), &entry, scratch, cap, &found);
+        if (err == ERANGE && cap < ((size_t)1 << 20)) {
+            free(scratch);
+            cap *= 2;
+            continue;
+        }
+        size_t len = 0;
+        if (err == 0 && found != NULL && found->pw_name != NULL) {
+            len = strlen(found->pw_name);
+            if (len > buf_cap) {
+                len = buf_cap;
+            }
+            memcpy(buf, found->pw_name, len);
+        }
+        free(scratch);
+        return len;
     }
-    if (name == NULL || name[0] == '\0') {
-        name = getenv("USER");
-    }
-    if (name == NULL || name[0] == '\0') {
-        name = getenv("USERNAME");
-    }
-    if (name == NULL) {
-        return 0;
-    }
-    size_t len = strlen(name);
-    if (len > buf_cap) {
-        len = buf_cap;
-    }
-    memcpy(buf, name, len);
-    return len;
 }
 
 size_t pal_sys_home_dir(char* buf, size_t buf_cap) {
