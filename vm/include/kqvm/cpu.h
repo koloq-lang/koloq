@@ -1201,6 +1201,12 @@ void kqvm_hash_module_init(void);
 void kqvm_io_module_init(void);
 void kqvm_io_module_destroy(void);
 
+/* Flushes what the process has written and not yet sent: stdout, stderr and the files of
+ * `io.file` written to. For an end that does not run the C runtime's (pal_process_exit_now).
+ * Not `fflush(NULL)`: it takes the lock of every stream, stdin's included, and a thread
+ * waiting for input holds that lock until the input comes. */
+void kqvm_io_flush_outputs(void);
+
 /* Registers an externally-created, already-open FILE* (e.g. `fs`'s own
  * `fs_mkstemp`, fs_natives.c) into `io.file`'s SAME open-file handle
  * table, so a handle minted outside `__file_open` still works with

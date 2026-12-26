@@ -974,7 +974,7 @@ static int kqvm_run(int argc, char** argv) {
             kqvm_profile_dump();
 #endif
             kqvm_gc_report();
-            fflush(NULL);
+            kqvm_io_flush_outputs();
             pal_process_exit_now(cpu.halt_code);
         }
         if (status == KQVM_STATUS_HALTED) {
