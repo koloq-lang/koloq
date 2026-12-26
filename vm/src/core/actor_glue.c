@@ -1413,9 +1413,16 @@ static int kqvm_vm_actor_offer(kqvm_cpu_t* cpu, kqvm_actor_t* target, uint64_t t
     return KQVM_POST_DONE;
 }
 
-/* Whether `method` of `target` gives a stream: its result is a `stream<T>` (a STREAM descriptor). */
-static int kqvm_vm_call_gives_stream(kqvm_cpu_t* cpu, kqvm_actor_t* target, uint64_t method) {
-    const kqvm_fn_t* fn = target->vm != NULL ? kqvm_vm_actor_method_fn(target, method) : NULL;
+/* Whether `method` of `target` gives a stream: its result is a `stream<T>` (a STREAM descriptor).
+ * Asked by the sender, on its own thread, while the target's worker may be running the target: the
+ * method is found from the target's class in the SENDER's VM (kqvm_vm_class_method), never in the
+ * target's -- its tables of virtual methods, its instance's first word and its heap's existence
+ * (`heap_released`) are written by its worker as it runs, restarts and stops (TSan: two workers in
+ * kqvm_vm_vtable_index and kqvm_vm_method_through, tables freed under the reader). The class of
+ * an actor never changes (`class_type_id`, set by its spawn). */
+static int kqvm_vm_call_gives_stream(kqvm_vm_t* vm, kqvm_actor_t* target, uint64_t method) {
+    kqvm_cpu_t* cpu = vm->cpu;
+    const kqvm_fn_t* fn = kqvm_vm_class_method(vm, target->class_type_id, method);
     if (fn == NULL || fn->return_type < KQVM_USER_TYPE_ID_START) return 0;
     const kqvm_type_desc_t* desc = kqvm_rtti_get(cpu->rtti, fn->return_type);
     return desc != NULL && desc->kind == KQVM_TDK_FUTURE && desc->is_stream;
@@ -1461,7 +1468,7 @@ int kqvm_vm_actor_post(kqvm_vm_t* vm, uint64_t target_id, uint64_t method, const
         kqvm_actor_registry_set_reply_target(cpu->actor_registry, correlation, target_id);
     }
     /* a call that opens a stream is cold: held in its stream, sent at the stream's first read */
-    if (kind == KQVM_ACTOR_MSG_ASYNC && correlation != 0 && kqvm_vm_call_gives_stream(cpu, target, method)) {
+    if (kind == KQVM_ACTOR_MSG_ASYNC && correlation != 0 && kqvm_vm_call_gives_stream(vm, target, method)) {
         struct kqvm_cancel_token* held_cancel = NULL;
         struct kqvm_call_context* held_ctx = kqvm_actor_context_for_send(cpu, kind, correlation, &held_cancel);
         kqvm_actor_held_call_t call;
