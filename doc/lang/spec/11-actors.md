@@ -902,7 +902,7 @@ not know its subscribers, and waits for none of them.
    method never runs. `await` and `async` of the method are refused (`KQC-E297`), and so is
    a stream's method called on `self`, which would run at once: it is opened through a
    reference (`var me = self()`). *(tested by `regression/streams__never_read`,
-   `…__awaited`, `…__opened_on_self`)*
+   `…__awaited`, `…__opened_on_self`, `…__started_at_the_first_read`)*
 3. **Reading.** `for await var v in s` reads the values in the order they were given, until
    the end (6.4 rule 6). An exception of the method reaches the reader at the read that
    follows the values given before it. `within ms` bounds each wait for a value: past it,
