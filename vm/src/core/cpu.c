@@ -84,12 +84,18 @@ static int kqvm_vm_stack_each(kqvm_cpu_t* cpu, kqvm_vm_frame_sink_t frame, kqvm_
 static int kqvm_vm_init_common(kqvm_vm_t* vm, kqvm_cpu_t* cpu, const kqvm_prog_t* prog, size_t call_cap) {
     memset(vm, 0, sizeof *vm);
     cpu->vm = vm;                                     /* the natives that run Koloq code find this VM */
-    kqvm_nested_find_hook = kqvm_vm_nested_find;
-    kqvm_nested_find_in_hook = kqvm_vm_nested_find_in;
-    kqvm_nested_call_hook = kqvm_vm_nested_call;
-    kqvm_vm_frames_hook = kqvm_vm_frames_now;
-    kqvm_vm_stack_each_hook = kqvm_vm_stack_each;
-    kqvm_vm_handled_hook = kqvm_vm_handled_signals;
+    /* The runtime's hooks into this file, set by the first VM only (the program's, before any
+     * message runs): an actor's VM is set up by the thread that spawns it while the other workers
+     * read these -- written again at each spawn, even with the same values, they raced (TSan:
+     * kqvm_vm_before_await reading kqvm_nested_call_hook). */
+    if (kqvm_vm_handled_hook == NULL) {
+        kqvm_nested_find_hook = kqvm_vm_nested_find;
+        kqvm_nested_find_in_hook = kqvm_vm_nested_find_in;
+        kqvm_nested_call_hook = kqvm_vm_nested_call;
+        kqvm_vm_frames_hook = kqvm_vm_frames_now;
+        kqvm_vm_stack_each_hook = kqvm_vm_stack_each;
+        kqvm_vm_handled_hook = kqvm_vm_handled_signals;
+    }
     /* the synthetic root of a message: one slot, the result; its code is the sentinel */
     vm->sentinel_word = KQVM_ABC(KQVM_OP_HALT, 0, 0, 0);
     vm->root_fn.code = &vm->sentinel_word;
@@ -1001,8 +1007,8 @@ static const kqvm_vm_secondary_t* kqvm_vm_secondary(kqvm_vm_t* vm, uint32_t vt, 
     return &table->secondaries[table->secondary_count - 1u];
 }
 
-const kqvm_fn_t* kqvm_vm_method_through(kqvm_vm_t* vm, uint64_t start, kqvm_type_id_t named, uint32_t rank) {
-    uint64_t vt = KQVM_VTABLE_INDEX1(kqvm_vm_object_vtable_word(vm, start));
+/* The function rank `rank` of the type `named` runs in the class of table `vt` (its index + 1). */
+static const kqvm_fn_t* kqvm_vm_method_through_table(kqvm_vm_t* vm, uint64_t vt, kqvm_type_id_t named, uint32_t rank) {
     if (vt == 0 || vt > vm->vtable_count) return NULL;
     kqvm_vm_vtable_t* table = &vm->vtables[vt - 1];
     uint32_t sub;
@@ -1015,6 +1021,25 @@ const kqvm_fn_t* kqvm_vm_method_through(kqvm_vm_t* vm, uint64_t start, kqvm_type
     }
     const kqvm_vm_secondary_t* sec = kqvm_vm_secondary(vm, (uint32_t)(vt - 1), sub - 8u);
     return sec != NULL && rank < sec->count ? sec->fns[rank] : NULL;
+}
+
+const kqvm_fn_t* kqvm_vm_method_through(kqvm_vm_t* vm, uint64_t start, kqvm_type_id_t named, uint32_t rank) {
+    return kqvm_vm_method_through_table(vm, KQVM_VTABLE_INDEX1(kqvm_vm_object_vtable_word(vm, start)), named, rank);
+}
+
+const kqvm_fn_t* kqvm_vm_class_method(kqvm_vm_t* vm, kqvm_type_id_t class_id, uint64_t method_id) {
+    if ((method_id & KQVM_METHOD_SLOT_BIT) && (method_id & KQVM_METHOD_VIA_BIT)) {
+        return kqvm_vm_method_through_table(vm, kqvm_vm_vtable_index(vm, class_id), KQVM_METHOD_VIA_TYPE(method_id),
+                                           KQVM_METHOD_VIA_RANK(method_id));
+    }
+    if (method_id & KQVM_METHOD_SLOT_BIT) {
+        uint64_t slot = method_id & ~KQVM_METHOD_SLOT_BIT;
+        uint64_t vt = kqvm_vm_vtable_index(vm, class_id);
+        if (vt == 0 || slot >= vm->vtables[vt - 1].count) return NULL;
+        return vm->vtables[vt - 1].fns[slot];
+    }
+    if ((method_id & KQVM_FNREF_BIT) == 0) method_id = KQVM_FNREF(0, (uint32_t)method_id);   /* a function index the linker bound */
+    return kqvm_vm_resolve_fnref(vm, method_id);
 }
 
 /* ---- the collector's roots -------------------------------------------------
