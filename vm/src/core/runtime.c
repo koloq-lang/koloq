@@ -156,6 +156,7 @@ static void kqvm_det_blocking_job_run(void* raw) {
     job->faulted = faulted;
     job->cause = cause;
     job->done = 1;            /* the waiter frees the job from here: not touched again */
+    reg->reply_generation++;
     pal_cond_broadcast(reg->reply_cond);
     pal_mutex_unlock(reg->mutex);
     /* the waiter ends the outside wait once it has seen `done`: ended here, a step between its
@@ -187,11 +188,13 @@ static int kqvm_cpu_blocking_run_det(kqvm_cpu_t* cpu, int has_reply, size_t repl
     for (;;) {
         pal_mutex_lock(reg->mutex);
         int done = job->done;
+        uint64_t seen = reg->reply_generation;
         pal_mutex_unlock(reg->mutex);
         if (done) {
             break;
         }
-        kqvm_det_wait(reg, 0);
+        /* the job may end before the wait begins: `seen` keeps its broadcast from being missed */
+        kqvm_det_wait_since(reg, 0, seen);
     }
     kqvm_det_external_end();
     kqvm_val_t value = job->value;

@@ -985,6 +985,10 @@ typedef struct kqvm_actor_registry {
      * condvar per in-flight correlation.
      */
     pal_cond_t* reply_cond;
+    /* Counts the changes reply_cond announces, under `mutex`: incremented with each change, before
+     * its broadcast. A waiter that checked its condition and let the lock go reads it first, so
+     * that a broadcast in between is seen (kqvm_det_wait_since) rather than waited out. */
+    uint64_t reply_generation;
 
     /* Named worker pools (vm/dev 15.6), lazily created on first use by
      * kqvm_actor_registry_get_or_create_pool -- ACTOR_SPAWN_POOL's own
@@ -2291,6 +2295,11 @@ int kqvm_det_step(kqvm_actor_registry_t* reg, uint64_t limit_ns);
  * made, the run ends with status 1 and a message naming the seed -- a program that would wait
  * forever. */
 void kqvm_det_wait(kqvm_actor_registry_t* reg, uint64_t deadline_ns);
+
+/* kqvm_det_wait for a waiter that checked its condition under `reg->mutex` and read
+ * `reg->reply_generation` then (`seen`): its real wait for the outside does not begin when a change
+ * was announced since, which would otherwise be missed and waited out to the end of the slice. */
+void kqvm_det_wait_since(kqvm_actor_registry_t* reg, uint64_t deadline_ns, uint64_t seen);
 
 /* Signals every worker to exit once its current message (if any) and
  * the run-queue are both finished, then joins all of them. Safe to
