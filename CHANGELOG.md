@@ -9,6 +9,12 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A `try` or a `match` every path of which returns no longer makes kqvm refuse the program**:
+  a `return` in a `try`/`finally` placed in a `try`/`catch`, a `return` in each branch of a
+  `match` placed in a `try`, or a `finally` that throws there, compiled to a jump past the
+  function's last word, which kqvm's load-time verifier refused (`KQVM-E105 … V-J1`, then
+  `KQVM-E100`). kqc now knows that such a `try` or `match` ends its paths and adds no jump
+  after it.
 - **A red test names its cases and its values**: `koloq test` shows, before the end of a red
   test program's outputs, the `[FAIL]` and `[ERROR]` lines of its whole standard output (the first
   20, then `… and <n> more`) and the summary of the `test` module's runner, where a long output hid
