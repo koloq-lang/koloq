@@ -9,6 +9,13 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`fs.mkdir_all(path)` throws when a file stands where the directory goes**, as `mkdir -p`
+  does: under Linux and macOS it accepted any existing entry as the directory, so
+  `fs.mkdir_all("taken")` over a file named `taken` returned without an error and created
+  nothing. It now throws `FsException` (`… file exists (EEXIST)`, as `mkdir -p` says); a
+  directory that exists already, or a symbolic link to one, is still accepted. A file in the
+  place of a parent (`taken/sub`, `… not a directory (ENOTDIR)`), and the form with a `mode`,
+  already threw.
 - **`koloq-sweep --min-timeout <s>`**: the shortest time a case's own `timeout` gives its run, for
   a `--vm` that does more than run the program, such as a memory checker. The gate's leaks step
   passes it: a case limited to 5 s was killed while `leaks` was still reading it on a slow Mac,
