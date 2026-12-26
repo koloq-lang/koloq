@@ -660,6 +660,29 @@ static void call_fail(kqvm_remote_call_t* c, const char* type, const char* messa
     call_free(c);
 }
 
+/* The call failed because its actor cannot be reached: the exception of the class its proxy holds
+ * (kqvm_actor_new_unreachable_exception), its `handled` saying whether the message may have left. */
+static void call_fail_unreachable(kqvm_remote_call_t* c, const char* message, const char* detail, int handled) {
+    kqvm_val_t failure = kqvm_val_none();
+    kqvm_value_transfer_t* t = kqvm_value_transfer_blank(g_rtti, g_globals, (size_t)1 << 16);
+    if (t != NULL) {
+        kqvm_cpu_t* tc = kqvm_value_transfer_cpu(t);
+        uint64_t exc = kqvm_actor_new_unreachable_exception(tc, g_reg, c->proxy, message, c->target, detail, handled);
+        if (exc == 0) {
+            kqvm_value_transfer_free(t);
+        } else {
+            kqvm_val_t v = kqvm_value_transfer_finish(t, kqvm_val_address(KQVM_TYPE_ADDRESS, exc));
+            failure = kqvm_val_u64(KQVM_TYPE_UINT64, v.as.u64);
+        }
+    }
+    if (failure.tag == KQVM_TYPE_UINT64) {
+        kqvm_actor_registry_fail_reply_with(g_reg, c->correlation, failure);
+    } else {
+        kqvm_actor_registry_fail_reply(g_reg, c->correlation);
+    }
+    call_free(c);
+}
+
 static void remote_on_lost(uint64_t link, int status, void* arg) {
     (void)status;
     (void)arg;
@@ -683,7 +706,7 @@ static void remote_on_lost(uint64_t link, int status, void* arg) {
         }
         pal_mutex_unlock(g_mutex);
         if (c == NULL) break;
-        call_fail(c, "root_ActorUnreachableException", "the link to the actor's node was lost", reason);
+        call_fail_unreachable(c, "the link to the actor's node was lost", reason, KQVM_UNREACHABLE_MAY_HAVE_LEFT);
     }
 }
 
@@ -1105,8 +1128,9 @@ static uint64_t seq_next_locked(uint64_t sender, uint64_t proxy) {
     return 1;
 }
 
-static int refuse(kqvm_cpu_t* cpu, uint8_t refusal, const char* url) {
+static int refuse(kqvm_cpu_t* cpu, uint8_t refusal, const char* url, uint64_t proxy) {
     cpu->post_refusal = refusal;
+    cpu->refused_proxy = proxy;
     snprintf(cpu->crossing_refused, sizeof cpu->crossing_refused, "%s", url);
     return KQVM_POST_UNCROSSABLE;
 }
@@ -1281,7 +1305,7 @@ int kqvm_remote_post(kqvm_cpu_t* cpu, uint64_t proxy, uint64_t link, const char*
         result = KQVM_POST_FAILED;
     } else if (b.len > KQVM_LINK_MESSAGE_MAX) {
         kqvm_frame_buf_free(&b);
-        result = refuse(cpu, KQVM_REFUSAL_TOO_LARGE, url);
+        result = refuse(cpu, KQVM_REFUSAL_TOO_LARGE, url, proxy);
     } else {
         /* the call waiting is known before its MESSAGE can be answered */
         kqvm_remote_call_t* c = NULL;
@@ -1332,10 +1356,10 @@ int kqvm_remote_post(kqvm_cpu_t* cpu, uint64_t proxy, uint64_t link, const char*
                 }
             }
             if (posted == KQVM_LINK_POST_SATURATED) {
-                result = kind == KQVM_ACTOR_MSG_CALL ? KQVM_POST_REFUSED : refuse(cpu, KQVM_REFUSAL_SATURATED, url);
+                result = kind == KQVM_ACTOR_MSG_CALL ? KQVM_POST_REFUSED : refuse(cpu, KQVM_REFUSAL_SATURATED, url, proxy);
                 if (kind == KQVM_ACTOR_MSG_CALL) (void)kqvm_actor_proxy_count_dropped(cpu->actor_registry, proxy);
             } else if (correlation != 0 || kind == KQVM_ACTOR_MSG_CALL) {
-                result = kind == KQVM_ACTOR_MSG_CALL ? KQVM_POST_REFUSED : refuse(cpu, KQVM_REFUSAL_UNREACHABLE, url);
+                result = kind == KQVM_ACTOR_MSG_CALL ? KQVM_POST_REFUSED : refuse(cpu, KQVM_REFUSAL_UNREACHABLE, url, proxy);
                 if (kind == KQVM_ACTOR_MSG_CALL) (void)kqvm_actor_proxy_count_dropped(cpu->actor_registry, proxy);
             }
             if (result != KQVM_POST_DONE) correlation = 0;
@@ -1851,7 +1875,7 @@ static void on_not_here(uint64_t link, const uint8_t* body, size_t len) {
             c = back;
         }
     }
-    call_fail(c, "root_ActorUnreachableException", "the actor is not on the node of the link", detail);
+    call_fail_unreachable(c, "the actor is not on the node of the link", detail, KQVM_UNREACHABLE_NOT_SENT);
 }
 
 static void remote_on_frame(uint64_t link, int lane, uint8_t kind, const uint8_t* body, size_t len, void* arg) {

@@ -146,6 +146,20 @@ enum {
  * class. Its address, 0 when the heap is full. */
 uint64_t kqvm_actor_new_remote_exception(struct kqvm_cpu* cpu, const char* type_name, const char* message,
                                         const char* target, const char* detail);
+/* What an unreachable actor's exception says of the call (its field `handled`, when its class has
+ * one, an enum): nothing of it left, or it may have left and been handled. */
+enum {
+    KQVM_UNREACHABLE_NOT_SENT = 1,
+    KQVM_UNREACHABLE_MAY_HAVE_LEFT = 2
+};
+/* The exception of a call through the proxy `proxy` whose actor cannot be reached, on `cpu`'s heap:
+ * of the class a library gave the proxy (kqvm_actor_proxy_set_unreachable_class) when this program
+ * has it and it derives from ActorUnreachableException, else ActorUnreachableException; with its
+ * message, `target` and `detail`, and its field `handled` set to `handled` (KQVM_UNREACHABLE_*) when
+ * the class has one of an enum type. Its address, 0 when the heap is full. */
+uint64_t kqvm_actor_new_unreachable_exception(struct kqvm_cpu* cpu, struct kqvm_actor_registry* reg, uint64_t proxy,
+                                             const char* message, const char* target, const char* detail,
+                                             int handled);
 /* `emit`: the signal (`signal_type`, `signal_rank`) of the running actor, with its arguments,
  * posted at once to each subscriber in place, each its own copy; it never waits and never
  * raises: a subscriber whose mailbox is full and does not drop its oldest misses it, counted

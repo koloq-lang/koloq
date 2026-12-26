@@ -1,6 +1,6 @@
 /* Copyright (c) 2026 Koloq contributors
  * SPDX-License-Identifier: MIT OR Apache-2.0 */
-/* `net.link` (15 ids, 0x1D01-0x1D0F): a link to another node given its two connections
+/* `net.link` (16 ids, 0x1D01-0x1D10): a link to another node given its two connections
  * (link.h); an actor of this node bound to its identity, and a reference to an actor by its
  * identity (remote.h). `adopt` takes the connections out of `net.socket`'s or `net.tls`'s table
  * -- they are the link's from then on, refused or not -- and makes the handshake on a background
@@ -41,6 +41,7 @@
 #define KQVM_NATIVE_ID_LINK_DECLARE_LOST 0x1D0Du
 #define KQVM_NATIVE_ID_LINK_PARTICIPATE 0x1D0Eu
 #define KQVM_NATIVE_ID_LINK_IDENTITY 0x1D0Fu
+#define KQVM_NATIVE_ID_LINK_REMOTE_RAISING 0x1D10u
 
 static void kqvm_link_read_text(kqvm_cpu_t* cpu, uint64_t str_addr, char* out, size_t cap) {
     uint32_t len = 0;
@@ -326,13 +327,45 @@ static int kqvm_native_link_declare_lost(kqvm_cpu_t* cpu) {
  * -- the actor bound to it here, or its proxy, which goes by the link `h` when it had no link.
  * Throws LinkException outside a node, when I is no actor type, the identity is empty or too long,
  * or the link is closed. */
+static int kqvm_link_remote_by(kqvm_cpu_t* cpu, int raising);
+
 static int kqvm_native_link_remote(kqvm_cpu_t* cpu) {
-    size_t d0, d1, d2, d3;
+    return kqvm_link_remote_by(cpu, 0);
+}
+
+/* link_remote_raising<I, E>(h : int64, url : string, epoch : uint64, probe : array<I>, raises : array<E>)
+ * -> I: as link_remote, and a call through the reference whose actor cannot be reached raises E,
+ * a class that derives from ActorUnreachableException -- the first class given for the proxy stays,
+ * a later one is ignored; for the actor bound here, which is always reached, E is not kept. Throws
+ * LinkException as link_remote, and when E does not derive from ActorUnreachableException. */
+static int kqvm_native_link_remote_raising(kqvm_cpu_t* cpu) {
+    return kqvm_link_remote_by(cpu, 1);
+}
+
+/* link_remote, and link_remote_raising when `raising`: its fifth argument, the probe of E. */
+static int kqvm_link_remote_by(kqvm_cpu_t* cpu, int raising) {
+    size_t d0, d1, d2, d3, d4 = 0;
     kqvm_val_t h = kqvm_native_read_stack(cpu, 0, &d0);
     kqvm_val_t url_v = kqvm_native_read_stack(cpu, d0, &d1);
     kqvm_val_t epoch_v = kqvm_native_read_stack(cpu, d0 + d1, &d2);
     kqvm_val_t probe_v = kqvm_native_read_stack(cpu, d0 + d1 + d2, &d3);
-    size_t delta = d0 + d1 + d2 + d3;
+    kqvm_val_t raises_v = raising ? kqvm_native_read_stack(cpu, d0 + d1 + d2 + d3, &d4) : kqvm_val_none();
+    size_t delta = d0 + d1 + d2 + d3 + d4;
+    const char* raises = NULL;
+    if (raising) {
+        const kqvm_type_desc_t* rp = kqvm_rtti_get(cpu->rtti, raises_v.tag);
+        kqvm_type_id_t rt = rp != NULL ? rp->element_type_id : 0;
+        const kqvm_type_desc_t* rd = rt != 0 ? kqvm_rtti_get(cpu->rtti, rt) : NULL;
+        kqvm_type_id_t base = kqvm_rtti_find_type_by_name(cpu->rtti, "root_ActorUnreachableException");
+        if (rd != NULL && base != 0 && kqvm_rtti_is_from(cpu->rtti, rt, base)) {
+            raises = kqvm_rtti_string(cpu->rtti, rd->name_idx);
+        }
+        if (raises == NULL) {
+            static const char not_from[] = "the class raised for an unreachable actor derives from ActorUnreachableException";
+            return kqvm_cpu_throw_exception_with_message(cpu, KQVM_OP_CALLN, "net_link_LinkException", not_from,
+                                                       strlen(not_from));
+        }
+    }
     const kqvm_type_desc_t* probe = kqvm_rtti_get(cpu->rtti, probe_v.tag);
     kqvm_type_id_t contract = probe != NULL ? probe->element_type_id : 0;
     const kqvm_type_desc_t* cd = contract != 0 ? kqvm_rtti_get(cpu->rtti, contract) : NULL;
@@ -351,7 +384,12 @@ static int kqvm_native_link_remote(kqvm_cpu_t* cpu) {
     } else {
         kqvm_remote_start(cpu);
         id = kqvm_remote_reference(cpu->actor_registry, h.as.u64, url, epoch_v.as.u64, name);
-        if (id == KQVM_ACTOR_NIL) refusal = "out of memory";
+        if (id == KQVM_ACTOR_NIL) {
+            refusal = "out of memory";
+        } else if (raises != NULL && (id & KQVM_ACTOR_REMOTE_BIT) != 0 &&
+                   !kqvm_actor_proxy_set_unreachable_class(cpu->actor_registry, id, raises)) {
+            refusal = "out of memory";
+        }
     }
     if (refusal != NULL) {
         return kqvm_cpu_throw_exception_with_message(cpu, KQVM_OP_CALLN, "net_link_LinkException", refusal,
@@ -427,6 +465,7 @@ int kqvm_native_dispatch_link(kqvm_cpu_t* cpu, uint32_t native_id) {
         case KQVM_NATIVE_ID_LINK_DECLARE_LOST: return kqvm_native_link_declare_lost(cpu);
         case KQVM_NATIVE_ID_LINK_PARTICIPATE: return kqvm_native_link_participate(cpu);
         case KQVM_NATIVE_ID_LINK_IDENTITY: return kqvm_native_link_identity(cpu);
+        case KQVM_NATIVE_ID_LINK_REMOTE_RAISING: return kqvm_native_link_remote_raising(cpu);
         default: break;
     }
     cpu->fault_opcode = KQVM_OP_CALLN;
