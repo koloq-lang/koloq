@@ -9,6 +9,9 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`lang.rtti.type_info<T>()`** gives the `TypeInfo` of a type argument, without a value: in a
+  generic, the name of the type its parameter stands for, an actor interface included, where
+  `type_of` on a nil reference says `Actor`.
 - **`fs.mkdir_all(path)` throws when a file stands where the directory goes**, as `mkdir -p`
   does: under Linux and macOS it accepted any existing entry as the directory, so
   `fs.mkdir_all("taken")` over a file named `taken` returned without an error and created
