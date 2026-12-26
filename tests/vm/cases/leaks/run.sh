@@ -10,6 +10,11 @@
 #
 #   leaks: 147 runs of 126 cases, 0 exceptions used, 0 leaks
 #
+# A case's own `timeout` is raised to the step's (--min-timeout): it bounds the program's run,
+# and here would also count the time of the checker, which a slow or loaded machine takes past
+# a few seconds; the process was then killed before it had a report. The sweeps of
+# tests/vm/cases run without the checker and keep the case's limit.
+#
 # Run from the repository's root, with the development environment (koloq-sweep, kqc).
 # Elsewhere, or on macOS without `leaks`, the step says it is skipped.
 set -u
@@ -29,7 +34,7 @@ if [ "$(uname -s)" = Linux ]; then
     reports="$work/lsan"
     rm -rf "$reports"
     mkdir -p "$reports"
-    "${KOLOQ_STD_BIN:-}/koloq-sweep" --suite tests/vm/cases --vm "$asan" --run-timeout 300 \
+    "${KOLOQ_STD_BIN:-}/koloq-sweep" --suite tests/vm/cases --vm "$asan" --run-timeout 300 --min-timeout 300 \
         --env "ASAN_OPTIONS=detect_leaks=1" --env "LSAN_OPTIONS=log_path=$reports/report" \
         --build-dir "$work/swb" -o "$work/leaks.json" > "$work/kqsweep.out" 2>&1
     cases="$(grep -c '^id = ' tests/vm/cases/programs/cases.toml)"
@@ -54,7 +59,7 @@ reports="$work/reports"
 rm -rf "$reports"
 mkdir -p "$reports"
 KQ_LEAKS_KQVM="$kqvm" KQ_LEAKS_DIR="$reports" "${KOLOQ_STD_BIN:-}/koloq-sweep" --suite tests/vm/cases \
-    --vm "$here/kqvm.sh" --run-timeout 300 --build-dir "$work/swb" -o "$work/leaks.json" \
+    --vm "$here/kqvm.sh" --run-timeout 300 --min-timeout 300 --build-dir "$work/swb" -o "$work/leaks.json" \
     > "$work/kqsweep.out" 2>&1
 cases="$(grep -c '^id = ' tests/vm/cases/programs/cases.toml)"
 
