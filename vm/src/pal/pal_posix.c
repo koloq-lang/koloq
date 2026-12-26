@@ -1352,8 +1352,9 @@ FILE* pal_fopen_read_write(const char* path) {
 }
 
 /* mkdir(path), an existing directory accepted -- a link to one too -- but not
- * a file or anything else that is not a directory there (ENOTDIR). */
-static int pal_posix_mkdir_existing_ok(const char* path, mode_t mode) {
+ * a file or anything else that is not a directory there. Its cause is the one
+ * of mkdir -p: EEXIST for the last element, ENOTDIR for a parent. */
+static int pal_posix_mkdir_existing_ok(const char* path, mode_t mode, int parent) {
     if (mkdir(path, mode) == 0) {
         return 1;
     }
@@ -1364,7 +1365,7 @@ static int pal_posix_mkdir_existing_ok(const char* path, mode_t mode) {
     if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
         return 1;
     }
-    errno = ENOTDIR;
+    errno = parent ? ENOTDIR : EEXIST;
     return 0;
 }
 
@@ -1384,12 +1385,12 @@ static int pal_posix_mkdir_all(const char* path, mode_t mode) {
             continue;
         }
         buf[i] = '\0';
-        if (buf[0] != '\0' && !pal_posix_mkdir_existing_ok(buf, mode)) {
+        if (buf[0] != '\0' && !pal_posix_mkdir_existing_ok(buf, mode, 1)) {
             return 0;
         }
         buf[i] = '/';
     }
-    return pal_posix_mkdir_existing_ok(buf, mode);
+    return pal_posix_mkdir_existing_ok(buf, mode, 0);
 }
 
 int pal_fs_mkdir(const char* path, int parents) {
