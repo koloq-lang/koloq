@@ -35,16 +35,16 @@ deps() {
     if command -v apk >/dev/null 2>&1; then
         apk add --no-cache build-base linux-headers bash git github-cli curl tar xz perl perl-utils \
             pkgconf coreutils findutils grep sed gawk diffutils file binutils rsync python3 \
-            pcre2-dev openssl-dev libffi-dev zlib-dev
+            pcre2-dev openssl-dev libffi-dev zlib-dev expect
     elif command -v apt-get >/dev/null 2>&1; then
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -q
         apt-get install -y -q --no-install-recommends build-essential ca-certificates git gh curl \
             tar xz-utils perl pkg-config file binutils rsync python3 procps \
-            libpcre2-dev libssl-dev libffi-dev zlib1g-dev
+            libpcre2-dev libssl-dev libffi-dev zlib1g-dev expect
     elif [ "$(uname -s)" = Darwin ]; then
         # bash 4 or later for the scripts; OpenSSL 3, the series the CI builds with.
-        brew install pcre2 openssl@3 libffi pkg-config bash
+        brew install pcre2 openssl@3 libffi pkg-config bash expect
     elif is_windows; then
         :
     else
