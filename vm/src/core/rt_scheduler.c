@@ -1818,7 +1818,7 @@ int kqvm_det_step(kqvm_actor_registry_t* reg, uint64_t limit_ns) {
     return 1;
 }
 
-void kqvm_det_wait(kqvm_actor_registry_t* reg, uint64_t deadline_ns) {
+static void kqvm_det_wait_with(kqvm_actor_registry_t* reg, uint64_t deadline_ns, int has_seen, uint64_t seen) {
     int stepped = kqvm_det_step(reg, deadline_ns == 0 ? UINT64_MAX : deadline_ns);
     if (stepped == 2) {
         /* A blocking call's thread ends it and wakes the replies' waiters: a short real wait, the
@@ -1831,7 +1831,10 @@ void kqvm_det_wait(kqvm_actor_registry_t* reg, uint64_t deadline_ns) {
         uint64_t t0 = pal_time_monotonic_ns();
         if (slice > 0) {
             pal_mutex_lock(reg->mutex);
-            pal_cond_timedwait(reg->reply_cond, reg->mutex, t0 + slice);
+            /* a change announced since the waiter looked: no wait, the waiter looks again */
+            if (!has_seen || reg->reply_generation == seen) {
+                pal_cond_timedwait(reg->reply_cond, reg->mutex, t0 + slice);
+            }
             pal_mutex_unlock(reg->mutex);
         }
         uint64_t spent = pal_time_monotonic_ns() - t0;
@@ -1846,4 +1849,12 @@ void kqvm_det_wait(kqvm_actor_registry_t* reg, uint64_t deadline_ns) {
             (unsigned long long)kqvm_det_seed());
     fflush(stderr);
     exit(1);
+}
+
+void kqvm_det_wait(kqvm_actor_registry_t* reg, uint64_t deadline_ns) {
+    kqvm_det_wait_with(reg, deadline_ns, 0, 0);
+}
+
+void kqvm_det_wait_since(kqvm_actor_registry_t* reg, uint64_t deadline_ns, uint64_t seen) {
+    kqvm_det_wait_with(reg, deadline_ns, 1, seen);
 }

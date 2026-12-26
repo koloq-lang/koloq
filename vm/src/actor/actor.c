@@ -48,6 +48,7 @@ void kqvm_actor_registry_init(kqvm_actor_registry_t* reg) {
     reg->scheduler = NULL;
     reg->restarts = NULL;
     reg->reply_cond = pal_cond_create();
+    reg->reply_generation = 0;
     reg->named_pools = NULL;
     reg->named_pool_count = 0;
     reg->named_pool_capacity = 0;
@@ -1360,6 +1361,7 @@ static void kqvm_actor_registry_complete_reply(kqvm_actor_registry_t* reg, uint6
         if (waiter != NULL) {
             reg->pending_replies[i] = reg->pending_replies[reg->pending_reply_count - 1];
             reg->pending_reply_count--;
+            reg->reply_generation++;
             pal_mutex_unlock(reg->mutex);
             pal_cond_broadcast(reg->reply_cond);
             kqvm_actor_registry_wake_peek_waiters(reg);
@@ -1399,6 +1401,7 @@ static void kqvm_actor_registry_complete_reply(kqvm_actor_registry_t* reg, uint6
         uint64_t reply_method = reg->pending_replies[i].reply_method_id;
         uint64_t unused_timeout = reg->pending_replies[i].reply_timeout;
         reg->pending_replies[i].reply_timeout = 0;
+        reg->reply_generation++;
         pal_mutex_unlock(reg->mutex);
         pal_cond_broadcast(reg->reply_cond);
         kqvm_actor_registry_wake_peek_waiters(reg);
@@ -1581,8 +1584,9 @@ static void kqvm_actor_wait_collect(kqvm_actor_registry_t* reg) {
  * lock let go meanwhile -- no other thread would ever change them. */
 static void kqvm_actor_reply_wait(kqvm_actor_registry_t* reg, uint64_t deadline_ns) {
     if (kqvm_det_on()) {
+        uint64_t seen = reg->reply_generation;
         pal_mutex_unlock(reg->mutex);
-        kqvm_det_wait(reg, deadline_ns);
+        kqvm_det_wait_since(reg, deadline_ns, seen);
         pal_mutex_lock(reg->mutex);
     } else {
         /* a blocked thread runs no instruction: the profiler marks the wait (KQVM_PROFILE_WAIT_BEGIN) */

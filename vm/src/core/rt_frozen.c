@@ -200,6 +200,7 @@ static void kqvm_frozen_helper_ask(kqvm_actor_registry_t* reg, const uint64_t* i
     for (size_t i = 0; i < n; i++) {
         if (ids[i] == KQVM_ACTOR_ROOT_ID) {
             pal_mutex_lock(reg->mutex);
+            reg->reply_generation++;
             pal_cond_broadcast(reg->reply_cond);
             pal_mutex_unlock(reg->mutex);
             continue;
