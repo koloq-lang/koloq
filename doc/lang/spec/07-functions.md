@@ -164,7 +164,13 @@ Error tests named `core/…` are in `tests/lang/core/programs/`; run-time tests 
    a method: call it"); a lambda that calls it is one (`|| -> string { t.name() }`).
    *(tested by `core/function_type`, `vmlang/163_fn_value_call_chain`,
    `native_fixes__function_values_in_composites`,
-   `classes__method_named_without_its_call`)*
+   `classes__method_named_without_its_call`)* A variable, a parameter or an attribute of
+   another type is not called, even when it hides a function or a method of its name (4.4
+   rule 2, 8.4 rule 1): it is a compile-time error (`KQC-E260`, "'notes' is an attribute of
+   type array<string>, not a function") that names the function it hides and how to reach
+   it (`global.notes()`, `self.area()`).
+   *(tested by `compiler_fixes__a_value_named_like_a_function_is_not_called`,
+   `compiler_fixes__a_function_hidden_by_a_value_is_called_through_global`)*
 2. **A lambda** `| p1 : T1, … | -> R { e }` is a function value whose body is one
    expression, `e`, whose value it returns. Without parameter it is written `|| -> R { e }`
    or `| | -> R { e }`. *(tested by `core/lambda_function`,
