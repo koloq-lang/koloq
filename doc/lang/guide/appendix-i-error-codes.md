@@ -1861,6 +1861,7 @@ No function of that name accepts the arguments of the call, or the arguments are
 - `Too many positional arguments: expected at most N, got M` — when the call also names arguments.
 - `Unknown parameter 'name'. Available arguments: a, b`
 - `Parameter count does not match` / `Parameter type does not match` — a call through a function value or a lambda.
+- `'name' is a variable of type T, not a function` (or `an attribute`, `a parameter`) — a call of a name that holds a value of another type. When the name hides a function of the module or a method of the class, the message adds ``: it hides the function 'name' of the module, called as `global.name(...)` `` (or ``the method 'name', called as `self.name(...)` ``), spec 7.5 rule 1.
 - `Wrong number of type arguments for generic function 'name'. Expected N, got M`
 - `Type T does not satisfy constraint C` — a type argument outside the constraint of a type parameter (`<T is int>`).
 - `` the lambda's types could be those of more than one 'ap': write them (`| x : T |`) `` — a lambda without parameter types given to an overloaded function (chapter 29).
