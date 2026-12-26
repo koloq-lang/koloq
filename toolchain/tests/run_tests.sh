@@ -358,7 +358,8 @@ changed_stages() {
             toolchain/tests/tutorial/*) echo tutorial ;;
             toolchain/tools/kqprof/*|toolchain/tests/prof/*|vm/src/core/profile.c|vm/include/kqvm/profile.h) echo koloq-prof ;;
             # The test engine and koloq-sweep: the gate's sweeps run on them; selfhost builds kqsweep.
-            toolchain/kqtc/check/*|toolchain/tools/kqsweep/*) echo selfhost ;;
+            toolchain/kqtc/check/*|toolchain/tests/check/*) echo unit selfhost ;;
+            toolchain/tools/kqsweep/*) echo selfhost ;;
             tests/pkg/*) echo pkgcli ;;
             tests/lang/core/*) echo corediag coderef tokref ;;
             # The VMs and the gate's own tests: the gate's (run_verification.sh).

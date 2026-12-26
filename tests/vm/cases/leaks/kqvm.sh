@@ -8,7 +8,8 @@
 real="${KQ_LEAKS_KQVM:?KQ_LEAKS_KQVM: the VM to run}"
 dir="${KQ_LEAKS_DIR:?KQ_LEAKS_DIR: where the reports go}"
 report="$(mktemp "$dir/run.XXXXXX")"
-out="$report.out"
+# not a run.* name: run.sh reads those as reports, and a killed run leaves this file
+out="$dir/out.${report##*.}"
 { echo "argv: $*"; echo "cwd: $PWD"; } > "$report"
 # MallocStackLogging, which leaks turns on, says so on the error output: not the program's
 leaks --atExit -- "$real" "$@" > "$out" 2> >(grep -v "MallocStackLogging" >&2)
