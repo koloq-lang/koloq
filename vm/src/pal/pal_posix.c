@@ -1351,9 +1351,27 @@ FILE* pal_fopen_read_write(const char* path) {
     return f;
 }
 
-/* mkdir -p, as os.makedirs(path, exist_ok=True): each prefix in turn, EEXIST
- * tolerated, any other failure fatal at once. Each directory created gets
- * `mode` (masked by the umask). */
+/* mkdir(path), an existing directory accepted -- a link to one too -- but not
+ * a file or anything else that is not a directory there (ENOTDIR). */
+static int pal_posix_mkdir_existing_ok(const char* path, mode_t mode) {
+    if (mkdir(path, mode) == 0) {
+        return 1;
+    }
+    if (errno != EEXIST) {
+        return 0;
+    }
+    struct stat st;
+    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        return 1;
+    }
+    errno = ENOTDIR;
+    return 0;
+}
+
+/* mkdir -p, as os.makedirs(path, exist_ok=True): each prefix in turn, an
+ * existing directory tolerated, any other failure fatal at once -- a file
+ * where a directory goes among them. Each directory created gets `mode`
+ * (masked by the umask). */
 static int pal_posix_mkdir_all(const char* path, mode_t mode) {
     char buf[4096];
     size_t len = strlen(path);
@@ -1366,12 +1384,12 @@ static int pal_posix_mkdir_all(const char* path, mode_t mode) {
             continue;
         }
         buf[i] = '\0';
-        if (buf[0] != '\0' && mkdir(buf, mode) != 0 && errno != EEXIST) {
+        if (buf[0] != '\0' && !pal_posix_mkdir_existing_ok(buf, mode)) {
             return 0;
         }
         buf[i] = '/';
     }
-    return mkdir(buf, mode) == 0 || errno == EEXIST;
+    return pal_posix_mkdir_existing_ok(buf, mode);
 }
 
 int pal_fs_mkdir(const char* path, int parents) {

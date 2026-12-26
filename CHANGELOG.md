@@ -9,6 +9,12 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`fs.mkdir_all(path)` throws when a file stands where the directory goes**, as `mkdir -p`
+  does: under Linux and macOS it accepted any existing entry as the directory, so
+  `fs.mkdir_all("taken")` over a file named `taken` returned without an error and created
+  nothing. It now throws `FsException` (`… not a directory (ENOTDIR)`); a directory that exists
+  already, or a symbolic link to one, is still accepted. A file in the place of a parent
+  (`taken/sub`), and the form with a `mode`, already threw.
 - **A `try` or a `match` every path of which returns no longer makes kqvm refuse the program**:
   a `return` in a `try`/`finally` placed in a `try`/`catch`, a `return` in each branch of a
   `match` placed in a `try`, or a `finally` that throws there, compiled to a jump past the
