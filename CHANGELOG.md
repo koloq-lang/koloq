@@ -9,6 +9,12 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`shell.LineReader` takes Ctrl-D and Ctrl-R at a terminal**: both were inserted in the line
+  as characters, so a prompt could not be left with Ctrl-D. Ctrl-D on an empty input now ends it
+  as the end of a redirected input does (`read_line` raises `ExitRequestedException`, and
+  `Shell.run` returns the last command's status); on a line that is not empty it deletes the
+  character under the cursor. Ctrl-R searches the history backwards, as in readline: Enter runs
+  the command found, Ctrl-G or Escape gives the line back.
 - **`lang.rtti.type_info<T>()`** gives the `TypeInfo` of a type argument, without a value: in a
   generic, the name of the type its parameter stands for, an actor interface included, where
   `type_of` on a nil reference says `Actor`.

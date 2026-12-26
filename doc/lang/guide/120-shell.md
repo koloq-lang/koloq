@@ -277,12 +277,34 @@ a familiar UNIX shell editing experience.
 | `Home` / `End` | Jump to beginning / end of the line |
 | `Up` / `Down` | Browse previous / next command history |
 | `Backspace` | Delete the character before the cursor |
+| `Ctrl-D` | On an empty input, end it; else delete the character under the cursor |
+| `Ctrl-R` | Search the command history backwards (below) |
 | `Tab` | Trigger auto-completion (a plain list of the proposals) |
 | `Enter` | Submit command line for execution |
 | `Ctrl-C` | Print `^C`, cancel the current input line and call `Shell.on_interrupt` |
 
 Without a terminal (input from a pipe or a file), the end of the input ends `run()` with
-the status of the last command.
+the status of the last command. At a terminal, `Ctrl-D` on an empty input does the same:
+`read_line` raises `shell.ExitRequestedException` for both. On a continuation line still
+empty, `Ctrl-D` returns the input as it is; on any other line it deletes the character under
+the cursor, and at the end of the line it does nothing.
+
+### Searching the History
+
+`Ctrl-R` shows ``(reverse-i-search)`':`` in place of the line. Each character typed goes into
+the text searched, and the newest command containing it is shown; `Backspace` shortens the
+text. The label reads `(failed reverse-i-search)` when no command matches.
+
+| Key | Effect on the search |
+|---|---|
+| `Ctrl-R` | Go to an older command that matches |
+| `Enter` | Run the command shown |
+| `Left`, `Right`, `Home`, `End` and the other editing keys | Keep the command shown, then act on it |
+| `Ctrl-G` or `Escape` | Give up: the line and the cursor come back as they were |
+| `Ctrl-C` | Cancel the input line, as at the prompt |
+
+The search reads `history`: `Shell` fills it, and a program that uses a `LineReader` on its
+own appends each line it wants to find again with `reader.history.append(line)`.
 
 `sh.reader.history` is a `shell.History(max_entries = 1000, file_path = "")`: every line
 `eval` runs is appended to it (not twice in a row), and with a `file_path` it is loaded
