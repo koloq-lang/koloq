@@ -9,6 +9,10 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`os.exit` while a thread waits in a read of a pipe no longer reads the table of open files
+  unguarded**: when an actor waited in such a read, the flush of the program's files went on
+  without the lock, and a file opened or closed at that moment could make it flush a stream
+  already closed. The flush now takes a lock of its own, never held across a read.
 - **`lang.actor.stop` no longer risks skipping `onStop`**: when the actor's worker took the
   stop request while the caller was still recording it, the interruption meant for the
   stopped message could fall on `onStop` itself, which then did not run to its end.

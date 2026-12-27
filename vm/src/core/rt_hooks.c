@@ -386,7 +386,7 @@ void kqvm_actor_run_one_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor,
             return;
         }
         actor->cpu.status = KQVM_STATUS_RUNNING;      /* after an interrupted message: onStop runs on a clean stack */
-        kqvm_actor_clear_stop_interrupted(reg, actor);   /* after the request: under its lock */
+        (void)kqvm_actor_take_stop_interrupted(reg, actor);   /* after the request: under its lock */
         KQVM_FLAG_STORE(&actor->cpu.interrupt_pending, 0);   /* asked of a message that ended first */
         if (actor->stop_requested == 0) {
             actor->stop_requested = 1;
@@ -833,10 +833,9 @@ void kqvm_actor_resume_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor, 
     /* its wait is over, however it ended: the arguments it lent and the receiver did not copy are
      * taken back before anything of it runs again (kqvm_value_transfer_lend) */
     kqvm_cpu_settle_lent(cpu);
-    if (actor->stop_interrupted) {
+    if (kqvm_actor_take_stop_interrupted(reg, actor)) {
         /* lang.actor.stop woke it from its wait: the message goes no further, no handler runs;
          * the stop marker first in its mailbox does the rest */
-        actor->stop_interrupted = 0;
         KQVM_FLAG_STORE(&cpu->interrupt_pending, 0);
         cpu->pending_wait_faulted = 0;
         cpu->pending_wait_timed_out = 0;

@@ -762,7 +762,7 @@ static void kqvm_actor_end_message(kqvm_actor_registry_t* reg, kqvm_actor_t* act
         if (cpu->status == KQVM_STATUS_TERMINATED) {
             /* lang.actor.stop reached the hook that just ran: the message ends where it stood,
              * its caller gets the stop, not a reply */
-            kqvm_actor_clear_stop_interrupted(reg, actor);
+            (void)kqvm_actor_take_stop_interrupted(reg, actor);
             kqvm_actor_abandon_message(reg, actor);
             return;
         }
@@ -884,7 +884,7 @@ static void kqvm_actor_drive_message(kqvm_actor_registry_t* reg, kqvm_actor_t* a
         }
     }
     if (cpu->status == KQVM_STATUS_TERMINATED) {
-        kqvm_actor_clear_stop_interrupted(reg, actor);   /* lang.actor.stop: the stop marker follows */
+        (void)kqvm_actor_take_stop_interrupted(reg, actor);   /* lang.actor.stop: the stop marker follows */
         kqvm_actor_abandon_message(reg, actor);
         return;
     }
