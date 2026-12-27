@@ -623,8 +623,14 @@ int pal_term_is_utf8(void);
 typedef struct pal_term_mode pal_term_mode_t;
 pal_term_mode_t* pal_term_raw_enter(void);
 
-/* Restores the state `saved` recorded and releases it. 1 on success. */
-int pal_term_raw_exit(pal_term_mode_t* saved);
+/* Restores the state `saved` recorded and releases it. 1 on success. Input not
+ * read yet stays for the next read, unless `discard` is set; entering raw mode
+ * never discards it. */
+int pal_term_raw_exit(pal_term_mode_t* saved, int discard);
+
+/* The smallest `cap` pal_term_read takes, so what reading one key asks for: one
+ * byte, and on Windows one character with room for a surrogate pair. */
+size_t pal_term_read_min(void);
 
 /* Reads what stdin has, at most `cap` bytes, waiting at most `timeout_ms`
  * (negative: no limit). Returns the byte count, 0 on timeout, -1 at end of
