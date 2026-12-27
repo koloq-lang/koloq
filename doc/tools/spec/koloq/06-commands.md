@@ -153,9 +153,9 @@ a dependency's options (`--version`, `--git`, `--tag`, `--rev`, `--branch`, `--s
    `store.Basket`); `--name` in `name`; `--kind` in `kind` -- `single`, `group`,
    `on-demand`, `private` or `actor-pool`, judged by the schema, not by the command line. Both
    `--name` and `--kind` are required.
-2. A package that declares no `[mesh]` and imports no module `mesh` is refused: the element
-   would have no effect (`[[bus.actor]] would have no effect: the package declares none of
-   [mesh]`). A `[[bus.actor]]` written inline (`bus = { … }`, `[bus] actor = [ … ]`) is
+2. A package that declares no `[mesh]` and imports neither the module `kam` nor `mesh` is
+   refused: the element would have no effect (`[[bus.actor]] would have no effect: the package
+   declares none of [mesh]`). A `[[bus.actor]]` written inline (`bus = { … }`, `[bus] actor = [ … ]`) is
    refused: `[[bus.actor]] is written inline in koloq.toml: edit it there`.
 3. The package's code is read from its sources as they are now, without a build, as
    `koloq-lsp` reads it for `koloq/actorClasses` (`koloq-lsp` 1.4), then the libraries it links;
