@@ -570,8 +570,30 @@ static void test_going_out(void) {
     send_ack(p.control[1], 1);
     CHECK(wait_queued(h, 0), "off the queue at its ACK");
 
-    /* not a frame of the data lane, or too large: refused */
+    /* a large one, alone: written in chunks, its content whole */
     size_t len = 0;
+    uint8_t* large = data_frame(KQVM_FRAME_MESSAGE, 2, "large", 150000, &len);
+    CHECK(post(h, "large", 150000, &number) == KQVM_LINK_POST_QUEUED && number == 2, "the large one queued");
+    size_t got = 0;
+    uint32_t rank = 0;
+    int last = 0;
+    while (!last) {
+        n = read_frame(p.data[1], b, sizeof b);
+        kqvm_frame_chunk_t c;
+        if (n == 0 || b[4] != KQVM_FRAME_CHUNK || kqvm_frame_read_chunk(b + 5, n - 5, &c) != KQVM_FRAME_OK) break;
+        if (c.frame != 2 || c.rank != rank || c.kind != KQVM_FRAME_MESSAGE || got + c.len > len - 5 ||
+            memcmp(c.bytes, large + 5 + got, c.len) != 0) break;
+        got += c.len;
+        rank++;
+        last = c.last;
+    }
+    CHECK(last && rank == 3 && got == len - 5, "three chunks, the content whole: %u chunks, %zu bytes", (unsigned)rank, got);
+    free(large);
+    CHECK(wait_queued(h, 1), "kept until its ACK");
+    send_ack(p.control[1], 2);
+    CHECK(wait_queued(h, 0), "off the queue at its ACK");
+
+    /* not a frame of the data lane, or too large: refused */
     uint8_t* odd = data_frame(KQVM_FRAME_ACK, 0, "", 0, &len);
     CHECK(kqvm_link_post(h, odd, len, NULL) == KQVM_LINK_POST_INVALID, "an ACK is not posted");
     CHECK(post(h, "too large", KQVM_LINK_MESSAGE_MAX, NULL) == KQVM_LINK_POST_INVALID, "a message too large is not posted");
@@ -619,6 +641,7 @@ typedef struct {
 
 static int g_gate_shut = 0;       /* under g_mutex */
 static int g_gate_reached = 0;    /* a write of the data lane stopped at the shut gate */
+static int g_gate_freed = 0;      /* the lanes' sessions freed: the link calls no operation any more */
 
 static long gated_read(void* tls, void* buf, size_t cap) {
     gated_lane_t* ln = (gated_lane_t*)tls;
@@ -663,6 +686,10 @@ static kqvm_link_node_check_t gated_peer_node(void* tls, const char* node) {
 
 static void gated_free(void* tls) {
     (void)tls;
+    pal_mutex_lock(g_mutex);
+    g_gate_freed++;
+    pal_cond_broadcast(g_cond);
+    pal_mutex_unlock(g_mutex);
 }
 
 static const kqvm_link_tls_ops_t g_gated_ops = {gated_read, gated_write, gated_pending,
@@ -741,6 +768,9 @@ static void test_interleaving(void) {
     closer_t cl;
     close_answered(h, &p, &cl);
     pairs_close_peer(&p);
+    /* no TLS operations again, as before this test: once the link's threads are done with them */
+    CHECK(wait_for(&g_gate_freed, 2), "both sessions freed");
+    kqvm_link_set_tls_ops(NULL);
 }
 
 /* A peer silent past the delay loses its link; one that writes a HEARTBEAT keeps it; the link's
