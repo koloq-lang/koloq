@@ -16,6 +16,25 @@ What the next published build brings, gathered here until it is cut.
   `ActorUnreachableException` still takes it. The system sets its `message`, `target`, `detail`,
   and a field `handled` of an enum type when it has one (`1` nothing handled, `2` it may have
   been); the first class given for an identity stays. A send pays nothing for it.
+- **A call to an actor of another node finds its method when the two programs do not number
+  their types alike**: the fingerprint by which a call names its method's signature hashed the
+  names the registry gives the types of its parameters and of its result, and a type without a
+  name of its own -- an array, a pointer, a tuple, a variant -- is named there by its rank in
+  its binary (`array#2`). Two programs compiled apart that met their arrays in another order
+  did not agree, and a call that takes or returns an `array<string>` ended in
+  `UnknownMessageException` (`the actor's node knows no such method`); between two runs of one
+  program, or by chance, the ranks were the same. The fingerprint now names such a type by what
+  it is made of (`array<string>`, `tuple<string,bool>`, the specification 14.2 rule 4), the
+  same in every program. **The fingerprint of a method whose signature has such a type, or an
+  alias of a primitive, is no longer the one earlier builds computed**: a node of this build
+  and a node of an earlier one do not find each other's such methods (they did only when
+  their ranks agreed); the fingerprints of the other methods and the frames' layout are
+  unchanged.
+- **`os.exit` ends the process even while a thread waits for input**: called from an actor while
+  `main` waited in `io.read_line` (or from `main` while an actor did, or read a pipe), the
+  process stayed until the input came, and took the line typed next as an answer. The exit now
+  flushes only what was written: standard output, error output and the files written to. A
+  program's test case can hold its standard input open (`stdin_open = true` in `cases.toml`).
 - **`shell.LineReader` takes Ctrl-D and Ctrl-R at a terminal**: both were inserted in the line
   as characters, so a prompt could not be left with Ctrl-D. Ctrl-D on an empty input now ends it
   as the end of a redirected input does (`read_line` raises `ExitRequestedException`, and

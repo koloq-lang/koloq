@@ -61,6 +61,15 @@ Tests named `loader/…` are the C tests of the loader, `vm/tests/test_vm_loader
    `fsig`) -- the types' names separated by `,`, without `self`, no `->R` for a method that
    returns nothing. `var` and `mov` on a parameter are not part of it: two methods that
    differ only by them have the same fingerprint.
+   A type is named there the same way in every program: a primitive by its name; a class, a
+   struct or an enum by its canonical name; a type without a name of its own by what it is made
+   of -- `array<string>`, `array<int32,4>`, `tuple<string,bool>`, `variant<int16,bool>` (a case
+   whose tag is not its rank written `tag:T`), `ptr<T>`, `future<T>`, `stream<T>`,
+   `fnobj(T,...)->R` --, an alias by what it stands for, a map `__koloq_map_ptr` whatever its
+   key and value types (the method's own name holds the key of its written signature). The
+   name a binary's registry gives a type without one (`array#2`, `rtti.md` §5) is its rank in
+   that binary and is never part of the fingerprint. *(tested by `net.link/`
+   "signature_names")*
 
 ## 14.3 What a virtual machine accepts
 
