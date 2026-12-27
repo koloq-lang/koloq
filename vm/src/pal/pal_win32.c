@@ -3437,13 +3437,15 @@ pal_term_mode_t* pal_term_raw_enter(void) {
     if (saved->has_out) {
         SetConsoleMode(out, saved->out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN);
     }
-    FlushConsoleInputBuffer(in); /* TCSAFLUSH: pending input is discarded */
     return saved;
 }
 
-int pal_term_raw_exit(pal_term_mode_t* saved) {
+int pal_term_raw_exit(pal_term_mode_t* saved, int discard) {
     if (saved == NULL) {
         return 0;
+    }
+    if (discard) {
+        FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
     }
     int ok = SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), saved->in_mode) != 0;
     if (saved->has_out) {
@@ -3451,6 +3453,10 @@ int pal_term_raw_exit(pal_term_mode_t* saved) {
     }
     free(saved);
     return ok;
+}
+
+size_t pal_term_read_min(void) {
+    return 6; /* two UTF-16 units, see pal_win32_read_console */
 }
 
 /* Milliseconds left before `deadline` (GetTickCount64 time), INFINITE when
