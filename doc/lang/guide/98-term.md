@@ -172,6 +172,9 @@ try {
 ```
 
 `guard.is_active()` says whether raw mode is still on; `exit()` a second time does nothing.
+Neither entering raw mode nor leaving it discards what was typed ahead: the next read gets
+it. The one exception is a session that received mouse events, whose unread input is dropped
+on `exit()`.
 `KeyEvent` exposes the fields `key` (a `Key`), `ch` (`char`), `text` (the raw bytes
 of the keypress), `ctrl` and `alt`. Key combinations using the Alt modifier (e.g. `Alt+F`)
 set `alt` to `true` with the corresponding character in `ch`. `read_key(timeout_ms)` returns
