@@ -850,8 +850,14 @@ void kqvm_actor_resume_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor, 
                 actor->await_results = NULL;
             }
             actor->await_active = 0;
-            actor->blocking_correlation_id = 0;
         }
+        /* a `_timeout` await of futures: its deadline and its place among those woken by any
+         * reply go too, or one of them would wake the actor again, with no message to resume */
+        if (actor->await_timer_armed) {
+            (void)kqvm_actor_registry_timeout_waiter(reg, actor->await_gate_correlation_id, actor, 0);
+            actor->await_timer_armed = 0;
+        }
+        kqvm_actor_registry_remove_peek_waiter(reg, actor);
         kqvm_actor_abandon_message(reg, actor);
         return;
     }
@@ -1159,7 +1165,7 @@ int kqvm_actor_wait_for_correlation(kqvm_cpu_t* cpu, uint64_t correlation_id, ui
         (void)kqvm_timer_manager_arm_internal_wait(cpu->actor_registry->timers, cpu->actor_id, correlation_id,
                                                   deadline_ns);
     }
-    kqvm_cpu_request_yield(cpu);
+    kqvm_cpu_request_yield(cpu, correlation_id);
     return 1;
 }
 

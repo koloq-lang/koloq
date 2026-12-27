@@ -9,6 +9,11 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`lang.actor.stop` ends every wait of the actor it stops**: a stop that landed while the
+  actor's message was about to wait, or on an actor in an `await ... within` of
+  `all_responses` or `first_response`, left it waiting for its reply or its time limit; one
+  that landed as a `time.sleep` or a read was starting could instead end the program with the
+  fault of that native. The stop read the actor's wait while the actor wrote it.
 - **A call that leaves out an argument whose default is a map takes the default when the function
   comes from a library**: `texts : map<string, string> = {}` (or `{"a": "b"}`) on a function or a
   method of a library, called by an importer without that argument, failed with `KQC-E260`
