@@ -192,6 +192,11 @@ KQVM_BUILD_FLAGS := $(CC) $(CFLAGS) $(LDFLAGS)
 KQVM_FLAGS_STAMP := bin/build-flags.h
 $(shell mkdir -p bin && printf '/* kqvm built with: %s */\n' '$(subst ','\'',$(KQVM_BUILD_FLAGS))' > $(KQVM_FLAGS_STAMP).new && { cmp -s $(KQVM_FLAGS_STAMP).new $(KQVM_FLAGS_STAMP) || mv $(KQVM_FLAGS_STAMP).new $(KQVM_FLAGS_STAMP); }; rm -f $(KQVM_FLAGS_STAMP).new)
 KQVM_HEADERS := $(wildcard include/kqvm/*.h) $(KQVM_FLAGS_STAMP)
+# The OpenSSL archives a given KQVM_OPENSSL_PREFIX holds: a prerequisite of every binary, so that
+# `build/deps_openssl.sh` rebuilding them relinks kqvm (the recipes drop them from the link line:
+# LDFLAGS says how OpenSSL is linked).
+KQVM_OPENSSL_DEPS := $(wildcard $(KQVM_OPENSSL_PREFIX)/lib/libssl.a $(KQVM_OPENSSL_PREFIX)/lib/libcrypto.a)
+KQVM_HEADERS += $(KQVM_OPENSSL_DEPS)
 
 CORE_SRC := src/core/value.c src/core/memory.c src/core/rtti.c src/core/loader.c src/core/dynlib.c src/core/dynlib_load.c src/core/frozen.c src/core/rt_frozen.c src/core/determinism.c src/core/metadata.c src/core/compat.c src/core/timespan.c src/core/debuginfo.c src/core/deepcopy.c src/core/runtime.c src/core/io_reactor.c src/core/rt_values.c src/core/rt_objects.c src/core/rt_actors.c src/core/call_context.c src/core/rt_admin.c src/core/rt_hooks.c src/core/rt_natives.c src/core/rt_await.c src/core/rt_scheduler.c src/core/rt_signal.c src/core/rt_watch.c src/core/rt_reply.c src/core/rt_signals.c src/core/cpu.c src/core/program.c src/core/verify.c src/core/native_ids.c src/core/native_mask.c src/core/reflect_boxes.c src/core/actor_glue.c src/core/frame.c src/core/link.c src/core/rt_link.c src/core/rt_remote.c src/core/profile.c src/core/kit.c src/core/debug.c src/debug/dap_json.c src/debug/dap_server.c src/debug/dap_breakpoints.c src/debug/dap_stops.c src/debug/dap_variables.c src/debug/dap_evaluate.c src/debug/dap_memory.c src/gc/gc.c src/gc/trace.c src/gc/compact.c src/actor/actor.c src/actor/actor_config.c src/native/math_natives.c src/native/io_natives.c src/native/random_natives.c src/native/convert_natives.c src/native/text_natives.c src/native/hash_natives.c src/native/time_natives.c src/native/os_natives.c src/native/sys_natives.c src/native/signal_natives.c src/native/rtti_natives.c src/native/serialize_natives.c src/native/log_natives.c src/native/resource_natives.c src/native/vm_natives.c src/native/metrics_natives.c src/native/fs_natives.c src/native/fs_watch_natives.c src/native/compress_natives.c src/native/process_natives.c src/native/unicode_natives.c src/native/unicode_data/unicode_table_category.c src/native/unicode_data/unicode_table_width.c src/native/unicode_data/unicode_table_combining.c src/native/unicode_data/unicode_table_decimal.c src/native/unicode_data/unicode_table_decomp.c src/native/unicode_data/unicode_table_case.c src/native/unicode_names.c src/native/term_natives.c src/native/tz_natives.c src/native/gc_natives.c src/native/map_natives.c src/native/regex_natives.c src/native/crypto_natives.c src/native/crypto_adv_natives.c src/native/crypto_pkey_natives.c src/native/crypto_lite_natives.c src/native/net_natives.c src/native/tls_natives.c src/native/link_natives.c src/native/ffi_natives.c src/native/dynlib_natives.c src/native/reflect_natives.c $(KQVM_BLAKE3_LIB)
 
@@ -241,13 +246,13 @@ $(KQVM_BLAKE3_LIB): $(KQVM_BLAKE3_SRC)
 
 bin/kqvm: src/main.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 # Debug: identical sources, KQVM_ENABLE_DEBUG=1. One codebase, two
 # binaries, never two implementations.
 bin/kqvm-dbg: src/main.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -DKQVM_ENABLE_DEBUG=1 -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -DKQVM_ENABLE_DEBUG=1 -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 # Profiler: identical sources, KQVM_ENABLE_PROFILE=1 (include/kqvm/profile.h): a calling context
 # tree -- per function its inclusive and self time, instructions, calls and allocations, natives
@@ -263,7 +268,7 @@ bin/kqvm-dbg: src/main.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 # by `all`, never in the gate.
 bin/kqvm-prof: src/main.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -DKQVM_ENABLE_PROFILE=1 -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -DKQVM_ENABLE_PROFILE=1 -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 # The measuring helper of the signing bench (bench/signature/, see its
 # README.md): runs a command for its wall time, peak RSS and status,
@@ -281,29 +286,29 @@ bin/kqvm_proto: proto/kqvm_proto.c
 
 bin/test_vm_core: tests/test_vm_core.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_vm_loader: tests/test_vm_loader.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_vm_objects: tests/test_vm_objects.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_vm_gc: tests/test_vm_gc.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 # The same two under GC stress (a young collection every 64 allocations, as
 # bin/kqvm_gcstress): the frames' roots are walked at nearly every allocation.
 bin/test_vm_gc_stress: tests/test_vm_gc.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -DKQVM_GC_STRESS=64 -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -DKQVM_GC_STRESS=64 -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_vm_objects_stress: tests/test_vm_objects.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -DKQVM_GC_STRESS=64 -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -DKQVM_GC_STRESS=64 -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 # The frame-register VM under the compaction stress of bin/kqvm_compactstress
 # (the heap compacted every 128 allocations: a slot the compactor fails to
@@ -311,94 +316,94 @@ bin/test_vm_objects_stress: tests/test_vm_objects.c $(PAL_SRC) $(CORE_SRC) $(KQV
 # shows up) and under ASan with the heap validator, as bin/kqvm_asan_compactstress.
 bin/test_vm_gc_compactstress: tests/test_vm_gc.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -DKQVM_GC_STRESS=64 -DKQVM_GC_COMPACT_STRESS=128 -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -DKQVM_GC_STRESS=64 -DKQVM_GC_COMPACT_STRESS=128 -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_vm_objects_compactstress: tests/test_vm_objects.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -DKQVM_GC_STRESS=64 -DKQVM_GC_COMPACT_STRESS=128 -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -DKQVM_GC_STRESS=64 -DKQVM_GC_COMPACT_STRESS=128 -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_vm_gc_asan: tests/test_vm_gc.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
 	$(CC) $(KQVM_SANITIZER_CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=undefined \
 	  -DKQVM_GC_STRESS=64 -DKQVM_GC_COMPACT_STRESS=128 -DKQVM_HEAP_VALIDATE \
-	  -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	  -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 	@rm -rf $@.dSYM
 
 bin/test_vm_objects_asan: tests/test_vm_objects.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
 	$(CC) $(KQVM_SANITIZER_CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=undefined \
 	  -DKQVM_GC_STRESS=64 -DKQVM_GC_COMPACT_STRESS=128 -DKQVM_HEAP_VALIDATE \
-	  -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	  -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 	@rm -rf $@.dSYM
 
 bin/test_vm_exceptions: tests/test_vm_exceptions.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_vm_actors: tests/test_vm_actors.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_vm_actors_sched: tests/test_vm_actors_sched.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_vm_actors_timers: tests/test_vm_actors_timers.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_vm_actors_pool: tests/test_vm_actors_pool.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_vm_actors_supervision: tests/test_vm_actors_supervision.c tests/kqvm_test_support.h $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_vm_actors_hooks: tests/test_vm_actors_hooks.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_vm_streams: tests/test_vm_streams.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 # The frames of a link between two nodes, and their values written as an image writes them.
 bin/test_frames: tests/test_frames.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 # A link to another node over two pairs of local sockets, the other node played by hand.
 bin/test_link: tests/test_link.c tests/test_socketpair.h $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_vm_proxies: tests/test_vm_proxies.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_vm_remote: tests/test_vm_remote.c tests/test_socketpair.h $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_vm_views: tests/test_vm_views.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_vm_modules: tests/test_vm_modules.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_vm_views_compactstress: tests/test_vm_views.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -DKQVM_GC_STRESS=64 -DKQVM_GC_COMPACT_STRESS=128 -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -DKQVM_GC_STRESS=64 -DKQVM_GC_COMPACT_STRESS=128 -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 # GC stress: identical sources, a young collection every 64 allocations
 # (src/gc/gc.c's own KQVM_GC_STRESS comment says what this is for). Built on
 # demand for `koloq-sweep --vm vm/bin/kqvm_gcstress`, never by `all`.
 bin/kqvm_gcstress: src/main.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -DKQVM_GC_STRESS=64 -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -DKQVM_GC_STRESS=64 -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 # The capture stress (Actor Mesh 19.7 rule 1): identical sources, each actor captured after
 # each message, its state dropped and made again from the image, in place; and each actor parked
@@ -407,20 +412,20 @@ bin/kqvm_gcstress: src/main.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 # `koloq-sweep --vm vm/bin/kqvm_capstress`, never by `all`.
 bin/kqvm_capstress: src/main.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -DKQVM_CAPTURE_STRESS=1 -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -DKQVM_CAPTURE_STRESS=1 -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 # The write barrier's verifier: the GC stress build
 # whose young collections also make the young mark and stop on a young object it missed and the
 # full mark reached (a write the barrier does not see), naming it and what holds it.
 bin/kqvm_gcverify: src/main.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -DKQVM_GC_STRESS=64 -DKQVM_GC_VERIFY=1 -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -DKQVM_GC_STRESS=64 -DKQVM_GC_VERIFY=1 -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 # The same verifier at the release's collection rate: for the tools (kqc on kqtc, kqdis, koloq),
 # whose heaps make a collection every 64 allocations too slow to run.
 bin/kqvm_gcverify_tools: src/main.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -DKQVM_GC_VERIFY=1 -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -DKQVM_GC_VERIFY=1 -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 # ASan+UBSan: identical sources again, the third binary the verification
 # sweep runs (`koloq-sweep --vm vm/bin/kqvm_asan`). A target rather
@@ -432,13 +437,13 @@ bin/kqvm_gcverify_tools: src/main.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 # -O1 -g, not -O2 -flto: sanitizer reports need frames, and LTO loses them.
 bin/kqvm_asan: src/main.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(KQVM_SANITIZER_CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(KQVM_SANITIZER_CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 # The fuzzing harness of the loader and the load-time verifier (fuzz/fuzz_loader.c):
 # ASan + UBSan like bin/kqvm_asan, not in `all` nor `test` -- a campaign is run by hand.
 bin/fuzz_loader: fuzz/fuzz_loader.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(KQVM_SANITIZER_CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(KQVM_SANITIZER_CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 # ASan+UBSan AND GC stress together -- the combination neither of the two
 # binaries above gives you. A collector bug that only fires under stress is
@@ -449,19 +454,19 @@ bin/kqvm_asan_gcstress: src/main.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
 	$(CC) $(KQVM_SANITIZER_CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=undefined \
 	  -DKQVM_GC_STRESS=64 \
-	  -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	  -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 # ThreadSanitizer: the races between the actors' workers, the
 # supervision and the registry. On demand, never by `all`; TSan cannot be
 # combined with ASan. Run with TSAN_OPTIONS="halt_on_error=0 log_path=<dir>/r".
 bin/kqvm_tsan: src/main.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(KQVM_SANITIZER_CFLAGS) -fsanitize=thread -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(KQVM_SANITIZER_CFLAGS) -fsanitize=thread -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 # kqvm-dbg under ThreadSanitizer: the debug adapter's threads (tests/vm/tsan/run.sh, the DAP sessions).
 bin/kqvm-dbg_tsan: src/main.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(KQVM_SANITIZER_CFLAGS) -fsanitize=thread -DKQVM_ENABLE_DEBUG=1 -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(KQVM_SANITIZER_CFLAGS) -fsanitize=thread -DKQVM_ENABLE_DEBUG=1 -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 # The frame-register VM's actor tests under ThreadSanitizer:
 # workers, timers, named pools, supervision, message hooks. `make tsan2` builds
@@ -470,7 +475,7 @@ bin/kqvm-dbg_tsan: src/main.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 TSAN2_TESTS := test_vm_actors_sched test_vm_actors_timers test_vm_actors_pool test_vm_actors_supervision test_vm_actors_hooks
 bin/tsan2/%: tests/%.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin/tsan2
-	$(CC) $(KQVM_SANITIZER_CFLAGS) -fsanitize=thread -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(KQVM_SANITIZER_CFLAGS) -fsanitize=thread -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 tsan2: $(addprefix bin/tsan2/,$(TSAN2_TESTS))
 	@for t in $(TSAN2_TESTS); do ./bin/tsan2/$$t || exit 1; done
 
@@ -483,13 +488,13 @@ tsan2: $(addprefix bin/tsan2/,$(TSAN2_TESTS))
 # a young collection every 64 allocations and the heap validator.
 bin/kqvm_compactstress: src/main.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -DKQVM_GC_COMPACT_STRESS=128 -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -DKQVM_GC_COMPACT_STRESS=128 -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/kqvm_asan_compactstress: src/main.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
 	$(CC) $(KQVM_SANITIZER_CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=undefined \
 	  -DKQVM_GC_STRESS=64 -DKQVM_GC_COMPACT_STRESS=128 -DKQVM_HEAP_VALIDATE \
-	  -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	  -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 # The launcher of the tools that run on the VM (macOS, Linux), copied under each tool's
 # name by the tools step; standalone, libc only (src/launcher/koloq_launcher_posix.c).
@@ -517,59 +522,59 @@ bin/test_launcher_posix: tests/test_launcher_posix.c bin/koloq-launcher
 
 bin/test_pal: tests/test_pal.c $(PAL_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_poller: tests/test_poller.c $(PAL_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_rtti_facts: tests/test_rtti_facts.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_value: tests/test_value.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_gc: tests/test_gc.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_gc_trace: tests/test_gc_trace.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_gc_roots: tests/test_gc_roots.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_gc_sweep: tests/test_gc_sweep.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_gc_collect: tests/test_gc_collect.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_gc_compact: tests/test_gc_compact.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_gc_wiring: tests/test_gc_wiring.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_actor: tests/test_actor.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_mem_shared: tests/test_mem_shared.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 bin/test_frozen: tests/test_frozen.c $(PAL_SRC) $(CORE_SRC) $(KQVM_HEADERS)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $(filter-out %.h,$^) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^) $(LDFLAGS)
 
 # The character names live in an external file (unicode_names.dat) that the VM
 # finds through KOLOQ_STD_LIB. This test must read the COMMITTED data, not
@@ -658,12 +663,12 @@ bin/wasm/blake3.a: $(KQVM_BLAKE3_SRC)
 bin/wasm/node/kqvm.js: $(KQVM_WASM_SRC) bin/wasm/blake3.a $(KQVM_HEADERS)
 	@mkdir -p $(dir $@)
 	$(EMCC) $(KQVM_WASM_CFLAGS) -Iinclude -isystem third_party/blake3 -D_DEFAULT_SOURCE= $(KQVM_WASM_MODULES) \
-	    $(KQVM_WASM_LDFLAGS) -sNODERAWFS=1 -o $@ $(filter-out %.h,$^)
+	    $(KQVM_WASM_LDFLAGS) -sNODERAWFS=1 -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^)
 
 bin/wasm/web/kqvm.js: $(KQVM_WASM_SRC) bin/wasm/blake3.a $(KQVM_HEADERS)
 	@mkdir -p $(dir $@)
 	$(EMCC) $(KQVM_WASM_CFLAGS) -Iinclude -isystem third_party/blake3 -D_DEFAULT_SOURCE= $(KQVM_WASM_MODULES) \
-	    $(KQVM_WASM_LDFLAGS) $(KQVM_WASM_WEB) -o $@ $(filter-out %.h,$^)
+	    $(KQVM_WASM_LDFLAGS) $(KQVM_WASM_WEB) -o $@ $(filter-out %.h $(KQVM_OPENSSL_DEPS),$^)
 
 clean:
 	rm -rf bin
