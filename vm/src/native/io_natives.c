@@ -121,7 +121,13 @@
 static void kqvm_io_file_retain(uint64_t handle);
 static void kqvm_io_file_release(uint64_t handle);
 
+/* Two locks for the table below. g_kqvm_io_file_mutex serialises the file natives and is held
+ * across a transfer, so for as long as a read of a pipe waits. g_kqvm_io_table_mutex guards
+ * what kqvm_io_flush_outputs reads -- the slots, their count, their last transfer -- and is
+ * never held across a transfer: they change under both (taken in that order), and are read
+ * under either. */
 static pal_mutex_t* g_kqvm_io_file_mutex = NULL;
+static pal_mutex_t* g_kqvm_io_table_mutex = NULL;
 static pal_mutex_t* g_kqvm_io_redirect_mutex = NULL;   /* the saved descriptors below */
 static FILE** g_kqvm_io_file_slots = NULL;
 static uint32_t* g_kqvm_io_file_refs = NULL;   /* per slot: the File objects that own it (gc.h) */
@@ -134,6 +140,9 @@ static size_t g_kqvm_io_file_slot_cap = 0;
 void kqvm_io_module_init(void) {
     if (g_kqvm_io_file_mutex == NULL) {
         g_kqvm_io_file_mutex = pal_mutex_create();
+    }
+    if (g_kqvm_io_table_mutex == NULL) {
+        g_kqvm_io_table_mutex = pal_mutex_create();
     }
     if (g_kqvm_io_redirect_mutex == NULL) {
         g_kqvm_io_redirect_mutex = pal_mutex_create();
@@ -157,6 +166,8 @@ void kqvm_io_module_destroy(void) {
     g_kqvm_io_file_slot_cap = 0;
     pal_mutex_destroy(g_kqvm_io_file_mutex);
     g_kqvm_io_file_mutex = NULL;
+    pal_mutex_destroy(g_kqvm_io_table_mutex);
+    g_kqvm_io_table_mutex = NULL;
     pal_mutex_destroy(g_kqvm_io_redirect_mutex);
     g_kqvm_io_redirect_mutex = NULL;
 }
@@ -166,6 +177,7 @@ void kqvm_io_module_destroy(void) {
  * same design point as hash_natives.c's own streaming-state table.
  */
 static int64_t kqvm_io_file_open_locked(FILE* fh) {
+    pal_mutex_lock(g_kqvm_io_table_mutex);
     if (g_kqvm_io_file_slot_count == g_kqvm_io_file_slot_cap) {
         size_t new_cap = (g_kqvm_io_file_slot_cap == 0) ? 8 : g_kqvm_io_file_slot_cap * 2;
         g_kqvm_io_file_slots = (FILE**)realloc(g_kqvm_io_file_slots, new_cap * sizeof(FILE*));
@@ -177,7 +189,9 @@ static int64_t kqvm_io_file_open_locked(FILE* fh) {
     g_kqvm_io_file_refs[g_kqvm_io_file_slot_count] = 0;
     g_kqvm_io_file_last[g_kqvm_io_file_slot_count] = 0;
     g_kqvm_io_file_slot_count++;
-    return (int64_t)g_kqvm_io_file_slot_count;
+    int64_t handle = (int64_t)g_kqvm_io_file_slot_count;
+    pal_mutex_unlock(g_kqvm_io_table_mutex);
+    return handle;
 }
 
 /* Caller must hold g_kqvm_io_file_mutex. Before a transfer `op` on the open handle `handle`
@@ -190,7 +204,10 @@ static void kqvm_io_file_turn_locked(int64_t handle, FILE* fh, uint8_t op) {
     } else if (*last == KQVM_IO_READ && op == KQVM_IO_WRITE) {
         fseek(fh, 0, SEEK_CUR);
     }
+    /* after the fflush: a stream marked as read is one kqvm_io_flush_outputs leaves alone */
+    pal_mutex_lock(g_kqvm_io_table_mutex);
     *last = op;
+    pal_mutex_unlock(g_kqvm_io_table_mutex);
 }
 
 /* Caller must hold g_kqvm_io_file_mutex. NULL for an unknown/closed
@@ -216,6 +233,15 @@ static void kqvm_io_file_retain(uint64_t handle) {
     pal_mutex_unlock(g_kqvm_io_file_mutex);
 }
 
+/* Caller must hold g_kqvm_io_file_mutex, `handle` an open one. Closed under the table lock, so
+ * that kqvm_io_flush_outputs never flushes a stream being closed. */
+static void kqvm_io_file_close_locked(int64_t handle) {
+    pal_mutex_lock(g_kqvm_io_table_mutex);
+    fclose(g_kqvm_io_file_slots[handle - 1]);
+    g_kqvm_io_file_slots[handle - 1] = NULL;
+    pal_mutex_unlock(g_kqvm_io_table_mutex);
+}
+
 /* The collector freed a File: at its last owner the file is closed, as `close` closes it -- a
  * File dropped without `close()` kept its descriptor until the process ended. */
 static void kqvm_io_file_release(uint64_t handle) {
@@ -225,8 +251,7 @@ static void kqvm_io_file_release(uint64_t handle) {
     pal_mutex_lock(g_kqvm_io_file_mutex);
     if (handle >= 1 && handle <= (uint64_t)g_kqvm_io_file_slot_count && g_kqvm_io_file_refs[handle - 1] > 0 &&
         --g_kqvm_io_file_refs[handle - 1] == 0 && g_kqvm_io_file_slots[handle - 1] != NULL) {
-        fclose(g_kqvm_io_file_slots[handle - 1]);
-        g_kqvm_io_file_slots[handle - 1] = NULL;
+        kqvm_io_file_close_locked((int64_t)handle);
     }
     pal_mutex_unlock(g_kqvm_io_file_mutex);
 }
@@ -563,8 +588,7 @@ static int kqvm_native_io_file_close(kqvm_cpu_t* cpu) {
     pal_mutex_lock(g_kqvm_io_file_mutex);
     int64_t handle = handle_v.as.i64;
     if (handle >= 1 && handle <= (int64_t)g_kqvm_io_file_slot_count && g_kqvm_io_file_slots[handle - 1] != NULL) {
-        fclose(g_kqvm_io_file_slots[handle - 1]);
-        g_kqvm_io_file_slots[handle - 1] = NULL;
+        kqvm_io_file_close_locked(handle);
     }
     pal_mutex_unlock(g_kqvm_io_file_mutex);
     return 1;
@@ -1649,26 +1673,19 @@ void kqvm_io_flush_outputs(void) {
     fflush(stdout);
     fflush(stderr);
 #if KQVM_ENABLE_IO
-    if (g_kqvm_io_file_mutex == NULL) {
+    if (g_kqvm_io_table_mutex == NULL) {
         return;
     }
-    /* The mutex is held across a file's transfer, so by an actor waiting in a read of a pipe
-     * for as long as nothing comes: tried for a moment, then the table is read without it
-     * (its holder is waiting, and no one else can change the table meanwhile). */
-    int locked = pal_mutex_trylock(g_kqvm_io_file_mutex);
-    for (int i = 0; i < 100 && !locked; i++) {
-        pal_sleep_ms(1);
-        locked = pal_mutex_trylock(g_kqvm_io_file_mutex);
-    }
-    /* Only a stream whose last transfer was a write can hold output (a turn to a read flushes
-     * it first): one being read is left alone, its lock is the reader's. */
+    /* The table lock only: g_kqvm_io_file_mutex may be held by an actor waiting in a read of a
+     * pipe for as long as nothing comes. Only a stream whose last transfer was a write can hold
+     * output (a turn to a read flushes it first): one being read is left alone, its lock is the
+     * reader's. */
+    pal_mutex_lock(g_kqvm_io_table_mutex);
     for (size_t i = 0; i < g_kqvm_io_file_slot_count; i++) {
         if (g_kqvm_io_file_slots[i] != NULL && g_kqvm_io_file_last[i] == KQVM_IO_WRITE) {
             fflush(g_kqvm_io_file_slots[i]);
         }
     }
-    if (locked) {
-        pal_mutex_unlock(g_kqvm_io_file_mutex);
-    }
+    pal_mutex_unlock(g_kqvm_io_table_mutex);
 #endif
 }

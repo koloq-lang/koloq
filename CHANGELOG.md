@@ -14,6 +14,33 @@ What the next published build brings, gathered here until it is cut.
   read`), and a call that gave one as an argument was refused on the actor's node. The node that
   reads the message now finds its own type by what the tuple is made of (`tuple<string,bool>`),
   as it is numbered differently in each program.
+- **`lang.actor.stop` ends every wait of the actor it stops**: a stop that landed while the
+  actor's message was about to wait, or on an actor in an `await ... within` of
+  `all_responses` or `first_response`, left it waiting for its reply or its time limit; one
+  that landed as a `time.sleep` or a read was starting could instead end the program with the
+  fault of that native. The stop read the actor's wait while the actor wrote it.
+- **A call that leaves out an argument whose default is a map takes the default when the function
+  comes from a library**: `texts : map<string, string> = {}` (or `{"a": "b"}`) on a function or a
+  method of a library, called by an importer without that argument, failed with `KQC-E260`
+  (`No matching function for call`): the library's metadata did not carry the map, so the
+  importer saw a parameter without a default. It now writes it as a list of `(key, value)`
+  tuples (the metadata format gets no new code), and the call builds a new map of the
+  parameter's type from it. Within one module the default already worked. **A library has to be
+  built again** for its map defaults to be used by its importers; built again, the API
+  fingerprint of each such function holds its default, so a binary built against the library
+  built by an earlier build is refused by it and is compiled again (no standard library
+  function has such a parameter).
+- **`net.link.remote_raising<I, E>`: the library that makes a reference chooses the class of an
+  unreachable actor.** A call through a reference it makes raises `E`, a class that derives from
+  `ActorUnreachableException`, where it raised `ActorUnreachableException`: no link to the node,
+  the link lost while the call waits, the actor not on the node. A `catch` of
+  `ActorUnreachableException` still takes it. The system sets its `message`, `target`, `detail`,
+  and a field `handled` of an enum type when it has one (`1` nothing handled, `2` it may have
+  been); the first class given for an identity stays. A send pays nothing for it.
+- **`os.exit` while a thread waits in a read of a pipe no longer reads the table of open files
+  unguarded**: when an actor waited in such a read, the flush of the program's files went on
+  without the lock, and a file opened or closed at that moment could make it flush a stream
+  already closed. The flush now takes a lock of its own, never held across a read.
 - **`lang.actor.stop` no longer risks skipping `onStop`**: when the actor's worker took the
   stop request while the caller was still recording it, the interruption meant for the
   stopped message could fall on `onStop` itself, which then did not run to its end.
@@ -95,6 +122,16 @@ What the next published build brings, gathered here until it is cut.
   Status, …) { total.ok += 1 }` changed nothing for its caller, without a word. The message says
   what to write: return the struct and let the caller assign it, or make the type a class (spec
   7.2 rule 7). A tuple parameter is checked the same way.
+- **`koloq build` refuses a factory the package does not export**: the `factory` of an anchored
+  "on-demand" or "actor-pool" name (and a `prepare`) must be a function the package exports, of
+  the signature the schema gives; one its sources declare without `export` was told "not a
+  function of the package", and is now refused as such, with `KAM-E102`. Each message of a
+  factory names the package and says the signature expected: `factory: make is not a function
+  of the package app, expected fn (string) -> app.Holder`, `… make is a function the package app
+  does not export, expected export fn (string) -> app.Holder`, `… make of the package app is
+  fn () -> app.Holder, not fn (string) -> app.Holder` (spec `koloq` 2.19 rule 8).
+  `koloq add bus-actor` refuses it the same way, and no longer writes a second function of
+  its name.
 - **`koloq add bus-actor <Class> --name <name> --kind <kind>` publishes an actor class on the
   bus without an editor**: it writes the `[[bus.actor]]` element in `koloq.toml` and, for an
   anchored "on-demand" or "actor-pool", a factory of the right signature in the file of the

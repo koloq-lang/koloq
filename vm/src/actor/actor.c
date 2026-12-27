@@ -1774,6 +1774,18 @@ void kqvm_actor_registry_add_peek_waiter(kqvm_actor_registry_t* reg, kqvm_actor_
     pal_mutex_unlock(reg->mutex);
 }
 
+void kqvm_actor_registry_remove_peek_waiter(kqvm_actor_registry_t* reg, const kqvm_actor_t* waiter) {
+    pal_mutex_lock(reg->mutex);
+    size_t kept = 0;
+    for (size_t i = 0; i < reg->peek_waiter_count; i++) {
+        if (reg->peek_waiters[i] != waiter) {
+            reg->peek_waiters[kept++] = reg->peek_waiters[i];
+        }
+    }
+    reg->peek_waiter_count = kept;
+    pal_mutex_unlock(reg->mutex);
+}
+
 int kqvm_actor_registry_timeout_waiter(kqvm_actor_registry_t* reg, uint64_t correlation_id,
                                        kqvm_actor_t* expected_waiter, int keep) {
     pal_mutex_lock(reg->mutex);
@@ -2530,6 +2542,7 @@ static void kqvm_actor_proxy_free(kqvm_actor_proxy_t* p) {
     free(p->url);
     free(p->lost_detail);
     free(p->contract);
+    free(p->unreachable_class);
     free(p);
 }
 
@@ -2587,6 +2600,36 @@ int kqvm_actor_proxy_set_link(kqvm_actor_registry_t* reg, uint64_t id, uint64_t 
     }
     pal_mutex_unlock(reg->proxy_mutex);
     return p != NULL;
+}
+
+int kqvm_actor_proxy_set_unreachable_class(kqvm_actor_registry_t* reg, uint64_t id, const char* name) {
+    if (reg == NULL || reg->proxy_mutex == NULL || name == NULL || name[0] == '\0') {
+        return 0;
+    }
+    pal_mutex_lock(reg->proxy_mutex);
+    kqvm_actor_proxy_t* p = kqvm_actor_proxy_find_locked(reg, id);
+    int ok = p != NULL;
+    if (ok && p->unreachable_class == NULL) {
+        /* the first class given stays, whichever actor gives the next: the same outcome in any order */
+        p->unreachable_class = strdup(name);
+        ok = p->unreachable_class != NULL;
+    }
+    pal_mutex_unlock(reg->proxy_mutex);
+    return ok;
+}
+
+int kqvm_actor_proxy_unreachable_class(kqvm_actor_registry_t* reg, uint64_t id, char* name, size_t cap) {
+    if (reg == NULL || reg->proxy_mutex == NULL || (id & KQVM_ACTOR_REMOTE_BIT) == 0 || name == NULL || cap == 0) {
+        return 0;
+    }
+    pal_mutex_lock(reg->proxy_mutex);
+    kqvm_actor_proxy_t* p = kqvm_actor_proxy_find_locked(reg, id);
+    int has = p != NULL && p->unreachable_class != NULL;
+    if (has) {
+        snprintf(name, cap, "%s", p->unreachable_class);
+    }
+    pal_mutex_unlock(reg->proxy_mutex);
+    return has;
 }
 
 int kqvm_actor_proxy_lost_detail(kqvm_actor_registry_t* reg, uint64_t id, char* detail, size_t cap) {
