@@ -514,7 +514,7 @@ typedef struct kqvm_actor {
      * fault).
      */
     int await_active;
-    /* The correlation whose failure ends the wait the actor last yielded on: the reply's, the
+    /* The correlation of the wait the actor last yielded on, by which lang.actor.stop ends it: the reply's, the
      * blocking job's, or the deadline gate's of a `_timeout` await. Written by the actor's own
      * thread as it yields (kqvm_cpu_request_yield), with no lock: any other thread reads it only
      * once it has seen `sched_blocked` under the dispatch scheduler's lock, which the worker sets
