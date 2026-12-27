@@ -1253,7 +1253,7 @@ The operands of an arithmetic, bitwise or comparison instruction are of differen
 - `<m>` compares at least one slot
 - `<m>`: the first operand is a slot
 - argument <i> of `<f>` (r<k>) is <T>, the parameter is <U>
-- `stream_next` reads a stream, not <T> (also `stream_next_within`)
+- `stream_next` reads a stream or a `future`, not <T> (also `stream_next_within`)
 - `<f>` gives a stream of <T>, not <U> (`stream_yield` in a function whose result is a `stream<T>`)
 - `<f>` gives a stream: it returns without a value
 - the time limit of `stream_next_within` is an int64 of milliseconds, not <T>

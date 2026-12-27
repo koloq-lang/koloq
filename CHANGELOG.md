@@ -9,6 +9,11 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **The listing of a program that reads a stream assembles again**: kqc holds every stream
+  in a `future` alone (type 18), and `koloq-dis` lists it so, but `kqa` refused `stream_next`
+  on such a handle (`KQA-E222`). `stream_next` and `stream_next_within` now read a `future`
+  alone too, the value untyped, read with a modifier as the result of `future_wait`; a
+  `future<T>` is still refused.
 - **A stream's method starts at the first read of its stream, as the spec says (11.15)**: kqc
   wrote no result type in the record of a method returning `stream<T>`, so the VM never knew
   that the call opened a stream and sent it at once. The method ran as soon as the stream was
