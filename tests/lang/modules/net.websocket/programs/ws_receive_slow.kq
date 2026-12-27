@@ -1,0 +1,123 @@
+/*
+A large message over a slow link, read by a loop of short receive(timeout_ms): the peer (an
+actor) sends the header of a binary message of 400 000 bytes at once, then its payload in
+pieces of 20 000 bytes, one every 30 ms, so the message starts before the first limit runs
+out and ends long after it. Each limit that runs out leaves the connection open and keeps
+what arrived: the loop gets the message whole, and the connection still carries the next
+exchange.
+*/
+
+program ws_receive_slow
+
+import io
+import time
+import net.addr
+import net.socket
+import net.websocket
+
+const SIZE : int32 = 400_000
+const PIECE : int32 = 20_000
+
+// The bytes `start` to `end` of the message: byte i is i % 251. Made at their size: grown by
+// appends, an array takes about twice its size while it grows.
+fn counting(start : int32, end : int32) -> array<uint8> {
+    var out : array<uint8> = []
+    out.resize(end - start, 0)
+    var i : int32 = start
+    while i < end {
+        out[i - start] = cast<uint8>(i % 251)
+        i = i + 1
+    }
+    return out
+}
+
+// Whether `data` is the whole message.
+fn as_sent(data : array<uint8>) -> bool {
+    if data.len() != SIZE {
+        return false
+    }
+    for var i in 0..SIZE {
+        if data[i] != cast<uint8>(i % 251) {
+            return false
+        }
+    }
+    return true
+}
+
+actor class Peer extends Actor {
+    var listener : net.socket.Socket = net.socket.Socket.create(net.socket.AddressFamily.INET, net.socket.SocketType.STREAM)
+
+    fn init() {
+    }
+
+    fn open() -> uint16 {
+        var any_port : struct net.addr.SocketAddr = {
+            ip: { text: "127.0.0.1", version: enum net.addr.IpVersion.V4 },
+            port: cast<uint16>(0)
+        }
+        self.listener.listen_on(any_port, 4)
+        return self.listener.local_port()
+    }
+
+    // On the client's "go", the message, slowly; then an echo of what the client says.
+    fn serve() -> string {
+        var conn : net.socket.Socket = self.listener.accept()
+        var out : io.stream.Writer = conn.writer()
+        var ws : net.websocket.WebSocket = net.websocket.WebSocket.from_server_stream(conn.reader(), conn.writer())
+        var go : struct net.websocket.Message = ws.receive()
+        // FIN + binary, a 64-bit length (127), then SIZE in 8 bytes, big-endian
+        var head : array<uint8> = [130, 127, 0, 0, 0, 0, 0, 0, 0, 0]
+        head[7] = cast<uint8>((SIZE >> 16) & 255)
+        head[8] = cast<uint8>((SIZE >> 8) & 255)
+        head[9] = cast<uint8>(SIZE & 255)
+        _ = out.write_raw(head)
+        var at : int32 = 0
+        while at < SIZE {
+            time.sleep(time.Duration.from_millis(30))
+            _ = out.write_raw(counting(at, at + PIECE))
+            at = at + PIECE
+        }
+        var after : struct net.websocket.Message = ws.receive()
+        ws.send_text(after.text + " back")
+        _ = ws.receive()
+        conn.close()
+        self.listener.close()
+        return "the server read: {go.text}, {after.text}"
+    }
+}
+
+fn main() {
+    var peer : Peer = spawn<Peer>()
+    var port : uint16 = await peer.open()
+    var served : future<string> = async peer.serve()
+
+    var ws : net.websocket.WebSocket = net.websocket.WebSocket.connect("ws://127.0.0.1:{port}/", 5000)
+    ws.send_text("go")
+    // waits of 50 ms, until the message or 30 s
+    var timed_out : int32 = 0
+    var got : array<uint8> = []
+    var done : bool = false
+    var since : time.Instant = time.monotonic()
+    while not done and since.elapsed().as_millis() < 30_000 {
+        try {
+            var m : struct net.websocket.Message = ws.receive(50)
+            got = m.data
+            done = true
+        } catch (e : net.websocket.WebSocketTimeoutException) {
+            timed_out = timed_out + 1
+            if not ws.is_open() {
+                io.println("closed after timeout {timed_out}")
+                return
+            }
+        }
+    }
+    io.println("message: {got.len()} bytes, as sent: {as_sent(got)}")
+    io.println("limits run out while it came: {timed_out >= 5}, still open: {ws.is_open()}")
+
+    ws.send_text("after")
+    var echo : struct net.websocket.Message = ws.receive(5000)
+    io.println("then: {echo.text}")
+    ws.close()
+    var report : string = await served
+    io.println(report)
+}
