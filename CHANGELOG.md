@@ -9,6 +9,11 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`lang.actor.stop` ends every wait of the actor it stops**: a stop that landed while the
+  actor's message was about to wait, or on an actor in an `await ... within` of
+  `all_responses` or `first_response`, left it waiting for its reply or its time limit; one
+  that landed as a `time.sleep` or a read was starting could instead end the program with the
+  fault of that native. The stop read the actor's wait while the actor wrote it.
 - **`os.exit` while a thread waits in a read of a pipe no longer reads the table of open files
   unguarded**: when an actor waited in such a read, the flush of the program's files went on
   without the lock, and a file opened or closed at that moment could make it flush a stream
