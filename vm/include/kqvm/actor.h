@@ -214,6 +214,23 @@ struct kqvm_scheduler;
  */
 struct kqvm_timer_manager;
 
+/* How a parked actor's wait ended (kqvm_actor_t.wait_outcome, kqvm_actor_end_wait). */
+typedef enum {
+    KQVM_WAIT_NONE = 0,
+    KQVM_WAIT_REPLY,          /* `value` goes to the register `dest_reg` */
+    KQVM_WAIT_NATIVE_REPLY,   /* `value` and the OS error, for the native that waits */
+    KQVM_WAIT_FAILED,         /* `value`: the callee's exception (cpu.pending_wait_failure) */
+    KQVM_WAIT_TIMED_OUT
+} kqvm_wait_outcome_kind_t;
+
+typedef struct {
+    kqvm_wait_outcome_kind_t kind;
+    uint8_t dest_reg;
+    int32_t os_error_kind;
+    int32_t os_error_code;
+    kqvm_val_t value;
+} kqvm_wait_outcome_t;
+
 typedef struct kqvm_actor {
     uint64_t id;
     kqvm_type_id_t class_type_id;
@@ -343,14 +360,20 @@ typedef struct kqvm_actor {
 
     /* The wait a wake that names its wait (kqvm_scheduler_wake_wait) asked to end while the
      * actor ran: 0 for none, else that wait's correlation (of several asked, the one the actor
-     * may still be in: kqvm_scheduler_wake_wait). Its worker compares it with `wait_wake_id` as it files the actor: the same wait, and the
-     * actor is queued for its resume in place of parked; another -- a wait that ended since --,
-     * and the wake is dropped. `sched_timeout_asked_id` is the same for a wake by the wait's
-     * deadline, which the worker then writes in the CPU (`pending_wait_timed_out`). Under the
-     * dispatch scheduler's lock.
+     * may still be in). Its worker compares it with `wait_wake_id` as it files the actor: the
+     * same wait, and the actor is queued for its resume in place of parked; another -- a wait
+     * that ended since --, and the wake is dropped. `sched_timeout_asked_id` is the same for
+     * the end of a wait by its deadline (kqvm_actor_end_wait_timed_out), which the worker then
+     * posts in `wait_outcome`. Under the dispatch scheduler's lock.
      */
     uint64_t sched_wake_asked_id;
     uint64_t sched_timeout_asked_id;
+
+    /* How the wait of this parked actor ended, posted by the thread that ended it (a reply, a
+     * failure, a time limit: kqvm_actor_end_wait) under the dispatching scheduler's mutex, and
+     * written into its CPU by the worker that takes it for its resume. No other thread writes the
+     * CPU of an actor for a wait: its holder (kqvm_scheduler_hold_waiting) reads it meanwhile. */
+    kqvm_wait_outcome_t wait_outcome;
 
     /* A group restart (one-for-all, rest-for-one) that found this actor busy
      * -- running, queued or waiting at a `=>` -- and could not claim it: its
@@ -2308,18 +2331,30 @@ int kqvm_scheduler_start(kqvm_scheduler_t* sched, size_t worker_count);
 void kqvm_scheduler_wake(kqvm_scheduler_t* sched, kqvm_actor_t* actor);
 
 /* Wakes `actor` from the wait of correlation `wake_id` (its `wait_wake_id`), and from that
- * wait only. For the wakes that can come once that wait is over: the one of those any reply
- * wakes (kqvm_actor_registry_wake_peek_waiters), which nothing claims first in the registry,
- * and the one of a deadline (kqvm_timer_deliver_timeout, `timed_out` set), which finds the
- * actor of a `_timeout` await woken by a reply already. The actor may by then run on, or wait
- * for something else. Parked on that wait, it is queued for its resume; running, the wake is
- * noted (`sched_wake_asked_id`, `sched_timeout_asked_id`) and its worker decides as it files
- * the actor; queued for its resume from that wait already, it resumes on its deadline when
- * the wake is a deadline's; in any other case, or parked on another wait, nothing is done. With `timed_out`,
- * the wait is marked ended by its deadline (`cpu.pending_wait_timed_out`), under the
- * scheduler's lock and only when the wake is given: never in the CPU of an actor that runs.
+ * wait only, with no outcome: the wake of those any reply wakes
+ * (kqvm_actor_registry_wake_peek_waiters), which nothing claims first in the registry and which
+ * can come once that wait is over -- the actor may by then run on, or wait for something else.
+ * Parked on that wait, it is queued for its resume; running, the wake is noted
+ * (`sched_wake_asked_id`) and its worker decides as it files the actor; in any other case, or
+ * parked on another wait, nothing is done.
  */
-void kqvm_scheduler_wake_wait(kqvm_scheduler_t* sched, kqvm_actor_t* actor, uint64_t wake_id, int timed_out);
+void kqvm_scheduler_wake_wait(kqvm_scheduler_t* sched, kqvm_actor_t* actor, uint64_t wake_id);
+
+/* Ends the wait of `actor` with `outcome`, from the thread that claimed the waiter: posted and the
+ * actor woken on `sched`, its CPU written by the worker that takes it. `sched` NULL (no worker
+ * dispatches it): written at once. */
+void kqvm_actor_end_wait(kqvm_scheduler_t* sched, kqvm_actor_t* actor, const kqvm_wait_outcome_t* outcome);
+
+/* Ends by its deadline the wait of correlation `wake_id` (the actor's `wait_wake_id`), and that
+ * wait only: kqvm_actor_end_wait for a claim that does not say where the actor is. The actor of
+ * a `_timeout` await is also woken by the replies of any actor, so its deadline can find it
+ * running -- on the way to park on that wait, or past the await -- or queued for its resume.
+ * Parked on that wait, or queued for its resume from it, the outcome is posted; running, the
+ * end is noted (`sched_timeout_asked_id`) and its worker posts it as it files the actor on
+ * that wait, or drops it. The CPU is written by the worker that takes the actor, as for any
+ * end of a wait. `sched` NULL: written at once.
+ */
+void kqvm_actor_end_wait_timed_out(kqvm_scheduler_t* sched, kqvm_actor_t* actor, uint64_t wake_id);
 
 /* Blocks the calling thread until every posted message has been fully
  * processed (`pending` reaches 0) AND no external work is pending --

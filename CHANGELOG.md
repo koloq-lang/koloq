@@ -16,6 +16,14 @@ What the next published build brings, gathered here until it is cut.
   call in the same actor, the limit raised `call timed out after 0 ms` in place of
   `all_responses: timed out waiting for futures`, and left the next such await of the actor
   in the state of the first. Each wake now ends the wait it was meant for, and no other.
+- **A tuple crosses from one node to another**: a call to an actor of another node that returned
+  a tuple -- alone, or in an array -- ended in `RemoteFailureException` (`the reply cannot be
+  read`), and a call that gave one as an argument was refused on the actor's node. The node that
+  reads the message now finds its own type by what the tuple is made of (`tuple<string,bool>`),
+  as it is numbered differently in each program.
+- **A capture of an actor parked on an `await` no longer races with what ends the wait**: a
+  reply or a time limit landing while the VM looked at the actor, or held it to write its image,
+  wrote the fields and the register the capture was reading.
 - **`lang.actor.stop` ends every wait of the actor it stops**: a stop that landed while the
   actor's message was about to wait, or on an actor in an `await ... within` of
   `all_responses` or `first_response`, left it waiting for its reply or its time limit; one
