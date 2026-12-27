@@ -9,6 +9,12 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **Declaring something after a generic no longer changes its API fingerprint**: the text a
+  library keeps of a generic declaration ran up to the next declaration, blank lines and the
+  place of its comments included, and the fingerprint in the API index hashes that text, so a
+  declaration added after a generic reported it as changed. The text now ends with the
+  declaration itself. The fingerprint of nearly every generic differs once from the one an
+  earlier build wrote, with no change of its API.
 - **A stream's method starts at the first read of its stream, as the spec says (11.15)**: kqc
   wrote no result type in the record of a method returning `stream<T>`, so the VM never knew
   that the call opened a stream and sent it at once. The method ran as soon as the stream was
