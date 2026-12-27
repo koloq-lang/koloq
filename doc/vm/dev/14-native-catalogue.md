@@ -648,9 +648,13 @@ saved settings. Calls to the terminal go through the PAL (`pal_term_*`): `isatty
 - `TERM_CHAR_WIDTH` reads the generated `unicode` tables (category and East Asian
   width).
 - `TERM_READ_RAW` splits a **single global input buffer** into tokens: CSI sequences,
-  SGR mouse (`\x1b[<…M`), SS3 (`\x1bO…`), Alt + key. The buffer is reset by
-  `TERM_RAW_EXIT`. An ordinary character is a **one-byte** token, not a UTF-8
-  character. Excess mouse drags are coalesced.
+  SGR mouse (`\x1b[<…M`), SS3 (`\x1bO…`), Alt + key. An ordinary character is a
+  **one-byte** token, not a UTF-8 character. Excess mouse drags are coalesced.
+- Input not read yet is never discarded by `TERM_RAW_ENTER` nor `TERM_RAW_EXIT`:
+  `TERM_READ_RAW` takes one byte at a time from the terminal (one character on
+  Windows), so that what follows a key stays there for the next reader of stdin.
+  Once a mouse event is read it takes all there is, to coalesce the drags, and
+  `TERM_RAW_EXIT` then discards what is left: mouse reports would be read as text.
 - `timeout_ms < 0`: wait without limit.
 - The interactive path needs a real terminal; automated tests only go through the
   "not a terminal" branch.

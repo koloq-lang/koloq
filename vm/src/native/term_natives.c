@@ -31,6 +31,7 @@
  * not a narrower implementation (the VM's test harness has no TTY
  * to drive them).
  *
+ * Raw mode does not discard what was typed ahead: it stays for the next read.
  * `term_read_raw`'s own escape-sequence tokenizer (`kqvm_term_pop_next_
  * token_locked`) is stateful -- ONE global input buffer (never
  * per-handle: there is only ever one real stdin to read raw keystrokes
@@ -197,6 +198,8 @@ static pal_mutex_t* g_kqvm_term_input_mutex = NULL;
 static char* g_kqvm_term_input_buf = NULL;
 static size_t g_kqvm_term_input_len = 0;
 static size_t g_kqvm_term_input_cap = 0;
+/* Set from the first mouse event read in raw mode until raw mode is left. */
+static int g_kqvm_term_mouse_seen = 0;
 
 void kqvm_term_module_init(void) {
     if (g_kqvm_term_mutex == NULL) {
@@ -211,7 +214,7 @@ void kqvm_term_module_destroy(void) {
     int had_raw = 0;
     for (size_t i = 0; i < g_kqvm_term_slot_count; i++) {
         if (g_kqvm_term_slots[i].saved != NULL) {
-            pal_term_raw_exit(g_kqvm_term_slots[i].saved);
+            pal_term_raw_exit(g_kqvm_term_slots[i].saved, g_kqvm_term_mouse_seen);
             g_kqvm_term_slots[i].saved = NULL;
             had_raw = 1;
         }
@@ -231,6 +234,7 @@ void kqvm_term_module_destroy(void) {
     g_kqvm_term_input_buf = NULL;
     g_kqvm_term_input_len = 0;
     g_kqvm_term_input_cap = 0;
+    g_kqvm_term_mouse_seen = 0;
     pal_mutex_destroy(g_kqvm_term_input_mutex);
     g_kqvm_term_input_mutex = NULL;
 }
@@ -266,19 +270,27 @@ static int kqvm_native_term_raw_exit(kqvm_cpu_t* cpu) {
     kqvm_val_t handle_v = kqvm_native_read_stack(cpu, 0, &d0);
     int64_t handle = handle_v.as.i64;
     int ok = 0;
+    pal_term_mode_t* saved = NULL;
     pal_mutex_lock(g_kqvm_term_mutex);
-    if (handle >= 1 && handle <= (int64_t)g_kqvm_term_slot_count && g_kqvm_term_slots[handle - 1].saved != NULL) {
-        pal_term_mode_t* saved = g_kqvm_term_slots[handle - 1].saved;
+    if (handle >= 1 && handle <= (int64_t)g_kqvm_term_slot_count) {
+        saved = g_kqvm_term_slots[handle - 1].saved;
         g_kqvm_term_slots[handle - 1].saved = NULL;
-        pal_mutex_unlock(g_kqvm_term_mutex);
-        ok = pal_term_raw_exit(saved);
-    } else {
-        pal_mutex_unlock(g_kqvm_term_mutex);
     }
+    pal_mutex_unlock(g_kqvm_term_mutex);
 
-    pal_mutex_lock(g_kqvm_term_input_mutex);
-    g_kqvm_term_input_len = 0;
-    pal_mutex_unlock(g_kqvm_term_input_mutex);
+    if (saved != NULL) {
+        /* What was typed ahead stays for the next read, except after mouse
+         * events: reports still on their way would be read as typed text.
+         */
+        pal_mutex_lock(g_kqvm_term_input_mutex);
+        int discard = g_kqvm_term_mouse_seen;
+        g_kqvm_term_mouse_seen = 0;
+        if (discard) {
+            g_kqvm_term_input_len = 0;
+        }
+        pal_mutex_unlock(g_kqvm_term_input_mutex);
+        ok = pal_term_raw_exit(saved, discard);
+    }
 
     kqvm_native_write_stack(cpu, d0, kqvm_val_i64(KQVM_TYPE_INT32, ok ? 1 : 0));
     return 1;
@@ -504,44 +516,52 @@ static kqvm_val_t kqvm_term_read_raw_work(kqvm_cpu_t* cpu, void* raw_ctx, int* o
     *out_faulted = 0;
 
     char token[64];
-    size_t tok_len;
-
-    pal_mutex_lock(g_kqvm_term_input_mutex);
-    kqvm_term_prune_excess_drag_events_locked();
-    tok_len = kqvm_term_pop_next_token_locked(token, sizeof(token), 0);
-    if (tok_len > 0) {
-        pal_mutex_unlock(g_kqvm_term_input_mutex);
-        uint64_t addr = kqvm_cpu_alloc_string_result(cpu, token, tok_len < sizeof(token) ? tok_len : sizeof(token));
-        return kqvm_val_address(KQVM_TYPE_STRING, addr);
-    }
-
-    /* A lone/partial escape sequence resolves with a short timeout (40ms)
-     * to disambiguate a standalone ESC keypress (a human does not type
-     * ESC and the next key within 40ms) -- never LONGER than the caller's own requested wait.
-     */
-    int have_timeout = (timeout_ms >= 0);
-    long effective_ms = have_timeout ? timeout_ms : -1;
-    if (g_kqvm_term_input_len > 0 && g_kqvm_term_input_buf[0] == (char)KQVM_TERM_ESC &&
-        (!have_timeout || effective_ms > 40)) {
-        effective_ms = 40;
-        have_timeout = 1;
-    }
-    pal_mutex_unlock(g_kqvm_term_input_mutex);
-
-    fflush(stdout);
-
+    size_t tok_len = 0;
     char chunk[1024];
-    int64_t wait_ms = have_timeout ? ((effective_ms < 0) ? 0 : (int64_t)effective_ms) : -1;
-    long got = pal_term_read(chunk, sizeof(chunk), wait_ms);
+    int flushed = 0;
 
     pal_mutex_lock(g_kqvm_term_input_mutex);
-    tok_len = 0;
-    if (got > 0) {
-        kqvm_term_input_append_locked(chunk, (size_t)got);
+    for (;;) {
         kqvm_term_prune_excess_drag_events_locked();
         tok_len = kqvm_term_pop_next_token_locked(token, sizeof(token), 0);
-    } else if (got == 0 && g_kqvm_term_input_len > 0) {
-        tok_len = kqvm_term_pop_next_token_locked(token, sizeof(token), 1);
+        if (tok_len > 0) {
+            break;
+        }
+
+        /* A lone/partial escape sequence resolves with a short timeout (40ms)
+         * to disambiguate a standalone ESC keypress (a human does not type
+         * ESC and the next key within 40ms) -- never LONGER than the caller's own requested wait.
+         */
+        int64_t wait_ms = (timeout_ms >= 0) ? (int64_t)timeout_ms : -1;
+        if (g_kqvm_term_input_len > 0 && g_kqvm_term_input_buf[0] == (char)KQVM_TERM_ESC &&
+            (wait_ms < 0 || wait_ms > 40)) {
+            wait_ms = 40;
+        }
+        /* One key at a time: what follows it stays in the terminal, for the next
+         * reader of stdin once raw mode is left. A mouse reports in floods, which
+         * are read whole to be coalesced.
+         */
+        size_t want = g_kqvm_term_mouse_seen ? sizeof(chunk) : pal_term_read_min();
+        pal_mutex_unlock(g_kqvm_term_input_mutex);
+
+        if (!flushed) {
+            fflush(stdout);
+            flushed = 1;
+        }
+        long got = pal_term_read(chunk, want, wait_ms);
+
+        pal_mutex_lock(g_kqvm_term_input_mutex);
+        if (got > 0) {
+            kqvm_term_input_append_locked(chunk, (size_t)got);
+            continue;
+        }
+        if (got == 0 && g_kqvm_term_input_len > 0) {
+            tok_len = kqvm_term_pop_next_token_locked(token, sizeof(token), 1);
+        }
+        break;
+    }
+    if (tok_len >= 3 && memcmp(token, "\x1b[<", 3) == 0) {
+        g_kqvm_term_mouse_seen = 1;
     }
     pal_mutex_unlock(g_kqvm_term_input_mutex);
 
