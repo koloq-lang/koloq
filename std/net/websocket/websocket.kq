@@ -245,9 +245,9 @@ fn __check_ws_proxy(url : string) {
 }
 
 /#
-Thrown by `WebSocket.receive(timeout_ms)` when no whole message came in time. When
-nothing of a message had arrived, the connection is still open and the next `receive`
-reads on; when part of one had, the connection is closed (`is_open()` is `false`).
+Thrown by `WebSocket.receive(timeout_ms)` when no whole message came in time. The
+connection stays open and nothing is lost: what had arrived of a message is kept, and the
+next `receive` reads on.
 @since 1.0
 #/
 export class WebSocketTimeoutException extends WebSocketException {
@@ -320,9 +320,16 @@ export class WebSocket implements root.Closeable {
     // The limit of the `receive(timeout_ms)` in progress (0: none), and when it began.
     private var limit_ms : int64 = 0
     private var since : time.Instant = time.monotonic()
-    // True while `receive` waits for the first byte of a message: a limit that runs out
-    // then leaves the connection as it was.
+    // Not used. The field stays: the standard library's layouts are frozen.
     private var idle : bool = false
+    // What has been read of the message in progress, kept in the connection so that a limit
+    // that runs out loses nothing: the header of the frame being read, its payload and how
+    // much of it is there, then the fragments of the message and its opcode (-1: none).
+    private var head : array<uint8> = []
+    private var part : array<uint8> = []
+    private var part_got : int32 = 0
+    private var fragments : array<uint8> = []
+    private var fragments_opcode : int32 = -1
 
     /#
     Wraps a stream pair. Use `connect` / `WebSocketServer.accept` /
@@ -540,23 +547,24 @@ export class WebSocket implements root.Closeable {
         self.rpos = 0
     }
 
-    // `n` bytes: those buffered first, then the rest read straight into the result, so
-    // that a payload of S bytes costs S copies, not one copy of the buffer per read. The
-    // result is made at its size once and written in place: grown by appends, it took
-    // about twice its size while it grew.
+    // The `n` bytes of a payload: those buffered first, then the rest read straight into
+    // `part`, so that a payload of S bytes is not copied through the buffer once per read.
+    // `part` is made at its size once and written in place: grown by appends, it took about
+    // twice its size while it grew. A read that throws leaves in it what had arrived, and
+    // the next call, for the same `n`, reads on.
     private fn __read_exact(n : int32) var -> array<uint8> {
-        var out : array<uint8> = []
-        out.resize(n, 0)
-        var got : int32 = 0
-        var i : int32 = self.rpos
-        while i < self.rbuf.len() and got < n {
-            out[got] = self.rbuf[i]
-            got = got + 1
-            i = i + 1
+        if self.part.len() != n {
+            self.part.resize(n, 0)
         }
-        self.rpos = i
-        while got < n {
-            var want : int32 = n - got
+        var buffered : int32 = self.rbuf.len() - self.rpos
+        if buffered > n - self.part_got {
+            buffered = n - self.part_got
+        }
+        __copy_bytes(self.part, self.part_got, self.rbuf, self.rpos, buffered)
+        self.part_got = self.part_got + buffered
+        self.rpos = self.rpos + buffered
+        while self.part_got < n {
+            var want : int32 = n - self.part_got
             if want > 65_536 {
                 want = 65_536
             }
@@ -564,14 +572,21 @@ export class WebSocket implements root.Closeable {
             if chunk.len() == 0 {
                 throw WebSocketException()
             }
-            var k : int32 = 0
-            while k < chunk.len() {
-                out[got] = chunk[k]
-                got = got + 1
-                k = k + 1
-            }
+            __copy_bytes(self.part, self.part_got, chunk, 0, chunk.len())
+            self.part_got = self.part_got + chunk.len()
         }
+        var out : array<uint8> = self.part
+        self.part = []
+        self.part_got = 0
         return out
+    }
+
+    // Reads on until `head` holds `n` bytes of the current frame's header.
+    private fn __read_head(n : int32) var {
+        while self.head.len() < n {
+            var b : int32 = self.__read_byte()
+            self.head.append(cast<uint8>(b))
+        }
     }
 
     private fn __read_byte() var -> int32 {
@@ -687,24 +702,34 @@ export class WebSocket implements root.Closeable {
 
     // -- framing ---------------------------------------------------------
 
+    // The next frame. Its header stays in `head` until its payload is whole: a call after
+    // one that timed out goes through the header again and reads on from where it was.
     private fn __read_frame() var -> __Frame {
-        var h : array<uint8> = self.__read_exact(2)
-        var b0 : int32 = cast<int32>(h[0])
-        var b1 : int32 = cast<int32>(h[1])
+        self.__read_head(2)
+        var b0 : int32 = cast<int32>(self.head[0])
+        var b1 : int32 = cast<int32>(self.head[1])
         var fin : bool = (b0 & 128) != 0
         var opcode : int32 = b0 & 15
         var masked : bool = (b1 & 128) != 0
         var length : int64 = cast<int64>(b1 & 127)
 
+        // the extended length (2 or 8 bytes), then the mask's key
+        var key_at : int32 = 2
         if length == 126 {
-            var e2 : array<uint8> = self.__read_exact(2)
-            length = (cast<int64>(cast<int32>(e2[0])) << 8) | cast<int64>(cast<int32>(e2[1]))
+            key_at = 4
         } else if length == 127 {
-            var e8 : array<uint8> = self.__read_exact(8)
+            key_at = 10
+        }
+        var head_len : int32 = key_at
+        if masked {
+            head_len = key_at + 4
+        }
+        self.__read_head(head_len)
+        if key_at > 2 {
             length = 0
-            var i : int32 = 0
-            while i < 8 {
-                length = (length << 8) | cast<int64>(cast<int32>(e8[i]))
+            var i : int32 = 2
+            while i < key_at {
+                length = (length << 8) | cast<int64>(cast<int32>(self.head[i]))
                 i = i + 1
             }
         }
@@ -714,7 +739,7 @@ export class WebSocket implements root.Closeable {
 
         var mask_key : array<uint8> = []
         if masked {
-            mask_key = self.__read_exact(4)
+            mask_key = self.head[key_at:head_len]
         }
         var payload : array<uint8> = self.__read_exact(cast<int32>(length))
         if masked {
@@ -725,6 +750,7 @@ export class WebSocket implements root.Closeable {
                 j = j + 1
             }
         }
+        self.head = []
         return __Frame(fin, opcode, payload)
     }
 
@@ -847,9 +873,10 @@ export class WebSocket implements root.Closeable {
 
     /#
     Like `receive()`, waiting at most `timeout_ms` milliseconds for the whole message
-    (`0` or less: as long as it takes). When the time runs out before anything of a message
-    has arrived, the call throws and the connection stays open: the next `receive` reads on.
-    When part of a message had arrived, it is lost and the connection is closed.
+    (`0` or less: as long as it takes). When the time runs out, the call throws and the
+    connection stays open: what had arrived of a message is kept, and the next `receive`,
+    with a limit or without one, reads on. A peer that stops in the middle of a message
+    leaves the connection open: `close()` gives it up.
     Needs the connection's socket: a `WebSocket` from `connect` or
     `WebSocketServer.accept`, not one from `from_server_stream`, nor a copy.
     @param timeout_ms  The limit, in milliseconds.
@@ -868,26 +895,12 @@ export class WebSocket implements root.Closeable {
         }
         self.limit_ms = timeout_ms
         self.since = time.monotonic()
-        self.idle = false
         try {
             var m : struct Message = self.__receive()
             self.__end_limit()
             return m
-        } catch (e : WebSocketTimeoutException) {
-            self.__end_limit()
-            if not self.idle {
-                // a message cut in the middle: what follows on the wire is not a frame's start
-                self.closed = true
-                try {
-                    self.reader.close()
-                } catch {
-                }
-            }
-            self.idle = false
-            throw e
         } catch (e : root.Exception) {
             self.__end_limit()
-            self.idle = false
             throw e
         }
     }
@@ -908,16 +921,7 @@ export class WebSocket implements root.Closeable {
     }
 
     private fn __receive() var -> struct Message {
-        var msg_opcode : int32 = -1
-        var acc : array<uint8> = []
-
         while true {
-            if msg_opcode < 0 and self.rpos >= self.rbuf.len() {
-                // between two messages: nothing of the next one is read yet
-                self.idle = true
-                self.__fill()
-                self.idle = false
-            }
             var f : __Frame = self.__read_frame()
 
             if f.opcode == __OP_CLOSE {
@@ -944,32 +948,35 @@ export class WebSocket implements root.Closeable {
             } else if f.opcode == __OP_PONG {
                 // ignored
             } else if f.opcode == __OP_TEXT or f.opcode == __OP_BINARY {
-                msg_opcode = f.opcode
-                acc = f.payload
                 if f.fin {
-                    return self.__message(msg_opcode, acc)
+                    self.fragments = []
+                    self.fragments_opcode = -1
+                    return self.__message(f.opcode, f.payload)
                 }
+                self.fragments = f.payload
+                self.fragments_opcode = f.opcode
             } else if f.opcode == __OP_CONT {
-                if msg_opcode < 0 {
+                if self.fragments_opcode < 0 {
                     throw WebSocketException()
                 }
-                // appended in place: `acc + f.payload` would copy the whole message per fragment
-                var p : int32 = 0
-                while p < f.payload.len() {
-                    acc.append(f.payload[p])
-                    p = p + 1
-                }
-                if cast<int64>(acc.len()) > MAX_MESSAGE_SIZE {
+                // appended in place: `+` would copy the whole message per fragment
+                self.fragments.extend(f.payload)
+                if cast<int64>(self.fragments.len()) > MAX_MESSAGE_SIZE {
                     throw WebSocketException()
                 }
                 if f.fin {
-                    return self.__message(msg_opcode, acc)
+                    var whole : array<uint8> = self.fragments
+                    var whole_opcode : int32 = self.fragments_opcode
+                    self.fragments = []
+                    self.fragments_opcode = -1
+                    return self.__message(whole_opcode, whole)
                 }
             } else {
                 throw WebSocketException()
             }
         }
-        return __make_message(__OP_BINARY, acc)
+        var nothing : array<uint8> = []
+        return __make_message(__OP_BINARY, nothing)
     }
 
     // A complete data message. A text one whose payload is not UTF-8 fails the
@@ -1181,6 +1188,15 @@ fn __close_quietly(sock : net.socket.Socket) {
 
 fn __bytes_of(s : string) -> array<uint8> {
     return s.bytes()
+}
+
+// Copies `count` bytes of `src`, from `start`, into `into` at `at`.
+fn __copy_bytes(var into : array<uint8>, at : int32, src : array<uint8>, start : int32, count : int32) {
+    var i : int32 = 0
+    while i < count {
+        into[at + i] = src[start + i]
+        i = i + 1
+    }
 }
 
 // The UTF-8 bytes of `s`, cut to at most `limit` bytes without splitting a character:

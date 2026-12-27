@@ -1,0 +1,227 @@
+/*
+receive(timeout_ms) on a message that arrives in pieces, the limit running out between them:
+each timeout leaves the connection open, and the message is returned whole. The peer (an
+actor) writes raw frames and sends the next piece only when told ("more"), so every cut
+falls where this program says: in a frame's header, in its extended length, in its payload,
+between the fragments of a message, around a ping. A receive() without a limit reads on
+too. The same over ws:// and wss://, then on the server side, whose client's frames are
+masked, cut in the mask's key and in the payload.
+*/
+
+program ws_receive_resume
+
+import io
+import env
+import time
+import net.addr
+import net.socket
+import net.tls
+import net.websocket
+
+// The bytes of `data` from `start` to `end`, after `head`.
+fn piece(head : array<uint8>, data : array<uint8>, start : int32, end : int32) -> array<uint8> {
+    var out : array<uint8> = []
+    out.extend(head)
+    var i : int32 = start
+    while i < end {
+        out.append(data[i])
+        i = i + 1
+    }
+    return out
+}
+
+fn counting(n : int32) -> array<uint8> {
+    var out : array<uint8> = []
+    for var i in 0..n {
+        out.append(cast<uint8>(i % 256))
+    }
+    return out
+}
+
+fn local(port : uint16) -> struct net.addr.SocketAddr {
+    var addr : struct net.addr.SocketAddr = {
+        ip: { text: "127.0.0.1", version: enum net.addr.IpVersion.V4 },
+        port: port
+    }
+    return addr
+}
+
+// The next message, each timeout before it asking the peer for one more piece: `cuts`
+// timeouts, then the message.
+fn across(var ws : net.websocket.WebSocket, cuts : int32) -> struct net.websocket.Message {
+    for var i in 0..cuts {
+        try {
+            _ = ws.receive(100)
+            io.println("  a message before its last piece")
+        } catch (e : net.websocket.WebSocketTimeoutException) {
+            io.println("  cut {i + 1}: still open: {ws.is_open()}")
+        }
+        ws.send_text("more")
+    }
+    return ws.receive(5000)
+}
+
+actor class Server extends Actor {
+    var listener : net.socket.Socket = net.socket.Socket.create(net.socket.AddressFamily.INET, net.socket.SocketType.STREAM)
+
+    fn init() {
+    }
+
+    fn open() -> uint16 {
+        self.listener.listen_on(local(cast<uint16>(0)), 4)
+        return self.listener.local_port()
+    }
+
+    fn serve_plain() -> bool {
+        var conn : net.socket.Socket = self.listener.accept()
+        var ws : net.websocket.WebSocket = net.websocket.WebSocket.from_server_stream(conn.reader(), conn.writer())
+        var out : io.stream.Writer = conn.writer()
+        send_pieces(ws, out)
+        conn.close()
+        return true
+    }
+
+    fn serve_tls(fixtures : string) -> bool {
+        var context : net.tls.TlsContext = net.tls.TlsContext.server(fixtures + "/server.pem", fixtures + "/server.key")
+        var conn : net.socket.Socket = self.listener.accept()
+        var tls : net.tls.TlsSocket = net.tls.TlsSocket.wrap(conn, context)
+        tls.handshake()
+        var out : io.stream.Writer = tls.writer()
+        var ws : net.websocket.WebSocket = net.websocket.WebSocket.from_server_stream(tls.reader(), tls.writer())
+        send_pieces(ws, out)
+        tls.close()
+        return true
+    }
+}
+
+// A piece, then the client's "more" before the next one.
+fn send_then_wait(var ws : net.websocket.WebSocket, var out : io.stream.Writer, data : array<uint8>) {
+    _ = out.write_raw(data)
+    _ = ws.receive()
+}
+
+fn send_pieces(var ws : net.websocket.WebSocket, var out : io.stream.Writer) {
+    var none : array<uint8> = []
+    // a binary message of 200 bytes: its header 82 7E 00 C8
+    var body : array<uint8> = counting(200)
+    var first : array<uint8> = [130]
+    var length : array<uint8> = [126, 0]
+    var rest : array<uint8> = [200]
+    send_then_wait(ws, out, first)
+    send_then_wait(ws, out, length)
+    send_then_wait(ws, out, piece(rest, body, 0, 50))
+    _ = out.write_raw(piece(none, body, 50, 200))
+
+    // a text in two fragments, a ping between them
+    var start : array<uint8> = [1, 3, 97, 98, 99]
+    var ping_then : array<uint8> = [137, 0, 128, 3, 100]
+    var end : array<uint8> = [101, 102]
+    send_then_wait(ws, out, start)
+    send_then_wait(ws, out, ping_then)
+    _ = out.write_raw(end)
+
+    // read by a receive() without a limit
+    var half : array<uint8> = [130, 3, 1]
+    var other : array<uint8> = [2, 3]
+    send_then_wait(ws, out, half)
+    _ = out.write_raw(other)
+    _ = ws.receive()
+}
+
+fn client(var ws : net.websocket.WebSocket) {
+    var a : struct net.websocket.Message = across(ws, 3)
+    io.println("  binary: {a.data.len()} bytes, as sent: {a.data == counting(200)}")
+    var b : struct net.websocket.Message = across(ws, 2)
+    io.println("  fragments: {b.text}")
+    try {
+        _ = ws.receive(100)
+    } catch (e : net.websocket.WebSocketTimeoutException) {
+        io.println("  cut 1: still open: {ws.is_open()}")
+    }
+    ws.send_text("more")
+    var c : struct net.websocket.Message = ws.receive()
+    io.println("  then without a limit: {c.data.len()} bytes, the last {c.data[c.data.len() - 1]}")
+    ws.send_text("done")
+    ws.close()
+}
+
+// A client that writes its own frames, masked with a fixed key.
+actor class RawClient extends Actor {
+    fn init() {
+    }
+
+    fn run(port : uint16) -> bool {
+        var s : net.socket.Socket = net.socket.Socket.create(net.socket.AddressFamily.INET, net.socket.SocketType.STREAM)
+        s.connect(local(port))
+        _ = s.send_string("GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        // the answer's head, to its blank line
+        var last : array<uint8> = [0, 0, 0, 0]
+        while not (last[0] == 13 and last[1] == 10 and last[2] == 13 and last[3] == 10) {
+            var one : array<uint8> = s.recv(1)
+            if one.len() == 0 {
+                return false
+            }
+            last[0] = last[1]
+            last[1] = last[2]
+            last[2] = last[3]
+            last[3] = one[0]
+        }
+        // "hello", masked with 01 02 03 04
+        var start : array<uint8> = [129, 133, 1]
+        var key_end : array<uint8> = [2, 3, 4, 105, 103]
+        var end : array<uint8> = [111, 104, 110]
+        _ = s.send(start)
+        take_more(s)
+        _ = s.send(key_end)
+        take_more(s)
+        _ = s.send(end)
+        // the server's close
+        _ = s.recv(64)
+        s.close()
+        return true
+    }
+}
+
+// Reads the server's "more": a text frame of 4 bytes, 6 bytes on the wire.
+fn take_more(var s : net.socket.Socket) {
+    var got : int32 = 0
+    while got < 6 {
+        var chunk : array<uint8> = s.recv(6 - got)
+        if chunk.len() == 0 {
+            return
+        }
+        got = got + chunk.len()
+    }
+}
+
+fn main() {
+    var fixtures : string = env.require("KOLOQ_WS_TEST_FIXTURES")
+
+    io.println("ws://")
+    var plain : Server = spawn<Server>()
+    var port : uint16 = await plain.open()
+    var served : future<bool> = async plain.serve_plain()
+    client(net.websocket.WebSocket.connect("ws://127.0.0.1:{port}/", 5000))
+    _ = await served
+
+    io.println("wss://")
+    var secure : Server = spawn<Server>()
+    port = await secure.open()
+    served = async secure.serve_tls(fixtures)
+    var options : net.websocket.ConnectOptions = net.websocket.ConnectOptions()
+    options.set_timeout(5000)
+    options.set_tls_context(net.tls.TlsContext.client_insecure())
+    client(net.websocket.WebSocket.connect("wss://127.0.0.1:{port}/", options))
+    _ = await served
+
+    io.println("server side, masked frames")
+    var server : net.websocket.WebSocketServer = net.websocket.WebSocketServer.listen_on("127.0.0.1", cast<uint16>(0))
+    var raw : RawClient = spawn<RawClient>()
+    var sent : future<bool> = async raw.run(server.local_port())
+    var peer : net.websocket.WebSocket = server.accept()
+    var m : struct net.websocket.Message = across(peer, 2)
+    io.println("  text: {m.text}")
+    peer.close()
+    _ = await sent
+    server.close()
+}
