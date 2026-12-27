@@ -566,9 +566,11 @@ for each entry, sorted by owner_type_id, then member:
 
 - **One `FUNCTION` type per signature**, shared by every member of it: named `fnobj(T,...)->R`
   from the names of its types, so that the units' types of one signature merge by name.
-- **A method's signature is named alike**: the name `fnobj(T,...)->R` of a method entry's
-  parameter and result types (no `self`) is what its fingerprint between two nodes hashes
-  (the specification, 14.2 rule 4).
+- **A method's signature is named in the same form**: the name `fnobj(T,...)->R` of a method
+  entry's parameter and result types (no `self`) is what its fingerprint between two nodes
+  hashes (the specification, 14.2 rule 4). There, a type without a name of its own is named
+  by what it is made of (`array<string>`), never by the registry's name (`array#2`), which is
+  its rank in one binary: two programs compiled apart do not number their types alike.
 - **Nothing reads it to run**: the storage and the code are those of `__kq_funcobj`; the image
   of an actor (`image.md`) compares a member's signature with it. A reader that does not know
   the block skips it (its tag is lowercase), and the ABI identity does not change.
