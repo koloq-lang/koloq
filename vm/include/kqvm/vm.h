@@ -265,8 +265,9 @@ typedef struct kqvm_vm {
  * the slots take the stack region, the call stack is allocated. */
 int kqvm_vm_init(kqvm_vm_t* vm, kqvm_cpu_t* cpu, const kqvm_prog_t* prog);
 
-/* The trace switches (KQVM_TRACE_LOAD, KQVM_TRACE_CAST, KQVM_TRACE_ACTORS, KQVM_TRACE_GC), read once by kqvm_vm_init:
- * a lazy read at the first use raced between the workers (TSan). */
+/* The trace switches (KQVM_TRACE_LOAD, KQVM_TRACE_CAST, KQVM_TRACE_ACTORS, KQVM_TRACE_GC), read once, by the first
+ * kqvm_vm_init of the process: a lazy read at the first use raced between the workers, and
+ * a read at each kqvm_vm_init raced with the workers of a previous registry (TSan). */
 extern int kqvm_trace_load;
 extern int kqvm_trace_cast;
 extern int kqvm_trace_actors;
