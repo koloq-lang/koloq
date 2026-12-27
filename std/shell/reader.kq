@@ -164,6 +164,12 @@ export class LineReader {
     /#
     Reads a line of input from the user.
     Falls back gracefully to standard stream reading when running in non-TTY environments.
+    At a terminal, Ctrl-D at the start of an empty input ends it as the end of a redirected
+    input does; on a continuation line still empty it returns the input as it is, and
+    elsewhere it deletes the character under the cursor. Ctrl-R searches `history` backwards:
+    the text typed is looked for anywhere in a command, Ctrl-R again goes to an older one,
+    Enter runs the command found, another editing key keeps it to be edited, and Ctrl-G or
+    Escape gives the input back as it was.
     @param prompt_override  Optional prompt string overriding the default.
     @returns                Complete line entered by the user.
     @throws ExitRequestedException  If EOF or Ctrl-D is encountered on empty input.
@@ -213,7 +219,43 @@ export class LineReader {
         while reading {
             var ev : term.KeyEvent = term.read_key(-1)
 
-            if ev.key == term.Key.ENTER {
+            if ev.ctrl and ev.ch == 'r' {
+                val found : __Search = __reverse_search(self.history, buf.to_string())
+                var line : string = found.line
+                buf = text.StringBuilder()
+                buf.append(line)
+                if found.index >= 0 {
+                    hist_idx = found.index
+                    cursor = line.len()
+                    io.print("\r" + term.clear_to_line_end() + p + self.highlighter.highlight(line))
+                } else {
+                    // given up, or nothing found: the input and the cursor as they were
+                    __redraw(self.highlighter, p, self.prompt.continuation_prompt, line, cursor)
+                }
+                io.flush()
+                // the key that ended the search then acts on the line, as any other
+                ev = found.key
+            }
+
+            if ev.ctrl and ev.ch == 'd' {
+                var cur_str : string = buf.to_string()
+                if cur_str.len() == 0 {
+                    guard.exit()
+                    io.println("")
+                    throw ExitRequestedException(0)
+                } else if cursor == cur_str.len() and cur_str.ends_with("\n") {
+                    // an empty continuation line: the input ends as it is
+                    buf = text.StringBuilder()
+                    buf.append(cur_str.substring(0, cur_str.len() - 1))
+                    reading = false
+                } else if cursor < cur_str.len() and cur_str[cursor] != '\n' {
+                    buf = text.StringBuilder()
+                    buf.append(cur_str.substring(0, cursor))
+                    buf.append(cur_str.substring(cursor + 1, cur_str.len()))
+                    __redraw(self.highlighter, p, self.prompt.continuation_prompt, buf.to_string(), cursor)
+                    io.flush()
+                }
+            } else if ev.key == term.Key.ENTER {
                 var entered : string = buf.to_string()
                 if self.validator.is_complete(entered) {
                     reading = false
@@ -342,6 +384,91 @@ export class LineReader {
         guard.exit()
         io.println("")
         return buf.to_string()
+    }
+}
+
+// How a reverse search ended: the line it leaves, the history entry that line comes from
+// (-1: none, the line is the one the search started with) and the key that ended it
+// (`Key.UNKNOWN` when that key gave the search up, and so has nothing left to do).
+class __Search {
+    var line : string
+    var index : int32
+    var key : term.KeyEvent
+
+    fn init(line : string, index : int32, key : term.KeyEvent) var {
+        self.line = line
+        self.index = index
+        self.key = key
+    }
+}
+
+// The newest history entry at or before `start` that contains `query` and is not the text
+// `shown`, or -1: a command entered twice is offered once.
+fn __find_command(history : History, query : string, start : int32, shown : string) -> int32 {
+    var i : int32 = start
+    while i >= 0 {
+        val command : string = history.entries[i].command
+        if command != shown and command.contains(query) {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+// Ctrl-R: reads the keys of a reverse search through `history`, drawn in place of the
+// line `original`, until one ends it.
+fn __reverse_search(history : History, original : string) -> __Search {
+    var query : string = ""
+    var at : int32 = -1
+    var failed : bool = false
+    val last : int32 = history.entries.len() - 1
+    while true {
+        val shown : string = at >= 0 ? history.entries[at].command : original
+        val label : string = failed ? "(failed reverse-i-search)" : "(reverse-i-search)"
+        io.print("\r" + term.clear_to_line_end() + label + "`" + query + "': " + shown.replace("\n", " "))
+        io.flush()
+
+        var ev : term.KeyEvent = term.read_key(-1)
+        if ev.ctrl and ev.ch == 'r' {
+            if query.len() > 0 {
+                val older : int32 = __find_command(history, query, at - 1, shown)
+                failed = older < 0
+                if older >= 0 {
+                    at = older
+                }
+            }
+        } else if ev.key == term.Key.CHAR and not ev.ctrl and not ev.alt {
+            query = query + ev.text
+            // the entry shown stays while it still matches
+            val hit : int32 = __find_command(history, query, at >= 0 ? at : last, "")
+            failed = hit < 0
+            if hit >= 0 {
+                at = hit
+            }
+        } else if ev.key == term.Key.BACKSPACE {
+            if query.len() > 0 {
+                query = query.substring(0, query.len() - 1)
+            }
+            at = query.len() > 0 ? __find_command(history, query, last, "") : -1
+            failed = query.len() > 0 and at < 0
+        } else if ev.key == term.Key.ESCAPE or (ev.ctrl and ev.ch == 'g') {
+            return __Search(original, -1, term.KeyEvent(term.Key.UNKNOWN, '\0', "", false, false))
+        } else if ev.key != term.Key.UNKNOWN {
+            return __Search(at >= 0 ? history.entries[at].command : original, at, ev)
+        }
+    }
+    return __Search(original, -1, term.KeyEvent(term.Key.UNKNOWN, '\0', "", false, false))
+}
+
+// Writes the last line of the input `buf` again after its prompt (`prompt` for the first
+// line, `continuation` for a later one) and puts the cursor back at `cursor`.
+fn __redraw(highlighter : Highlighter, prompt : string, continuation : string, buf : string, cursor : int32) {
+    val lines : array<string> = buf.split("\n")
+    val lead : string = lines.len() > 1 ? continuation : prompt
+    io.print("\r" + term.clear_to_line_end() + lead + highlighter.highlight(lines[lines.len() - 1]))
+    if cursor < buf.len() {
+        io.print(term.cursor_back(buf.len() - cursor))
     }
 }
 

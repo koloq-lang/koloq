@@ -346,8 +346,8 @@ int kqvm_native_await_all_worker(kqvm_cpu_t* cpu) {
         }
         kqvm_val_t value;
         int faulted;
-        /* the wait is noted before the waiter is registered: from then on, the thread that
-         * resolves it writes these fields, ordered after these writes by the registry's lock */
+        /* the wait is noted before the waiter is registered: from then on a thread may claim it
+         * (kqvm_actor_end_wait) */
         cpu->pending_wait_correlation_id = corr;
         cpu->pending_wait_opcode = KQVM_OP_CALLN;
         cpu->has_pending_wait = 1;
@@ -363,7 +363,7 @@ int kqvm_native_await_all_worker(kqvm_cpu_t* cpu) {
         }
         /* Not yet resolved -- yield; TARGET(CALN_IMM) rolls PC back so
          * this whole function re-runs from the top next time. */
-        kqvm_cpu_request_yield(cpu);
+        kqvm_cpu_request_yield(cpu, corr);
         return 1;
     }
 
@@ -515,7 +515,7 @@ int kqvm_native_await_any_worker(kqvm_cpu_t* cpu) {
         return 1;
     }
 
-    kqvm_cpu_request_yield(cpu);
+    kqvm_cpu_request_yield(cpu, corr);
     return 1;
 }
 
@@ -782,7 +782,7 @@ int kqvm_native_await_all_timeout_worker(kqvm_cpu_t* cpu) {
             return 0;
         }
         kqvm_actor_registry_add_peek_waiter(reg, self);
-        kqvm_cpu_request_yield(cpu);
+        kqvm_cpu_request_yield(cpu, self->await_gate_correlation_id);
         return 1;
     }
 
@@ -973,6 +973,6 @@ int kqvm_native_await_any_timeout_worker(kqvm_cpu_t* cpu) {
         return 0;
     }
     kqvm_actor_registry_add_peek_waiter(reg, self);
-    kqvm_cpu_request_yield(cpu);
+    kqvm_cpu_request_yield(cpu, self->await_gate_correlation_id);
     return 1;
 }

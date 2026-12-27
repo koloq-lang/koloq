@@ -440,13 +440,15 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    `self.scheduleOnce(name, delayMs)` a single one; `cancelTimer(name)`,
    `cancelAllTimers()` and `hasTimer(name)` manage them. The name is a string literal.
    A firing calls `onTimer(name)`, as a message. A timer armed in `onStop()` is ignored.
-   An armed periodic timer keeps the program alive. A periodic timer keeps the grid it was
+   `cancelTimer` and `cancelAllTimers` stop the deadlines to come: a firing already due
+   when they run is a message sent, which still runs (once, for a periodic timer: see
+   below); `hasTimer` is false from the cancel on. An armed periodic timer keeps the program alive. A periodic timer keeps the grid it was
    armed on, and has at most one firing in the mailbox: while one waits there, the periods
    that come due add none, so the periods an actor slower than its period misses fire once,
    and a message waits behind that one firing at most. A timer never fires before its
    deadline; how soon after it is the system's (its wake-ups). *(tested by `core/actor_timers`,
    `core/actor_timers_errors`, `vmlang/264_onstop_timer_ignored`,
-   `vmlang/403_timers_periodic_late_once_queued`)*
+   `vmlang/403_timers_periodic_late_once_queued`, `vmlang/406_timers_cancel_leaves_the_queued_firing`)*
 5a. **Delays and instants.** A delay is an `int64` of milliseconds: `intervalMs`,
    `initialDelay` and `delayMs` reach some 292 million years, past what a deadline holds,
    where a timer saturates (it never fires); a delay of 0 or less fires as soon as the
@@ -595,6 +597,13 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    through it raises `ActorUnreachableException` at once: whether it was handled is not known,
    and it is not sent again; the reference stays valid, and its next call goes by the link open
    then to the same node. *(tested by `modules/net.link/reconnect`)*
+   A reference made by `net.link.remote_raising<I, E>` raises `E`, a class that derives from
+   `ActorUnreachableException`, wherever it would raise `ActorUnreachableException`: no link to
+   the actor's node, the link lost while the call waits, the node answering that the actor is not
+   there. The system makes `E` without its `init`, sets `message`, `target` and `detail`, and
+   `handled` when `E` has a field of that name of an enum type: `1` nothing of the call was
+   handled, `2` the message left and may have been handled. The first class given for an identity
+   and epoch stays; a later one is ignored. *(tested by `modules/net.link/unreachable_class`)*
 
 ## 11.9 Actor references
 

@@ -612,7 +612,10 @@ they mean, and the VS Code extension reads the same file to complete and documen
      key added to a base's table, may leave out `type` and `about` that the base gives. A
      schema that does not extend the base may not describe a table of the base.
    - `[applies]`: the schema applies when the manifest has one of its `tables`, or the
-     package's sources import one of its `modules` (a module or one under it). A manifest
+     package's sources import one of its `modules` (a module or one under it): `mesh.schema.toml`
+     applies to a package that declares `[mesh]` or imports the module `kam` (Actor Mesh A.1
+     § 1.4, rule 10), a program of the tier 0 publishing its `[[bus.actor]]` included; a
+     package with neither keeps its `[[bus.actor]]` a warning (`[bus] has no effect`). A manifest
      that writes only some of its `alone` tables gets those tables checked, and no other.
      `published-as = { table = "bus.actor", class = "class", kind = "kind" }` names
      the manifest's table that publishes a class under a kind, for `for` (rule 8); an array
@@ -620,7 +623,12 @@ they mean, and the VS Code extension reads the same file to complete and documen
      `koloq build` gives kqc each element as `--bus-actor <name>:<kind>:<class>` (the name
      being the key the table keeps `unique`), and kqc writes them into the program's `bus_data`
      record, each with the actor interfaces its class implements (`doc/format/kqo.md` §5), which
-     `lang.vm.bus_names()` reads back.
+     `lang.vm.bus_names()` reads back. A program and the packages its dependencies reach
+     publish a name once: a name two of them publish is refused at the program's build, under
+     the code `common` gives, naming both packages, each with its file and line (`` error[KAM-E121]:
+     ../kitchen/koloq.toml:10: the name `shop.pool` is published by two packages of the program
+     app: app (koloq.toml:17) and kitchen (../kitchen/koloq.toml:10) ``); twice in one manifest
+     is the table's `unique`.
      `codes = { unknown-table = "KAM-E001", unknown-key = "KAM-E002", common = "KAM-E121" }`
      gives the codes of the errors no table names: an unknown table, an unknown key, a
      common rule (`unique`). Without `codes`, those errors have none. A schema that gives
@@ -789,9 +797,13 @@ they mean, and the VS Code extension reads the same file to complete and documen
      `member-of-implemented` (the member the key `key` names, or else the table's `<member>`,
      is a message of an interface the descriptor's class implements: `[[message]] name =
      "cart_api.CartApi.ad": cart_api.CartApi.ad is not a message of an interface cart.Cart
-     implements`); `member-of-dependency` (of an interface a dependency exports); `function-of-package` (the function `key` names is the package's, of the
-     `signature` given, `<class>` standing for the table's `class`: `[[bus.actor]] name =
-     "pool": factory: make is fn (string) -> app.Pool, not fn () -> app.Pool`);
+     implements`); `member-of-dependency` (of an interface a dependency exports); `function-of-package` (the function `key` names is one the package exports, of the
+     `signature` given, `<class>` standing for the table's `class`; the message names the
+     package and the signature expected: `[[bus.actor]] name = "pool": factory: make is not a
+     function of the package app, expected fn () -> app.Pool`; `… factory: make is a function
+     the package app does not export, expected export fn () -> app.Pool`, a function its
+     sources declare at their top level without `export`; `… factory: make of the package app
+     is fn (string) -> app.Pool, not fn () -> app.Pool`);
      `subset-of` (the array `key` holds only elements of the array `of`);
      `implemented-interface` (each element of the array `key` is an actor interface the
      package or a dependency exports, that the class the key `of` names implements, `../class`
