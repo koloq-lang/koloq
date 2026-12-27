@@ -221,6 +221,7 @@ typedef struct kqvm_vm {
      * and how many times in a row -- an allocation that keeps failing is the exhaustion it is */
     const uint32_t* compact_retry_pc;
     int compact_retry_count;
+    uint8_t between_instructions;   /* a collection run at a safepoint: `pc` is the next instruction */
     /* the slot an actor wait's reply goes to (`acallw`, `fwait`): the engine delivers it through the CPU's
      * register KQVM_WAIT_REG -- it has 19, and a slot index past them was written beyond `cpu->r`
      * (257_actor_records under ASan) */
