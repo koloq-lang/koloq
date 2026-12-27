@@ -267,6 +267,10 @@ self.hasTimer(name: string) -> bool
 
 When a timer fires, the runtime calls `onTimer(name)` with the timer's name.
 
+A cancel stops the deadlines to come, not a firing already sent: a firing due before
+`cancelTimer` runs (waiting in the mailbox behind the message that cancels) still runs, once
+for a periodic timer. A handler that must ignore it keeps its own flag, set where it cancels.
+
 A restart by a supervisor cancels the timers the crashed instance armed: none of their firings
 reaches the fresh instance, which arms its own again, in `onStart` or `onRestart`.
 
