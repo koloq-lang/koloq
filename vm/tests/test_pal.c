@@ -4,6 +4,12 @@
 
 #include "kqvm/pal.h"
 
+#ifndef _WIN32
+#include <stdint.h>
+#include <stdio.h>
+#include <unistd.h>
+#endif
+
 static volatile int g_thread_ran = 0;
 
 static void thread_entry(void* arg) {
@@ -207,10 +213,82 @@ static void test_term_events_squatted(void) {
 }
 #endif
 
+#ifndef _WIN32
+/* A reader of a pipe nothing is written to yet, as kqvm's read natives read: the wait for input
+ * in pal_stdio_wait_input, then getc. */
+typedef struct {
+    FILE* in;
+    char got[8];
+    volatile int done;
+} reader_ctx_t;
+
+static void read_all_of_pipe(void* arg) {
+    reader_ctx_t* r = (reader_ctx_t*)arg;
+    size_t n = 0;
+    size_t buffered = 0;
+    for (;;) {
+        if (buffered == 0) {
+            buffered = pal_stdio_wait_input(r->in);
+        }
+        int ch = getc(r->in);
+        if (buffered > 0 && buffered != SIZE_MAX) {
+            buffered--;
+        }
+        if (ch == EOF) {
+            break;
+        }
+        if (n + 1 < sizeof(r->got)) {
+            r->got[n++] = (char)ch;
+        }
+    }
+    r->got[n] = '\0';
+    r->done = 1;
+}
+
+static volatile int g_flushed_all = 0;
+
+static void flush_all(void* arg) {
+    (void)arg;
+    fflush(NULL);   /* takes every stream's lock, as an at-exit hook does (leaks --atExit) */
+    g_flushed_all = 1;
+}
+
+/* While a reader waits for input, another thread's fflush(NULL) returns (the reader holds no
+ * stream lock): an os.exit then ends the process even under `leaks --atExit`. Then the reader
+ * reads what comes, and the end of the input. */
+static void test_wait_input_holds_no_lock(void) {
+    int fds[2];
+    assert(pipe(fds) == 0);
+    reader_ctx_t r;
+    memset(&r, 0, sizeof(r));
+    r.in = fdopen(fds[0], "r");
+    assert(r.in != NULL);
+    pal_thread_t* reader = pal_thread_create(read_all_of_pipe, &r);
+    assert(reader != NULL);
+    pal_sleep_ms(100);   /* the reader waits */
+    assert(pal_thread_create_detached(flush_all, NULL));
+    for (int i = 0; i < 500 && !g_flushed_all; i++) {
+        pal_sleep_ms(10);
+    }
+    assert(g_flushed_all);   /* not: the reader held the pipe's lock while it waited */
+    assert(!r.done);
+    assert(write(fds[1], "ab\n", 3) == 3);
+    assert(close(fds[1]) == 0);
+    pal_thread_join(reader);
+    assert(r.done && strcmp(r.got, "ab\n") == 0);
+    /* at the end of the input: no wait, the buffer empty */
+    assert(pal_stdio_wait_input(r.in) == 0 || pal_stdio_wait_input(r.in) == SIZE_MAX);
+    fclose(r.in);
+}
+#endif
+
 int main(void) {
     test_path_join();
     test_dynlib_open_installed();
     test_fopen_read_write();
+#ifndef _WIN32
+    test_wait_input_holds_no_lock();
+#endif
 #ifdef _WIN32
     test_rename_retry();
     test_term_events_squatted();
