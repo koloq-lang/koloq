@@ -3708,10 +3708,6 @@ void pal_mutex_lock(pal_mutex_t* mutex) {
     AcquireSRWLockExclusive(&mutex->lock);
 }
 
-int pal_mutex_trylock(pal_mutex_t* mutex) {
-    return TryAcquireSRWLockExclusive(&mutex->lock) != 0;
-}
-
 void pal_mutex_unlock(pal_mutex_t* mutex) {
     ReleaseSRWLockExclusive(&mutex->lock);
 }
