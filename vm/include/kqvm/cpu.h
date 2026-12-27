@@ -365,6 +365,8 @@ typedef struct kqvm_cpu {
      * copy, `crossing_refused` says why), KQVM_REFUSAL_UNREACHABLE or KQVM_REFUSAL_STALE (a proxy:
      * `crossing_refused` holds its identity). */
     uint8_t post_refusal;
+    /* The proxy of the last send refused as KQVM_REFUSAL_UNREACHABLE: the class its exception is of. */
+    uint64_t refused_proxy;
     /* The time limit of the `await` being sent, in ms (0: none): a call to another node carries it as
      * its delay (A.9 r. 19). Set by the send, read by kqvm_remote_post. */
     uint32_t post_delay_ms;
