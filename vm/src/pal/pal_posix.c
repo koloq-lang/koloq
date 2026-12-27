@@ -2117,21 +2117,27 @@ pal_term_mode_t* pal_term_raw_enter(void) {
     }
     struct termios raw = saved->attr;
     cfmakeraw(&raw);
-    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) {
+    if (tcsetattr(STDIN_FILENO, TCSADRAIN, &raw) != 0) {
         free(saved);
         return NULL;
     }
     return saved;
 }
 
-int pal_term_raw_exit(pal_term_mode_t* saved) {
+int pal_term_raw_exit(pal_term_mode_t* saved, int discard) {
     if (saved == NULL) {
         return 0;
     }
-    tcflush(STDIN_FILENO, TCIFLUSH);
-    int ok = tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved->attr) == 0;
+    if (discard) {
+        tcflush(STDIN_FILENO, TCIFLUSH);
+    }
+    int ok = tcsetattr(STDIN_FILENO, TCSADRAIN, &saved->attr) == 0;
     free(saved);
     return ok;
+}
+
+size_t pal_term_read_min(void) {
+    return 1;
 }
 
 long pal_term_read(char* buf, size_t cap, int64_t timeout_ms) {
