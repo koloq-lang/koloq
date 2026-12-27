@@ -234,7 +234,7 @@ static int64_t int_read(const uint8_t* bytes, size_t len, uint32_t n) {
     kqvm_val_t vals[2];
     char why[128];
     cpu.gc_suspended++;
-    int ok = kqvm_frame_values_read(&cpu, 0, bytes, len, n, vals, why, sizeof why);
+    int ok = kqvm_frame_values_read(&cpu, 0, bytes, len, n, NULL, vals, why, sizeof why);
     cpu.gc_suspended--;
     CHECK(ok, "values read: %s", why);
     return ok ? vals[n - 1].as.i64 : -1;
@@ -795,7 +795,7 @@ static uint64_t ref_crossed(uint64_t id, uint64_t link, char* why, size_t cap) {
     if (!kqvm_frame_values_write(&cpu, &val, 1, &out, &len, why, cap)) return 0;
     kqvm_val_t got;
     cpu.gc_suspended++;
-    int ok = kqvm_frame_values_read(&cpu, link, out, len, 1, &got, why, cap);
+    int ok = kqvm_frame_values_read(&cpu, link, out, len, 1, NULL, &got, why, cap);
     cpu.gc_suspended--;
     pal_free(out);
     return ok ? got.as.u64 : 0;
@@ -846,7 +846,7 @@ static void test_references(kqvm_actor_registry_t* reg, uint64_t counter) {
     kqvm_val_t got = kqvm_val_none();
     CHECK(kqvm_frame_values_write(&cpu, &nil, 1, &out, &len, why, sizeof why), "nil is written");
     cpu.gc_suspended++;
-    CHECK(kqvm_frame_values_read(&cpu, 7, out, len, 1, &got, why, sizeof why) && got.as.u64 == KQVM_ACTOR_NIL, "and read as nil");
+    CHECK(kqvm_frame_values_read(&cpu, 7, out, len, 1, NULL, &got, why, sizeof why) && got.as.u64 == KQVM_ACTOR_NIL, "and read as nil");
     cpu.gc_suspended--;
     pal_free(out);
 }

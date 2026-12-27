@@ -3916,6 +3916,11 @@ static kqvm_val_t dec_map_value(kqvm_decoder_t* dec, uint64_t cell, int keep, kq
         return v;
     }
     kqvm_type_id_t local = keep ? dec_local_of_shape(dec, s, 0) : 0;
+    /* a shape that names no type by itself -- a tuple, an array of a fixed size, an array of these --
+     * is read as the type declared for it */
+    if (keep && local == 0 && declared != 0 && dec_shape_is(dec, s, declared, 0)) {
+        local = kqvm_rtti_true_type_id(dec->cpu->rtti, declared);
+    }
     if (keep && declared != 0 && dec->shapes[s].code == SH_TYPE && dec->types[dec->shapes[s].index].kind == SZ_VARIANT) {
         /* a variant the map's type declares (its companion tuple): its arms are matched by shape */
         const kqvm_type_desc_t* dd = kqvm_rtti_get_true(dec->cpu->rtti, declared);
@@ -7596,8 +7601,8 @@ int kqvm_frame_values_write(kqvm_cpu_t* cpu, const kqvm_val_t* vals, uint32_t n,
     return ok;
 }
 
-int kqvm_frame_values_read(kqvm_cpu_t* cpu, uint64_t link, const uint8_t* bytes, size_t len, uint32_t n, kqvm_val_t* vals,
-                          char* why, size_t why_size) {
+int kqvm_frame_values_read(kqvm_cpu_t* cpu, uint64_t link, const uint8_t* bytes, size_t len, uint32_t n,
+                          const kqvm_type_id_t* declared, kqvm_val_t* vals, char* why, size_t why_size) {
     for (uint32_t k = 0; k < n; k++) {
         vals[k] = kqvm_val_none();
     }
@@ -7631,7 +7636,7 @@ int kqvm_frame_values_read(kqvm_cpu_t* cpu, uint64_t link, const uint8_t* bytes,
             kqvm_sz_store_ref(cpu, cell, 0);
             uint32_t from = im->fill_count;
             for (uint32_t k = 0; k < n && dec_ok(dec); k++) {
-                vals[k] = dec_map_value(dec, cell, 1, 0, 0);
+                vals[k] = dec_map_value(dec, cell, 1, declared != NULL ? declared[k] : 0, 0);
             }
             imgd_drain(dec, from);
             if (dec_ok(dec) && dec->r.pos != dec->r.len) {
@@ -7708,8 +7713,9 @@ int kqvm_frame_values_write(kqvm_cpu_t* cpu, const kqvm_val_t* vals, uint32_t n,
     return 0;
 }
 
-int kqvm_frame_values_read(kqvm_cpu_t* cpu, uint64_t link, const uint8_t* bytes, size_t len, uint32_t n, kqvm_val_t* vals,
-                          char* why, size_t why_size) {
+int kqvm_frame_values_read(kqvm_cpu_t* cpu, uint64_t link, const uint8_t* bytes, size_t len, uint32_t n,
+                          const kqvm_type_id_t* declared, kqvm_val_t* vals, char* why, size_t why_size) {
+    (void)declared;
     (void)cpu;
     (void)link;
     (void)bytes;

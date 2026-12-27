@@ -9,6 +9,13 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A tuple and an array of a fixed size cross to an actor of another node**, as a parameter or
+  a result, alone or inside one another or a dynamic array, as between two actors of one
+  program: the call ended in `ArrivalRefusedException` (`the call was refused on the actor's
+  node`), and a method returning one in `RemoteFailureException` (`the reply cannot be read`).
+  The node that reads a call or its reply now reads each value as the type the method's
+  signature declares. As the value of a `map` parameter, a tuple or an array of a fixed size
+  is still refused.
 - **A call to an actor of another node finds its method when the two programs do not number
   their types alike**: the fingerprint by which a call names its method's signature hashed the
   names the registry gives the types of its parameters and of its result, and a type without a

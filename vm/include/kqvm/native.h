@@ -463,11 +463,13 @@ int kqvm_frame_values_write(struct kqvm_cpu* cpu, const kqvm_val_t* vals, uint32
                            char* why, size_t why_size);
 /* The `n` values of `bytes`, come by the link `link` (0: none), made again in `cpu`'s heap, into
  * `vals` -- an actor reference made the actor bound to its identity here, or a proxy that goes
- * by `link` (remote.h); 0 with `why` (the values none) when they cannot be read: a record whose
+ * by `link` (remote.h), each of the type `declared` gives it when its bytes name none (a tuple, an
+ * array of a fixed size; NULL: none declared); 0 with `why` (the values none) when they cannot be read: a record whose
  * hash is not its bytes', a type this program has not, bytes left after the values, the heap
  * exhausted. Called with the collections suspended
  * (`cpu->gc_suspended` raised): the values are held by nothing until the caller stores them. */
-int kqvm_frame_values_read(struct kqvm_cpu* cpu, uint64_t link, const uint8_t* bytes, size_t len, uint32_t n, kqvm_val_t* vals,
+int kqvm_frame_values_read(struct kqvm_cpu* cpu, uint64_t link, const uint8_t* bytes, size_t len, uint32_t n,
+                          const kqvm_type_id_t* declared, kqvm_val_t* vals,
                           char* why, size_t why_size);
 
 /* The actor `id` named in its process, `local:<process>:<id>` (image.md 4), into `out`: its length, 0
