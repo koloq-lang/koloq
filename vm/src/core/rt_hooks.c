@@ -1125,16 +1125,12 @@ int kqvm_actor_wait_for_correlation(kqvm_cpu_t* cpu, uint64_t correlation_id, ui
     }
 
     /* Set BEFORE calling register_waiter, not after -- register_waiter
-     * makes this CPU visible to a concurrent resolver (kqvm_actor_
+     * makes this actor visible to a concurrent resolver (kqvm_actor_
      * registry_complete_reply, actor.c) the MOMENT it durably registers
-     * the waiter, on some OTHER thread that could start writing
-     * `cpu->r[dest]`/`cpu->has_pending_wait` immediately. Setting these
-     * fields first means that whenever such a write does happen, it's
-     * safely ordered after this thread's own writes (via reg->mutex's
-     * ordinary release/acquire pairing between register_waiter and
-     * whichever thread resolves it), never racing them -- the exact
-     * data race a TSan run of this mechanism caught before this
-     * ordering fix (vm/dev 15.9).
+     * the waiter, on some OTHER thread. That thread writes nothing here
+     * (kqvm_actor_end_wait posts how the wait ended, vm/dev 15.9), but
+     * the timer's reads `pending_wait_opcode` under reg->mutex
+     * (kqvm_actor_registry_timeout_waiter).
      */
     cpu->pending_wait_correlation_id = correlation_id;
     cpu->pending_wait_dest_reg = dest;

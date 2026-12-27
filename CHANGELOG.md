@@ -9,6 +9,9 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A capture of an actor parked on an `await` no longer races with what ends the wait**: a
+  reply or a time limit landing while the VM looked at the actor, or held it to write its image,
+  wrote the fields and the register the capture was reading.
 - **`lang.actor.stop` ends every wait of the actor it stops**: a stop that landed while the
   actor's message was about to wait, or on an actor in an `await ... within` of
   `all_responses` or `first_response`, left it waiting for its reply or its time limit; one
