@@ -16,6 +16,12 @@ What the next published build brings, gathered here until it is cut.
   `ActorUnreachableException` still takes it. The system sets its `message`, `target`, `detail`,
   and a field `handled` of an enum type when it has one (`1` nothing handled, `2` it may have
   been); the first class given for an identity stays. A send pays nothing for it.
+- **`net.websocket`: a `receive(timeout_ms)` that runs out in the middle of a message no longer
+  loses it**: the start of the message was dropped and the connection closed, which cut a client
+  waiting in short slices over a slow link. What had arrived is now kept, the connection stays
+  open (`is_open()` is `true`) and the next `receive` returns the message whole. A program that
+  counted on the closing to drop a peer stopped in the middle of a message calls `close()`
+  itself. `WebSocket` has new private fields, added after the others: its frozen layout grows.
 - **A call to an actor of another node finds its method when the two programs do not number
   their types alike**: the fingerprint by which a call names its method's signature hashed the
   names the registry gives the types of its parameters and of its result, and a type without a
