@@ -546,11 +546,13 @@ int kqvm_actor_is_alive(kqvm_actor_registry_t* reg, kqvm_actor_t* actor) {
     return alive;
 }
 
-void kqvm_actor_clear_stop_interrupted(kqvm_actor_registry_t* reg, kqvm_actor_t* actor) {
+int kqvm_actor_take_stop_interrupted(kqvm_actor_registry_t* reg, kqvm_actor_t* actor) {
     kqvm_scheduler_t* sched = kqvm_actor_dispatch_scheduler(reg, actor);
     if (sched != NULL) pal_mutex_lock(sched->mutex);
+    int was_set = actor->stop_interrupted;
     actor->stop_interrupted = 0;
     if (sched != NULL) pal_mutex_unlock(sched->mutex);
+    return was_set;
 }
 
 /* The message that asked the actor to stop (`self.stop()`), or its `onStop`,

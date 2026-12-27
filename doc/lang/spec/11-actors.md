@@ -595,6 +595,13 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    through it raises `ActorUnreachableException` at once: whether it was handled is not known,
    and it is not sent again; the reference stays valid, and its next call goes by the link open
    then to the same node. *(tested by `modules/net.link/reconnect`)*
+   A reference made by `net.link.remote_raising<I, E>` raises `E`, a class that derives from
+   `ActorUnreachableException`, wherever it would raise `ActorUnreachableException`: no link to
+   the actor's node, the link lost while the call waits, the node answering that the actor is not
+   there. The system makes `E` without its `init`, sets `message`, `target` and `detail`, and
+   `handled` when `E` has a field of that name of an enum type: `1` nothing of the call was
+   handled, `2` the message left and may have been handled. The first class given for an identity
+   and epoch stays; a later one is ignored. *(tested by `modules/net.link/unreachable_class`)*
 
 ## 11.9 Actor references
 

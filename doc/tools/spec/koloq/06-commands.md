@@ -153,9 +153,9 @@ a dependency's options (`--version`, `--git`, `--tag`, `--rev`, `--branch`, `--s
    `store.Basket`); `--name` in `name`; `--kind` in `kind` -- `single`, `group`,
    `on-demand`, `private` or `actor-pool`, judged by the schema, not by the command line. Both
    `--name` and `--kind` are required.
-2. A package that declares no `[mesh]` and imports no module `mesh` is refused: the element
-   would have no effect (`[[bus.actor]] would have no effect: the package declares none of
-   [mesh]`). A `[[bus.actor]]` written inline (`bus = { … }`, `[bus] actor = [ … ]`) is
+2. A package that declares no `[mesh]` and imports neither the module `kam` nor `mesh` is
+   refused: the element would have no effect (`[[bus.actor]] would have no effect: the package
+   declares none of [mesh]`). A `[[bus.actor]]` written inline (`bus = { … }`, `[bus] actor = [ … ]`) is
    refused: `[[bus.actor]] is written inline in koloq.toml: edit it there`.
 3. The package's code is read from its sources as they are now, without a build, as
    `koloq-lsp` reads it for `koloq/actorClasses` (`koloq-lsp` 1.4), then the libraries it links;
@@ -164,7 +164,8 @@ a dependency's options (`--version`, `--git`, `--tag`, `--rev`, `--branch`, `--s
 4. **The factory**, for "on-demand" and "actor-pool" in a package without `[mesh]`:
    `--factory`, else `make_<name>` (each `.` and `-` of the name a `_`), in the module of the
    class (`store.make_basket` for `store.Basket`). A function of the package of that name is
-   taken as it is; otherwise it is written at the end of the file that declares the class,
+   taken as it is (one it does not export is refused, as the build refuses it, and not written
+   again); otherwise it is written at the end of the file that declares the class,
    and must then be named in the module of the class: `--factory make` for `store.Basket` is
    refused (`the factory make would be written in the module of store.Basket: name it
    store.make, or write it by hand first`). A class is found in a file by its declaration,
@@ -220,7 +221,8 @@ a dependency's options (`--version`, `--git`, `--tag`, `--rev`, `--branch`, `--s
 | a name of another form | `… name must match '…', not "Cart"` (KAM-E102) |
 | a kind not known | `… "lonely" is not allowed for kind ("single", "group", …)`, the schema's message on `values` (KAM-E102) |
 | `private` without `[mesh]` | `… kind = "private" is not allowed in a package without [mesh]: only a nomad is private` (KAM-E101) |
-| a factory of another signature | `… factory: open is fn (string) -> Holder, not fn () -> app.Worker` (KAM-E102) |
+| a factory of another signature | `… factory: open of the package app is fn (string) -> Holder, not fn () -> app.Worker` (KAM-E102) |
+| a factory the package does not export | `… factory: keep is a function the package app does not export, expected export fn (string) -> app.Holder` (KAM-E102) |
 | a factory with `[mesh]` | `… factory is not allowed with [mesh]` (KAM-E102) |
 
 ```
