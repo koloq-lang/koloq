@@ -9,6 +9,12 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **Declaring something after a generic no longer changes its API fingerprint**: the text a
+  library keeps of a generic declaration ran up to the next declaration, blank lines and the
+  place of its comments included, and the fingerprint in the API index hashes that text, so a
+  declaration added after a generic reported it as changed. The text now ends with the
+  declaration itself. The fingerprint of nearly every generic differs once from the one an
+  earlier build wrote, with no change of its API.
 - **`os.exit` ends the process even while a thread waits for input**: called from an actor while
   `main` waited in `io.read_line` (or from `main` while an actor did, or read a pipe), the
   process stayed until the input came, and took the line typed next as an answer. The exit now
