@@ -602,9 +602,11 @@ static int method_names(const kqvm_rtti_table_t* rtti, const char* contract, uin
 
 /* The method id of the method named so in the class `cls`: KQVM_METHOD_VIA of its declaring type;
  * 0 when the class has no such method, or one of another signature. Found, `params` holds the types
- * its parameters declare, 0 past the last (KQVM_MAX_ACTOR_MSG_ARGS of them). */
+ * declared for the `n` arguments of a call, 0 past them (KQVM_MAX_ACTOR_MSG_ARGS entries): the last
+ * `n` of the method's function type, whose first may be `self`. */
 static uint64_t method_found(const kqvm_rtti_table_t* rtti, kqvm_type_id_t cls, const kqvm_frame_str_t* type,
-                             const kqvm_frame_str_t* name, const uint8_t sig[16], kqvm_type_id_t* params) {
+                             const kqvm_frame_str_t* name, const uint8_t sig[16], uint32_t n,
+                             kqvm_type_id_t* params) {
     char t[KQVM_REMOTE_NAME_MAX], m[KQVM_REMOTE_NAME_MAX];
     if (type->len >= sizeof t || name->len >= sizeof m) return 0;
     memcpy(t, type->bytes, type->len);
@@ -620,8 +622,9 @@ static uint64_t method_found(const kqvm_rtti_table_t* rtti, kqvm_type_id_t cls, 
     signature_of(rtti, named, m, mine);
     if (memcmp(mine, sig, 16) != 0) return 0;
     const kqvm_type_desc_t* f = method_signature(rtti, named, m);
+    uint32_t first = f != NULL && f->field_count > n ? f->field_count - n : 0;
     for (uint32_t i = 0; i < KQVM_MAX_ACTOR_MSG_ARGS; i++) {
-        params[i] = f != NULL && i < f->field_count ? f->fields[i].type_id : 0;
+        params[i] = f != NULL && i < n && first + i < f->field_count ? f->fields[first + i].type_id : 0;
     }
     return KQVM_METHOD_VIA(named, (uint32_t)rank);
 }
@@ -1663,7 +1666,8 @@ static void on_message(uint64_t link, const uint8_t* body, size_t len) {
         return;
     }
     kqvm_type_id_t params[KQVM_MAX_ACTOR_MSG_ARGS];
-    uint64_t method = method_found(g_rtti, actor->class_type_id, &m->type, &m->method, m->signature, params);
+    uint64_t method = method_found(g_rtti, actor->class_type_id, &m->type, &m->method, m->signature, m->arg_count,
+                                   params);
     if (method == 0) {
         send_refusal(link, m->frame, KQVM_REFUSED_UNKNOWN_METHOD, "the actor has no such method");
         free(caller);
