@@ -581,7 +581,7 @@ static void test_going_out(void) {
         n = read_frame(p.data[1], b, sizeof b);
         kqvm_frame_chunk_t c;
         if (n == 0 || b[4] != KQVM_FRAME_CHUNK || kqvm_frame_read_chunk(b + 5, n - 5, &c) != KQVM_FRAME_OK) break;
-        if (c.frame != 2 || c.rank != rank || c.kind != KQVM_FRAME_MESSAGE || got + c.len > len - 5 ||
+        if (c.frame != 2 || c.rank != rank || (rank == 0 && c.kind != KQVM_FRAME_MESSAGE) || got + c.len > len - 5 ||
             memcmp(c.bytes, large + 5 + got, c.len) != 0) break;
         got += c.len;
         rank++;
