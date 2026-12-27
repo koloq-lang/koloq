@@ -48,13 +48,21 @@ static int failures = 0;
 #define FN_GET    ((kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + 7))
 #define FN_SUM    ((kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + 8))
 #define CAPABILITY ((kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + 9))
+/* fut's result, made of types without a name of their own, numbered as one binary numbers them */
+#define ARR_STR   ((kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + 10))
+#define NAMES     ((kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + 11))
+#define TUP       ((kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + 12))
+#define VAR       ((kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + 13))
+#define ARR_FIX   ((kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + 14))
+#define FN_FUT    ((kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + 15))
 enum { S_COUNTER, S_INIT, S_GET, S_SUM, S_FUT, S_C_INIT, S_C_GET, S_C_SUM, S_C_FUT, S_MESSAGE, S_TARGET, S_DETAIL,
-       S_UNREACH, S_STALE, S_SATURATED, S_LARGE, S_UNKNOWN, S_FAILURE, S_REMOTE, S_CAPABILITY, S_COUNT };
+       S_UNREACH, S_STALE, S_SATURATED, S_LARGE, S_UNKNOWN, S_FAILURE, S_REMOTE, S_CAPABILITY, S_ARR_STR, S_NAMES, S_TUP, S_VAR,
+       S_ARR_FIX, S_COUNT };
 static const char* const strings[S_COUNT] = {
     "Counter", "init", "get", "sum", "fut", "Counter@init", "Counter@get", "Counter@sum", "Counter@fut", "message", "target", "detail",
     "root_ActorUnreachableException", "root_StaleReferenceException", "root_LinkSaturatedException",
     "root_MessageTooLargeException", "root_UnknownMessageException", "root_RemoteFailureException",
-    "root_RemoteActorException", "koloq_capability_exception" };
+    "root_RemoteActorException", "koloq_capability_exception", "array#7", "Names", "tuple#2", "variant#11", "array#3" };
 #define EXC_COUNT 6   /* S_UNREACH .. S_FAILURE */
 static kqvm_field_t fields[1 + 3 * EXC_COUNT + 1];
 
@@ -623,7 +631,9 @@ static uint64_t test_coming_in(kqvm_actor_registry_t* reg) {
     pairs_t p;
     g_number = 0;
     uint64_t link = open_link(&p);
-    fingerprint("fnobj()", g_sig_fut);   /* fut has no signature registered: its name is empty of types */
+    /* fut's result is made of types the registry names by their rank (`array#3`): its fingerprint
+     * names them by what they are made of, an alias by what it stands for */
+    fingerprint("fnobj()->array<variant<int16,tuple<string,array<string>>>,4>", g_sig_fut);
     send_message(&p, "cnx://node-a/counter", "node-b", "sum", g_sig_sum, 10, 1, 77);
     size_t len = 0;
     uint8_t* f = read_frame(p.data[1], &len);
@@ -867,6 +877,21 @@ int main(void) {
           "sum's signature");
     cm[1].signature_type_id = FN_GET;
     cm[2].signature_type_id = FN_SUM;
+    /* fut() -> array<variant<int16, tuple<string, Names>>, 4>, Names an alias of array<string> */
+    kqvm_type_id_t pair[2] = { KQVM_TYPE_STRING, NAMES };
+    kqvm_variant_arm_t arms[2];
+    memset(arms, 0, sizeof arms);
+    arms[0].tag_value = 1; arms[0].type_id = KQVM_TYPE_INT16;
+    arms[1].tag_value = 2; arms[1].type_id = TUP;
+    kqvm_rtti_set_array(&rtti, ARR_STR, KQVM_TYPE_STRING, 0);
+    kqvm_rtti_set_type_name(&rtti, ARR_STR, S_ARR_STR);
+    kqvm_rtti_set_array(&rtti, ARR_FIX, VAR, 4);
+    kqvm_rtti_set_type_name(&rtti, ARR_FIX, S_ARR_FIX);
+    CHECK(kqvm_rtti_set_typedef(&rtti, NAMES, S_NAMES, ARR_STR) && kqvm_rtti_set_tuple(&rtti, TUP, S_TUP, pair, 2) &&
+              kqvm_rtti_set_variant(&rtti, VAR, S_VAR, arms, 2) && kqvm_rtti_set_function(&rtti, FN_FUT, S_FUT) &&
+              kqvm_rtti_set_function_signature(&rtti, FN_FUT, NULL, 0, ARR_FIX),
+          "fut's signature");
+    cm[3].signature_type_id = FN_FUT;
     CHECK(kqvm_rtti_set_class(&rtti, COUNTER, S_COUNTER, NULL, 0, n_field, 1, cm, 4), "Counter");
     kqvm_rtti_set_class_kind(&rtti, COUNTER, 1, 0);
     fields[0] = (kqvm_field_t){ COUNTER, 0, 8, KQVM_TYPE_INT64 };

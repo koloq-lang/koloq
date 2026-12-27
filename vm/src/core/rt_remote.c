@@ -414,12 +414,41 @@ static int64_t slot_of(const kqvm_rtti_table_t* rtti, kqvm_type_id_t type, const
     return rank;
 }
 
-/* The name of the type `id` in a signature's name, as the compiler writes it (`fnobj(...)`): a
- * primitive's, or the registry's name of the type. */
-static void signature_part(const kqvm_rtti_table_t* rtti, kqvm_type_id_t id, blake3_hasher* h) {
+/* Whether `name` is a position in its binary (`array#2`, `map#1`, `tuple#3`: a digit after the
+ * `#`) and no identity: each program numbers its unnamed types in the order it meets them. */
+static int positional_name(const char* name) {
+    const char* h = strchr(name, '#');
+    return h != NULL && h[1] >= '0' && h[1] <= '9';
+}
+
+static void signature_text(blake3_hasher* h, const char* text) {
+    blake3_hasher_update(h, text, strlen(text));
+}
+
+/* How deep a signature's name follows the unnamed types a type is made of. */
+#define SIGNATURE_DEPTH 32
+
+/* The name of the type `id` in a signature's name, the same in every program: a primitive's, the
+ * name of a type that has one of its own (a class, a struct, an enum), and for a type without
+ * one what it is made of, as the source writes it -- `array<string>`, `array<int32,4>`,
+ * `tuple<string,bool>`, `variant<int16,bool>`, `ptr<T>`, `future<T>`, `stream<T>`,
+ * `fnobj(T,...)->R`. An alias is named by what it stands for, a map `__koloq_map_ptr`. Never
+ * the name the registry gives an unnamed type (`array#2`): it is its rank in one binary. */
+static void signature_part(const kqvm_rtti_table_t* rtti, kqvm_type_id_t id, blake3_hasher* h, int depth) {
     static const char* const primitives[] = {"int8",   "int16",  "int32",   "int64",   "uint8", "uint16", "uint32",
                                              "uint64", "float32", "float64", "bool",    "char",  "string", "string",
                                              "string", "ptr",    "wchar",   "actor",   "future"};
+    /* through the aliases: a map is one of the pointer to its header, the name of which every
+     * program has; nothing in a binary ties a map to its key and value types but a name of
+     * position several of its maps may carry, so they are not named here -- the method's own
+     * name holds the key of its written signature, theirs with it */
+    const kqvm_type_desc_t* d = NULL;
+    for (int guard = 0; id >= KQVM_USER_TYPE_ID_START && guard < 32; guard++) {
+        d = kqvm_rtti_get(rtti, id);
+        if (d == NULL || d->kind != KQVM_TDK_TYPEDEF || d->parent_count == 0) break;
+        id = d->parent_type_ids[0];
+        d = NULL;
+    }
     if (id < KQVM_USER_TYPE_ID_START) {
         char number[24];
         const char* text = number;
@@ -428,19 +457,77 @@ static void signature_part(const kqvm_rtti_table_t* rtti, kqvm_type_id_t id, bla
         } else {
             snprintf(number, sizeof number, "type%u", (unsigned)id);
         }
-        blake3_hasher_update(h, text, strlen(text));
+        signature_text(h, text);
         return;
     }
-    const kqvm_type_desc_t* d = kqvm_rtti_get_true(rtti, id);
     const char* name = d != NULL ? kqvm_rtti_string(rtti, d->name_idx) : NULL;
-    if (name == NULL) name = "unknown";
-    blake3_hasher_update(h, name, strlen(name));
+    if (name == NULL) {
+        signature_text(h, "unknown");
+        return;
+    }
+    if (!positional_name(name) || depth >= SIGNATURE_DEPTH) {
+        signature_text(h, name);
+        return;
+    }
+    char number[24];
+    switch (d->kind) {
+        case KQVM_TDK_ARRAY:
+            signature_text(h, "array<");
+            signature_part(rtti, d->element_type_id, h, depth + 1);
+            if (d->fixed_size > 0) {
+                snprintf(number, sizeof number, ",%u", (unsigned)d->fixed_size);
+                signature_text(h, number);
+            }
+            signature_text(h, ">");
+            return;
+        case KQVM_TDK_POINTER:
+        case KQVM_TDK_FUTURE:
+            signature_text(h, d->kind == KQVM_TDK_POINTER ? "ptr<" : d->is_stream ? "stream<" : "future<");
+            signature_part(rtti, d->element_type_id, h, depth + 1);
+            signature_text(h, ">");
+            return;
+        case KQVM_TDK_TUPLE:
+            signature_text(h, "tuple<");
+            for (uint32_t i = 0; i < d->field_count; i++) {
+                if (i > 0) signature_text(h, ",");
+                signature_part(rtti, d->fields[i].type_id, h, depth + 1);
+            }
+            signature_text(h, ">");
+            return;
+        case KQVM_TDK_VARIANT:
+            signature_text(h, "variant<");
+            for (uint32_t i = 0; i < d->variant_arm_count; i++) {
+                if (i > 0) signature_text(h, ",");
+                if (d->variant_arms[i].tag_value != i + 1) {   /* a tag that is not its case's rank */
+                    snprintf(number, sizeof number, "%u:", (unsigned)d->variant_arms[i].tag_value);
+                    signature_text(h, number);
+                }
+                signature_part(rtti, d->variant_arms[i].type_id, h, depth + 1);
+            }
+            signature_text(h, ">");
+            return;
+        case KQVM_TDK_FUNCTION:
+            signature_text(h, "fnobj(");
+            for (uint32_t i = 0; i < d->field_count; i++) {
+                if (i > 0) signature_text(h, ",");
+                signature_part(rtti, d->fields[i].type_id, h, depth + 1);
+            }
+            signature_text(h, ")");
+            if (d->element_type_id != KQVM_TYPE_NONE) {
+                signature_text(h, "->");
+                signature_part(rtti, d->element_type_id, h, depth + 1);
+            }
+            return;
+        default:
+            signature_text(h, name);
+            return;
+    }
 }
 
 /* The fingerprint of the signature of the method `name` of `type`: the first 16 bytes of
  * the BLAKE3 of the canonical name of its function type, `fnobj(T,...)->R` -- the names of its
- * parameters' types and of its result's, without `self`, without `var` nor `mov`, no `->R` for
- * none -- as the binary's `fsig` names a function value's signature. */
+ * parameters' types and of its result's (signature_part), without `self`, without `var` nor
+ * `mov`, no `->R` for none. Two programs compiled apart give one method one fingerprint. */
 static void signature_of(const kqvm_rtti_table_t* rtti, kqvm_type_id_t type, const char* name, uint8_t out[16]) {
     const kqvm_type_desc_t* d = kqvm_rtti_get(rtti, type);
     const kqvm_type_desc_t* f = NULL;
@@ -456,12 +543,12 @@ static void signature_of(const kqvm_rtti_table_t* rtti, kqvm_type_id_t type, con
     blake3_hasher_update(&h, "fnobj(", 6u);
     for (uint32_t p = 0; f != NULL && p < f->field_count; p++) {
         if (p > 0) blake3_hasher_update(&h, ",", 1u);
-        signature_part(rtti, f->fields[p].type_id, &h);
+        signature_part(rtti, f->fields[p].type_id, &h, 0);
     }
     blake3_hasher_update(&h, ")", 1u);
     if (f != NULL && f->element_type_id != KQVM_TYPE_NONE) {
         blake3_hasher_update(&h, "->", 2u);
-        signature_part(rtti, f->element_type_id, &h);
+        signature_part(rtti, f->element_type_id, &h, 0);
     }
     blake3_hasher_finalize(&h, out, 16);
 }
