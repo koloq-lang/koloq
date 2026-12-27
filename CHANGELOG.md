@@ -9,6 +9,13 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A stream's method starts at the first read of its stream, as the spec says (11.15)**: kqc
+  wrote no result type in the record of a method returning `stream<T>`, so the VM never knew
+  that the call opened a stream and sent it at once. The method ran as soon as the stream was
+  opened, before any read, and `_ = a.items(5)` ran it too. kqc now writes the stream's type,
+  as KQA does, and the call is held until the first read. A class of a `.kqd` had the same
+  fault in the VM: its stream types were imported as plain futures; they stay streams.
+  Rebuild the programs and libraries that open streams.
 - **An actor whose `all_responses` or `first_response` reached its time limit waits rightly
   afterwards**: on a worker, such an actor could resume its next wait -- an awaited call, a
   future -- before its reply, at the next reply any other actor received or as its own time

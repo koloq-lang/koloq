@@ -1204,6 +1204,10 @@ static int dl_copy_desc(const kqvm_dynlib_registry_t* reg, const kqvm_dynlib_t* 
     dst->kind = src->kind;
     dst->is_actor = src->is_actor;
     dst->is_interface = src->is_interface;
+    /* a stream's type stays one: a call whose result it is opens a stream, held until its first
+     * read (kqvm_vm_call_gives_stream) -- a plain future here, a method of the library's class
+     * started when its stream was opened */
+    dst->is_stream = src->is_stream;
     dst->exclusive = src->exclusive;
     {
         const char* own = dl_lib_string(lib, src->name_idx);
