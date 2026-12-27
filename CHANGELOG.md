@@ -23,6 +23,11 @@ What the next published build brings, gathered here until it is cut.
   and a node of an earlier one do not find each other's such methods (they did only when
   their ranks agreed); the fingerprints of the other methods and the frames' layout are
   unchanged.
+- **`os.exit` ends the process even while a thread waits for input**: called from an actor while
+  `main` waited in `io.read_line` (or from `main` while an actor did, or read a pipe), the
+  process stayed until the input came, and took the line typed next as an answer. The exit now
+  flushes only what was written: standard output, error output and the files written to. A
+  program's test case can hold its standard input open (`stdin_open = true` in `cases.toml`).
 - **`shell.LineReader` takes Ctrl-D and Ctrl-R at a terminal**: both were inserted in the line
   as characters, so a prompt could not be left with Ctrl-D. Ctrl-D on an empty input now ends it
   as the end of a redirected input does (`read_line` raises `ExitRequestedException`, and

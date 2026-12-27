@@ -1644,3 +1644,31 @@ int kqvm_native_dispatch_io(kqvm_cpu_t* cpu, uint32_t native_id) {
     }
 }
 #endif /* KQVM_ENABLE_IO */
+
+void kqvm_io_flush_outputs(void) {
+    fflush(stdout);
+    fflush(stderr);
+#if KQVM_ENABLE_IO
+    if (g_kqvm_io_file_mutex == NULL) {
+        return;
+    }
+    /* The mutex is held across a file's transfer, so by an actor waiting in a read of a pipe
+     * for as long as nothing comes: tried for a moment, then the table is read without it
+     * (its holder is waiting, and no one else can change the table meanwhile). */
+    int locked = pal_mutex_trylock(g_kqvm_io_file_mutex);
+    for (int i = 0; i < 100 && !locked; i++) {
+        pal_sleep_ms(1);
+        locked = pal_mutex_trylock(g_kqvm_io_file_mutex);
+    }
+    /* Only a stream whose last transfer was a write can hold output (a turn to a read flushes
+     * it first): one being read is left alone, its lock is the reader's. */
+    for (size_t i = 0; i < g_kqvm_io_file_slot_count; i++) {
+        if (g_kqvm_io_file_slots[i] != NULL && g_kqvm_io_file_last[i] == KQVM_IO_WRITE) {
+            fflush(g_kqvm_io_file_slots[i]);
+        }
+    }
+    if (locked) {
+        pal_mutex_unlock(g_kqvm_io_file_mutex);
+    }
+#endif
+}

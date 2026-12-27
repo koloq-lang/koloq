@@ -226,7 +226,7 @@ static int kqvm_native_os_exit(kqvm_cpu_t* cpu) {
         kqvm_profile_dump();
 #endif
         kqvm_gc_report();
-        fflush(NULL);
+        kqvm_io_flush_outputs();
         pal_process_exit_now((int)(int32_t)code_v.as.i64);
     }
     /* From the root: the halt below ends the run, and main ends the process at once

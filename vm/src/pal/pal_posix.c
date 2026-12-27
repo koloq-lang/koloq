@@ -2568,6 +2568,10 @@ void pal_mutex_lock(pal_mutex_t* mutex) {
     pthread_mutex_lock(&mutex->handle);
 }
 
+int pal_mutex_trylock(pal_mutex_t* mutex) {
+    return pthread_mutex_trylock(&mutex->handle) == 0;
+}
+
 void pal_mutex_unlock(pal_mutex_t* mutex) {
     pthread_mutex_unlock(&mutex->handle);
 }
