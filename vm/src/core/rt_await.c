@@ -564,6 +564,12 @@ static int kqvm_native_await_timeout_worker_arm_gate(kqvm_cpu_t* cpu, kqvm_actor
     }
     uint64_t gate = kqvm_actor_registry_new_correlation_id(reg);
     self->await_gate_correlation_id = gate;
+    /* The wait is a native's, said before the gate is registered: from then on the deadline's
+     * thread reads the opcode, under the registry's lock (kqvm_actor_registry_timeout_waiter).
+     * The opcode left by an earlier wait of this actor -- a call, a future -- would have its
+     * resume take the deadline for that wait's own (kqvm_actor_resume_message), raise a call's
+     * timeout in place of this await's, and leave the await's state active for the next one. */
+    cpu->pending_wait_opcode = KQVM_OP_CALLN;
     kqvm_val_t dummy_value;
     int dummy_faulted;
     kqvm_actor_registry_register_native_waiter(reg, gate, self, &dummy_value, &dummy_faulted);
@@ -591,23 +597,21 @@ static void kqvm_native_await_timeout_worker_disarm_gate(kqvm_cpu_t* cpu, kqvm_a
 }
 
 /* Its deadline ended the wait: no reply woke the actor, so it is still among those the next
- * reply of any actor wakes (kqvm_actor_registry_add_peek_waiter), and it leaves that list here.
- * Left there, that reply would resume whatever wait it is in by then -- a call, a future -- as
- * if answered, with nothing in its destination register. A wake by a reply cleared the list
- * already, and a stop takes it out itself (kqvm_actor_resume_message).
+ * reply of any actor wakes (kqvm_actor_registry_add_peek_waiter), and it leaves that list here:
+ * the await is over, and the list holds only actors that wait. A wake by a reply cleared the
+ * list already, and a stop takes it out itself (kqvm_actor_resume_message). What keeps a late
+ * wake from resuming the actor's next wait -- a call, a future -- as if answered is the wake
+ * itself, which names this await's gate (kqvm_scheduler_wake_wait): a reply may have taken its
+ * copy of the list before this, and wake from it after.
  */
 static void kqvm_native_await_timeout_worker_leave_peek(kqvm_cpu_t* cpu, kqvm_actor_t* self) {
     kqvm_actor_registry_remove_peek_waiter(cpu->actor_registry, self);
 }
 
 /* Yields on the wait, its gate armed: woken by the next reply of any actor, to look at its
- * futures again, or by its deadline. The wait is a native's (KQVM_OP_CALLN), said here: the
- * opcode left by an earlier wait of this actor -- a call, a future -- would have its resume
- * take the deadline for that wait's own (kqvm_actor_resume_message), raise a call's timeout
- * in place of this await's, and leave the await's state active for the next one to find.
+ * futures again, or by its deadline.
  */
 static void kqvm_native_await_timeout_worker_yield(kqvm_cpu_t* cpu, kqvm_actor_t* self) {
-    cpu->pending_wait_opcode = KQVM_OP_CALLN;
     kqvm_actor_registry_add_peek_waiter(cpu->actor_registry, self, self->await_gate_correlation_id);
     kqvm_cpu_request_yield(cpu, self->await_gate_correlation_id);
 }

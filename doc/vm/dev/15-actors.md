@@ -897,7 +897,7 @@ pieces:
 > else is dropped. `pending_wait_timed_out` is written under the scheduler's mutex, as the
 > wake is given, never in the CPU of an actor that runs. `kqvm_scheduler_wake`, which names
 > no wait, stays for the wakers that hold the one claim on a wait (a reply to its registered
-> waiter, `lang.actor.stop`). Before each yield the native also sets `pending_wait_opcode`
+> waiter, `lang.actor.stop`). As it arms its gate the native also sets `pending_wait_opcode`
 > to `CALLN`: the opcode of an earlier wait of the actor would have the resume raise a
 > call's timeout in place of the await's.
 
