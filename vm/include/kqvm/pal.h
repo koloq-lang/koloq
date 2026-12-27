@@ -617,7 +617,9 @@ int pal_term_is_utf8(void);
 
 /* Raw mode on stdin: no line buffering, no echo, no signal keys; keystrokes
  * arrive as bytes, cursor and function keys as ANSI escape sequences (on
- * Windows that takes ENABLE_VIRTUAL_TERMINAL_INPUT). Returns the previous
+ * Windows that takes ENABLE_VIRTUAL_TERMINAL_INPUT). On POSIX the CR-to-NL
+ * translation stays as it was, so that input left unread is whole lines for
+ * the next reader in cooked mode. Returns the previous
  * state to hand back to pal_term_raw_exit, or NULL when stdin is not a
  * terminal or the mode cannot be changed. */
 typedef struct pal_term_mode pal_term_mode_t;

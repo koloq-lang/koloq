@@ -2117,6 +2117,10 @@ pal_term_mode_t* pal_term_raw_enter(void) {
     }
     struct termios raw = saved->attr;
     cfmakeraw(&raw);
+    /* CR still reads as NL when the terminal did so. A tty translates a byte when it arrives:
+     * what follows Enter and is not read in raw mode stays for the next reader of stdin, and
+     * with a bare CR Linux never ends that line (macOS processes it again, Linux does not). */
+    raw.c_iflag |= saved->attr.c_iflag & ICRNL;
     if (tcsetattr(STDIN_FILENO, TCSADRAIN, &raw) != 0) {
         free(saved);
         return NULL;
