@@ -1086,7 +1086,13 @@ static void kqvm_vm_walk_frame(kqvm_vm_t* vm, const kqvm_vm_frame_t* f, uint32_t
         const kqvm_local_t* l = &f->fn->locals[i];
         if (!kqvm_vm_is_composite_tag(vm, l->type_id)) continue;
         declared[l->slot] = 1;
-        if (!(l->start <= pc_index && pc_index < l->end) && !(l->start == 0 && l->end == UINT32_MAX)) continue;
+        if (!(l->start <= pc_index && pc_index < l->end) && !(l->start == 0 && l->end == UINT32_MAX)) {
+            /* the result of the call just made starts to live at the next instruction: once its
+             * slot holds it, what it refers to is followed from here on -- walked as a dead
+             * composite's slots, an array or a map in a tuple an actor returned was freed or moved
+             * under it */
+            if (l->start != pc_index + 1u || l->slot >= frame_size || f->base[l->slot].tag != l->type_id) continue;
+        }
         uint32_t n = kqvm_vm_composite_slots(vm, l->type_id);
         if (!(((uint32_t)l->slot + n < n_slots) || ((uint32_t)l->slot >= upper && (uint32_t)l->slot + n < frame_size))) continue;
         covered[l->slot] = 1;
