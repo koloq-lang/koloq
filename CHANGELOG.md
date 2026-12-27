@@ -9,6 +9,12 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`net.websocket`: a `receive(timeout_ms)` that runs out in the middle of a message no longer
+  loses it**: the start of the message was dropped and the connection closed, which cut a client
+  waiting in short slices over a slow link. What had arrived is now kept, the connection stays
+  open (`is_open()` is `true`) and the next `receive` returns the message whole. A program that
+  counted on the closing to drop a peer stopped in the middle of a message calls `close()`
+  itself. `WebSocket` has new private fields, added after the others: its frozen layout grows.
 - **`os.exit` ends the process even while a thread waits for input**: called from an actor while
   `main` waited in `io.read_line` (or from `main` while an actor did, or read a pipe), the
   process stayed until the input came, and took the line typed next as an answer. The exit now
