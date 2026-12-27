@@ -3161,6 +3161,7 @@ typedef struct {
     int64_t* offsets;          /* per field: its offset here, -1 when dropped */
     kqvm_type_id_t* local_types;
     int needs_init;            /* a field here the stream does not give: run the initialisers */
+    kqvm_type_id_t tuple;      /* a tuple: this program's type of that name, once looked for */
 } kqvm_sz_stype_t;
 
 typedef struct {
@@ -3880,6 +3881,26 @@ static void dec_array(kqvm_decoder_t* dec, const kqvm_sz_shape_t* sh, kqvm_type_
     }
 }
 
+/* This program's tuple of the canonical name the stream gives its type `t` (`tuple<string,bool>`),
+ * 0 when it has none: a tuple has no name of its own, each program numbers it in the order it meets
+ * it. A stream that is no link's frame nor image gives no name. */
+static kqvm_type_id_t dec_local_tuple(kqvm_decoder_t* dec, uint32_t t) {
+    kqvm_sz_stype_t* st = &dec->types[t];
+    if (st->tuple != 0 || st->name == NULL || st->name[0] == '\0') {
+        return st->tuple;
+    }
+    const kqvm_rtti_table_t* table = dec->cpu->rtti;
+    size_t committed = KQVM_RTTI_COMMITTED(table);
+    for (size_t idx = 0; idx < committed && st->tuple == 0; idx++) {
+        const kqvm_type_desc_t* d = &table->entries[idx];
+        kqvm_type_id_t id = (kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + idx);
+        if (d->kind == KQVM_TDK_TUPLE && !d->retired && d->field_count == st->count && dec_same_name(dec, id, st->name)) {
+            st->tuple = id;
+        }
+    }
+    return st->tuple;
+}
+
 /* This program's type for a value the stream writes with shape `s` where nothing types it
  * statically (a map's key or value); 0 when it has none. */
 static kqvm_type_id_t dec_local_of_shape(kqvm_decoder_t* dec, uint32_t s, int depth) {
@@ -3895,8 +3916,9 @@ static kqvm_type_id_t dec_local_of_shape(kqvm_decoder_t* dec, uint32_t s, int de
         kqvm_type_id_t arr = 0;
         return elem != 0 && kqvm_find_dynamic_array_type(dec->cpu->rtti, elem, &arr) ? arr : 0;
     }
-    if (sh->code == SH_TYPE && dec->types[sh->index].kind != SZ_TUPLE) {
-        return dec_local_named(dec, dec->types[sh->index].name);
+    if (sh->code == SH_TYPE) {
+        return dec->types[sh->index].kind == SZ_TUPLE ? dec_local_tuple(dec, sh->index)
+                                                      : dec_local_named(dec, dec->types[sh->index].name);
     }
     if (sh->code == SH_ACTOR) {
         return dec_local_named(dec, sh->name);

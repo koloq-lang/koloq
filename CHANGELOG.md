@@ -9,6 +9,11 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A tuple crosses from one node to another**: a call to an actor of another node that returned
+  a tuple -- alone, or in an array -- ended in `RemoteFailureException` (`the reply cannot be
+  read`), and a call that gave one as an argument was refused on the actor's node. The node that
+  reads the message now finds its own type by what the tuple is made of (`tuple<string,bool>`),
+  as it is numbered differently in each program.
 - **A call to an actor of another node finds its method when the two programs do not number
   their types alike**: the fingerprint by which a call names its method's signature hashed the
   names the registry gives the types of its parameters and of its result, and a type without a
