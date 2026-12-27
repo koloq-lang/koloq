@@ -113,16 +113,29 @@ int kqvm_scheduler_hold_waiting(kqvm_scheduler_t* sched, kqvm_actor_t* actor) {
     return parked;
 }
 
+/* Parks `actor`, which its worker or its holder leaves on a wait whose reply has not come,
+ * `sched->mutex` held. A lang.actor.stop asked while it was still theirs found it running and
+ * could not wake it: the correlation that ends the wait is returned, for the caller to fail
+ * (kqvm_actor_registry_fail_wait_stopped) once the lock is let go; 0 when no stop was asked. */
+static uint64_t kqvm_scheduler_park_locked(kqvm_scheduler_t* sched, kqvm_actor_t* actor) {
+    actor->sched_blocked = 1;
+    pal_cond_broadcast(sched->cond);
+    return actor->stop_interrupted ? actor->wait_wake_id : 0;
+}
+
 void kqvm_scheduler_release_waiting(kqvm_scheduler_t* sched, kqvm_actor_t* actor) {
+    uint64_t wake = 0;
     pal_mutex_lock(sched->mutex);
     actor->sched_running = 0;
     if (actor->sched_resume_pending) {
         kqvm_scheduler_enqueue_locked(sched, actor);
     } else {
-        actor->sched_blocked = 1;
-        pal_cond_broadcast(sched->cond);
+        wake = kqvm_scheduler_park_locked(sched, actor);
     }
     pal_mutex_unlock(sched->mutex);
+    if (wake != 0) {
+        kqvm_actor_registry_fail_wait_stopped(sched->registry, wake, actor);
+    }
 }
 
 void kqvm_scheduler_release_hold(kqvm_scheduler_t* sched, kqvm_actor_t* actor) {
@@ -470,13 +483,16 @@ static void kqvm_scheduler_run_taken(kqvm_scheduler_t* sched, kqvm_actor_t* acto
          * wakeup would be silently lost forever. Otherwise (the
          * ordinary case), park as usual.
          */
+        uint64_t wake = 0;
         if (actor->sched_resume_pending) {
             kqvm_scheduler_enqueue_locked(sched, actor);
         } else {
-            actor->sched_blocked = 1;
-            pal_cond_broadcast(sched->cond);
+            wake = kqvm_scheduler_park_locked(sched, actor);
         }
         pal_mutex_unlock(sched->mutex);
+        if (wake != 0) {
+            kqvm_actor_registry_fail_wait_stopped(sched->registry, wake, actor);
+        }
         return;
     }
     if (sched->pending > 0) {

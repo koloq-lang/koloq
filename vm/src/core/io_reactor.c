@@ -491,10 +491,8 @@ int kqvm_cpu_io_start(kqvm_cpu_t* cpu, uint32_t native_id, int has_reply, size_t
     self->await_active = 1;
     self->await_native_id = native_id;
     self->await_reply_delta = has_reply ? reply_delta : KQVM_BLOCKING_NO_REPLY;
-    self->blocking_correlation_id = corr;
     if (!reactor_submit(job)) {
         self->await_active = 0;
-        self->blocking_correlation_id = 0;
         free(job);
         int faulted = 0;
         (void)ops->abort(cpu, ctx, KQVM_IO_ABORT_CLOSED, &faulted);
@@ -512,6 +510,6 @@ int kqvm_cpu_io_start(kqvm_cpu_t* cpu, uint32_t native_id, int has_reply, size_t
         }
         return 1;
     }
-    kqvm_cpu_request_yield(cpu);
+    kqvm_cpu_request_yield(cpu, corr);
     return 1;
 }

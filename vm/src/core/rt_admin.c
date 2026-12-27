@@ -422,11 +422,14 @@ int kqvm_exec_syscall_admin(kqvm_cpu_t* cpu, uint64_t function, uint64_t arg1, u
             kqvm_actor_t* target = kqvm_actor_lookup(reg, arg1);
             int ok = 0;
             if (target != NULL && target->id == cpu->actor_id) {
+                kqvm_scheduler_t* dispatch = kqvm_actor_dispatch_scheduler(reg, target);
+                if (dispatch != NULL) pal_mutex_lock(dispatch->mutex);   /* others' stops read `stop_marked` */
                 ok = target->state != KQVM_ACTOR_STOPPED && target->stop_requested == 0 && !target->stop_marked;
                 if (ok) {
                     target->stop_marked = 1;
                     target->stop_requested = 1;
                 }
+                if (dispatch != NULL) pal_mutex_unlock(dispatch->mutex);
             } else if (target != NULL) {
                 kqvm_scheduler_t* dispatch = kqvm_actor_dispatch_scheduler(reg, target);
                 uint64_t wake = 0;
@@ -438,8 +441,10 @@ int kqvm_exec_syscall_admin(kqvm_cpu_t* cpu, uint64_t function, uint64_t arg1, u
                     if (busy) {
                         target->stop_interrupted = 1;
                         KQVM_FLAG_STORE(&target->cpu.interrupt_pending, KQVM_INTERRUPT_STOP);
-                        if (target->cpu.has_pending_wait) wake = target->cpu.pending_wait_correlation_id;
-                        else if (target->await_active) wake = target->blocking_correlation_id;
+                        /* Parked: what ends its wait is published. Running: its wait, if it
+                         * takes one, is its own business until it parks, where it sees
+                         * `stop_interrupted` (kqvm_scheduler_park_locked). */
+                        if (target->sched_blocked) wake = target->wait_wake_id;
                     }
                     if (dispatch != NULL) {
                         dispatch->pending++;
@@ -450,7 +455,7 @@ int kqvm_exec_syscall_admin(kqvm_cpu_t* cpu, uint64_t function, uint64_t arg1, u
                 }
                 if (dispatch != NULL) pal_mutex_unlock(dispatch->mutex);
                 if (wake != 0) {
-                    kqvm_actor_registry_fail_reply_stopped(reg, wake);   /* its wait ends: abandoned on resume */
+                    kqvm_actor_registry_fail_wait_stopped(reg, wake, target);   /* its wait ends: abandoned on resume */
                 }
             }
             kqvm_syscall_write_bool(cpu, arg2, ok);

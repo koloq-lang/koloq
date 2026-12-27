@@ -1337,11 +1337,14 @@ static void kqvm_actor_registry_wake_peek_waiters(kqvm_actor_registry_t* reg) {
 
 static void kqvm_actor_registry_complete_reply(kqvm_actor_registry_t* reg, uint64_t correlation_id,
                                                kqvm_val_t value, int faulted, int32_t os_error_kind,
-                                               int32_t os_error_code) {
+                                               int32_t os_error_code, const kqvm_actor_t* only_waiter) {
     pal_mutex_lock(reg->mutex);
     for (size_t i = 0; i < reg->pending_reply_count; i++) {
         if (reg->pending_replies[i].correlation_id != correlation_id) {
             continue;
+        }
+        if (only_waiter != NULL && reg->pending_replies[i].waiter != only_waiter) {
+            break;
         }
         if (reg->pending_replies[i].has_reply_to && reg->pending_replies[i].resolved) {
             /* a reply call answered already -- by its `within`: this later reply is dropped */
@@ -1425,22 +1428,28 @@ static void kqvm_actor_registry_complete_reply(kqvm_actor_registry_t* reg, uint6
 }
 
 void kqvm_actor_registry_resolve_reply(kqvm_actor_registry_t* reg, uint64_t correlation_id, kqvm_val_t value) {
-    kqvm_actor_registry_complete_reply(reg, correlation_id, value, 0, 0, 0);
+    kqvm_actor_registry_complete_reply(reg, correlation_id, value, 0, 0, 0, NULL);
 }
 
 void kqvm_actor_registry_resolve_native_reply(kqvm_actor_registry_t* reg, uint64_t correlation_id, kqvm_val_t value,
                                              int32_t os_error_kind, int32_t os_error_code) {
-    kqvm_actor_registry_complete_reply(reg, correlation_id, value, 0, os_error_kind, os_error_code);
+    kqvm_actor_registry_complete_reply(reg, correlation_id, value, 0, os_error_kind, os_error_code, NULL);
 }
 
 void kqvm_actor_registry_fail_reply(kqvm_actor_registry_t* reg, uint64_t correlation_id) {
-    kqvm_actor_registry_complete_reply(reg, correlation_id, kqvm_val_none(), 1, 0, 0);
+    kqvm_actor_registry_complete_reply(reg, correlation_id, kqvm_val_none(), 1, 0, 0, NULL);
 }
 
 void kqvm_actor_registry_fail_reply_stopped(kqvm_actor_registry_t* reg, uint64_t correlation_id) {
     /* no exception in transit (a transfer pointer of 0, which every path frees as nothing): the
      * waiter raises ActorStoppedException itself (kqvm_actor_raise_callee_failure) */
-    kqvm_actor_registry_complete_reply(reg, correlation_id, kqvm_val_address(KQVM_TYPE_ACTOR_REF, 0), 1, 0, 0);
+    kqvm_actor_registry_complete_reply(reg, correlation_id, kqvm_val_address(KQVM_TYPE_ACTOR_REF, 0), 1, 0, 0, NULL);
+}
+
+void kqvm_actor_registry_fail_wait_stopped(kqvm_actor_registry_t* reg, uint64_t correlation_id,
+                                          const kqvm_actor_t* waiter) {
+    kqvm_actor_registry_complete_reply(reg, correlation_id, kqvm_val_address(KQVM_TYPE_ACTOR_REF, 0), 1, 0, 0,
+                                       waiter);
 }
 
 int kqvm_actor_registry_set_reply_to(kqvm_actor_registry_t* reg, uint64_t correlation_id, uint64_t actor_id,
@@ -1490,11 +1499,11 @@ void kqvm_actor_registry_expire_reply(kqvm_actor_registry_t* reg, uint64_t corre
     entry->reply_timeout = 0;
     pal_mutex_unlock(reg->mutex);
     /* a reply that comes now finds the entry answered, and is dropped */
-    kqvm_actor_registry_complete_reply(reg, correlation_id, kqvm_val_u64(KQVM_TYPE_UINT64, failure), 1, 0, 0);
+    kqvm_actor_registry_complete_reply(reg, correlation_id, kqvm_val_u64(KQVM_TYPE_UINT64, failure), 1, 0, 0, NULL);
 }
 
 void kqvm_actor_registry_fail_reply_with(kqvm_actor_registry_t* reg, uint64_t correlation_id, kqvm_val_t failure) {
-    kqvm_actor_registry_complete_reply(reg, correlation_id, failure, 1, 0, 0);
+    kqvm_actor_registry_complete_reply(reg, correlation_id, failure, 1, 0, 0, NULL);
 }
 
 static int kqvm_actor_registry_register_waiter_impl(kqvm_actor_registry_t* reg, uint64_t correlation_id,
@@ -1771,6 +1780,18 @@ void kqvm_actor_registry_add_peek_waiter(kqvm_actor_registry_t* reg, kqvm_actor_
     if (reg->peek_waiter_count < reg->peek_waiter_capacity || kqvm_actor_registry_grow_peek_waiters(reg)) {
         reg->peek_waiters[reg->peek_waiter_count++] = waiter;
     }
+    pal_mutex_unlock(reg->mutex);
+}
+
+void kqvm_actor_registry_remove_peek_waiter(kqvm_actor_registry_t* reg, const kqvm_actor_t* waiter) {
+    pal_mutex_lock(reg->mutex);
+    size_t kept = 0;
+    for (size_t i = 0; i < reg->peek_waiter_count; i++) {
+        if (reg->peek_waiters[i] != waiter) {
+            reg->peek_waiters[kept++] = reg->peek_waiters[i];
+        }
+    }
+    reg->peek_waiter_count = kept;
     pal_mutex_unlock(reg->mutex);
 }
 
@@ -2329,9 +2350,9 @@ int kqvm_actor_stream_next(kqvm_actor_registry_t* reg, uint64_t correlation, uin
             st->producer_wait = 0;
         }
         pal_mutex_unlock(reg->stream_mutex);
-        kqvm_actor_registry_complete_reply(reg, wait, v, 0, 0, 0);
+        kqvm_actor_registry_complete_reply(reg, wait, v, 0, 0, 0, NULL);
         if (room != 0) {
-            kqvm_actor_registry_complete_reply(reg, room, kqvm_val_none(), 0, 0, 0);
+            kqvm_actor_registry_complete_reply(reg, room, kqvm_val_none(), 0, 0, 0, NULL);
         }
         *out_wait = wait;
         return 1;
@@ -2348,7 +2369,7 @@ int kqvm_actor_stream_next(kqvm_actor_registry_t* reg, uint64_t correlation, uin
         if (wait == 0) {
             return 0;
         }
-        kqvm_actor_registry_complete_reply(reg, wait, failure, 1, 0, 0);
+        kqvm_actor_registry_complete_reply(reg, wait, failure, 1, 0, 0, NULL);
         *out_wait = wait;
         return 1;
     }
@@ -2389,7 +2410,7 @@ int kqvm_actor_stream_yield(kqvm_actor_registry_t* reg, uint64_t correlation, kq
         uint64_t wait = st->reader_wait;
         st->reader_wait_filled = 1;
         pal_mutex_unlock(reg->stream_mutex);
-        kqvm_actor_registry_complete_reply(reg, wait, value, 0, 0, 0);
+        kqvm_actor_registry_complete_reply(reg, wait, value, 0, 0, 0, NULL);
         return 0;
     }
     if (st->drop_oldest && st->count >= st->credits) {
@@ -2482,7 +2503,7 @@ void kqvm_actor_stream_cancel(kqvm_actor_registry_t* reg, uint64_t correlation) 
         kqvm_actor_registry_discard_reply(reg, reader);
     }
     if (room != 0) {
-        kqvm_actor_registry_complete_reply(reg, room, kqvm_val_none(), 0, 0, 0);
+        kqvm_actor_registry_complete_reply(reg, room, kqvm_val_none(), 0, 0, 0, NULL);
     }
 }
 
@@ -2506,7 +2527,7 @@ static void kqvm_actor_stream_complete(kqvm_actor_registry_t* reg, uint64_t corr
         uint64_t wait = st->reader_wait;
         kqvm_actor_stream_remove_locked(reg, st);
         pal_mutex_unlock(reg->stream_mutex);
-        kqvm_actor_registry_complete_reply(reg, wait, value, faulted, 0, 0);
+        kqvm_actor_registry_complete_reply(reg, wait, value, faulted, 0, 0, NULL);
         return;
     }
     st->done = faulted ? 2 : 1;

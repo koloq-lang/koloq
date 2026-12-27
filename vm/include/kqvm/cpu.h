@@ -1051,7 +1051,8 @@ const kqvm_global_desc_t* kqvm_cpu_find_global(kqvm_cpu_t* cpu, uint64_t addr, c
  * back to a scheduler: ACTOR_CALL_WAIT/FUTURE_WAIT, the awaitAll/awaitAny
  * natives (and their timeout variants), and kqvm_cpu_blocking_start.
  */
-void kqvm_cpu_request_yield(kqvm_cpu_t* cpu);
+/* `wake_id`: the correlation whose failure ends this wait (kqvm_actor_t.wait_wake_id). */
+void kqvm_cpu_request_yield(kqvm_cpu_t* cpu, uint64_t wake_id);
 
 /* ---- Generic "blocking native call" helper (the blocking-region
  * design; `sys_sleep` is its simplest user).
