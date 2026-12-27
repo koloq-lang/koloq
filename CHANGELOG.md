@@ -9,6 +9,11 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **An exported generic `typealias` is part of a library's API**: it had no entry in the API
+  index, so changing it went unseen by the frozen references and by the check of a program
+  against the library. The index now lists it (`generic typealias 1`) with the fingerprint of its
+  text, and a unit that uses it records it with the APIs it was compiled against. Rebuild a
+  library that exports one for its index to list it.
 - **Declaring something after a generic no longer changes its API fingerprint**: the text a
   library keeps of a generic declaration ran up to the next declaration, blank lines and the
   place of its comments included, and the fingerprint in the API index hashes that text, so a
