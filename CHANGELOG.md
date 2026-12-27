@@ -15,6 +15,20 @@ What the next published build brings, gathered here until it is cut.
   returning one in `RemoteFailureException` (`the reply cannot be read`). The node that reads a
   call or its reply reads each value whose bytes name no type as the type the method's signature
   declares. As the value of a `map` parameter, an array of a fixed size is still refused.
+- **A stream's method starts at the first read of its stream, as the spec says (11.15)**: kqc
+  wrote no result type in the record of a method returning `stream<T>`, so the VM never knew
+  that the call opened a stream and sent it at once. The method ran as soon as the stream was
+  opened, before any read, and `_ = a.items(5)` ran it too. kqc now writes the stream's type,
+  as KQA does, and the call is held until the first read. A class of a `.kqd` had the same
+  fault in the VM: its stream types were imported as plain futures; they stay streams.
+  Rebuild the programs and libraries that open streams.
+- **An actor whose `all_responses` or `first_response` reached its time limit waits rightly
+  afterwards**: on a worker, such an actor could resume its next wait -- an awaited call, a
+  future -- before its reply, at the next reply any other actor received or as its own time
+  limit was delivered late, and go on with a wrong value. And after an ordinary awaited
+  call in the same actor, the limit raised `call timed out after 0 ms` in place of
+  `all_responses: timed out waiting for futures`, and left the next such await of the actor
+  in the state of the first. Each wake now ends the wait it was meant for, and no other.
 - **`shell.LineReader` draws an input of several lines, or wider than the terminal, where it
   is**: the cursor and the text were misplaced once the input had a second line or went past
   the right edge, and `Left` and `Right` counted a double-width character as one column.
