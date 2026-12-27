@@ -526,8 +526,9 @@ static void signature_part(const kqvm_rtti_table_t* rtti, kqvm_type_id_t id, bla
 
 /* The fingerprint of the signature of the method `name` of `type`: the first 16 bytes of
  * the BLAKE3 of the canonical name of its function type, `fnobj(T,...)->R` -- the names of its
- * parameters' types and of its result's (signature_part), without `self`, without `var` nor
- * `mov`, no `->R` for none. Two programs compiled apart give one method one fingerprint. */
+ * parameters' types and of its result's (signature_part), `self` with them (the `ptr` the
+ * compiler writes first for a method that is not static), without `var` nor `mov`, no `->R` for
+ * none. Two programs compiled apart give one method one fingerprint. */
 static void signature_of(const kqvm_rtti_table_t* rtti, kqvm_type_id_t type, const char* name, uint8_t out[16]) {
     const kqvm_type_desc_t* d = kqvm_rtti_get(rtti, type);
     const kqvm_type_desc_t* f = NULL;

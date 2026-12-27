@@ -1415,10 +1415,11 @@ int kqvm_actor_terminate(kqvm_actor_registry_t* reg, kqvm_actor_t* actor);
  * dispatching scheduler's lock (kqvm_actor_terminate), so it is read under that
  * lock too. The caller holds no scheduler lock. */
 int kqvm_actor_is_alive(kqvm_actor_registry_t* reg, kqvm_actor_t* actor);
-/* Clears the flag `lang.actor.stop` sets on a busy actor, under the same
- * lock it was set (rt_admin.c, Actor.stop): the worker that saw the stop
- * interrupt clears it while the stopping thread may still be writing it. */
-void kqvm_actor_clear_stop_interrupted(kqvm_actor_registry_t* reg, kqvm_actor_t* actor);
+/* Reads and clears the flag `lang.actor.stop` sets on a busy actor (1 if it was
+ * set), under the same lock it was set (rt_admin.c, Actor.stop): the actor's
+ * worker does so while the stopping thread may still be writing it. The caller
+ * holds no scheduler lock. */
+int kqvm_actor_take_stop_interrupted(kqvm_actor_registry_t* reg, kqvm_actor_t* actor);
 /* Same, carrying the callee's exception: `failure.as.u64` is a
  * kqvm_value_transfer_t* (cpu.h), or 0. It lands in the entry's `value`, or in
  * a registered waiter's `pending_wait_failure`, for the requester to raise in

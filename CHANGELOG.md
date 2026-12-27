@@ -16,6 +16,10 @@ What the next published build brings, gathered here until it is cut.
   `ActorUnreachableException` still takes it. The system sets its `message`, `target`, `detail`,
   and a field `handled` of an enum type when it has one (`1` nothing handled, `2` it may have
   been); the first class given for an identity stays. A send pays nothing for it.
+- **`os.exit` while a thread waits in a read of a pipe no longer reads the table of open files
+  unguarded**: when an actor waited in such a read, the flush of the program's files went on
+  without the lock, and a file opened or closed at that moment could make it flush a stream
+  already closed. The flush now takes a lock of its own, never held across a read.
 - **`lang.actor.stop` no longer risks skipping `onStop`**: when the actor's worker took the
   stop request while the caller was still recording it, the interruption meant for the
   stopped message could fall on `onStop` itself, which then did not run to its end.
@@ -97,6 +101,16 @@ What the next published build brings, gathered here until it is cut.
   Status, …) { total.ok += 1 }` changed nothing for its caller, without a word. The message says
   what to write: return the struct and let the caller assign it, or make the type a class (spec
   7.2 rule 7). A tuple parameter is checked the same way.
+- **`koloq build` refuses a factory the package does not export**: the `factory` of an anchored
+  "on-demand" or "actor-pool" name (and a `prepare`) must be a function the package exports, of
+  the signature the schema gives; one its sources declare without `export` was told "not a
+  function of the package", and is now refused as such, with `KAM-E102`. Each message of a
+  factory names the package and says the signature expected: `factory: make is not a function
+  of the package app, expected fn (string) -> app.Holder`, `… make is a function the package app
+  does not export, expected export fn (string) -> app.Holder`, `… make of the package app is
+  fn () -> app.Holder, not fn (string) -> app.Holder` (spec `koloq` 2.19 rule 8).
+  `koloq add bus-actor` refuses it the same way, and no longer writes a second function of
+  its name.
 - **`koloq add bus-actor <Class> --name <name> --kind <kind>` publishes an actor class on the
   bus without an editor**: it writes the `[[bus.actor]]` element in `koloq.toml` and, for an
   anchored "on-demand" or "actor-pool", a factory of the right signature in the file of the
