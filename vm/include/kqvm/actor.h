@@ -907,6 +907,9 @@ typedef struct kqvm_actor_proxy {
     uint64_t dropped;                    /* calls without a reply that could not leave, counted */
     char* lost_detail;                   /* its node declared lost: the `detail` a watch of it is told
                                           * (malloc'd); NULL while it is not */
+    char* unreachable_class;             /* the class a call raises when the actor cannot be reached, by
+                                          * its mangled name (malloc'd): the first one a library gave
+                                          * (net.link.remote_raising); NULL, ActorUnreachableException */
     struct kqvm_actor_proxy* next;
 } kqvm_actor_proxy_t;
 
@@ -1302,6 +1305,13 @@ void kqvm_actor_proxy_close(kqvm_actor_registry_t* reg, uint64_t id);
 /* The link to the node of the proxy `id`'s actor (link.h; 0: none): a call through it goes by it. 0
  * when `id` names no proxy. */
 int kqvm_actor_proxy_set_link(kqvm_actor_registry_t* reg, uint64_t id, uint64_t link);
+/* The class a call through the proxy `id` raises when its actor cannot be reached, by its mangled
+ * name: kept when the proxy has none yet, ignored when it has one (the first class given stays).
+ * 0 when `id` names no proxy or out of memory. */
+int kqvm_actor_proxy_set_unreachable_class(kqvm_actor_registry_t* reg, uint64_t id, const char* name);
+/* Whether the proxy `id` has a class of its own for an unreachable actor; then its mangled name
+ * copied into `name` (`cap` bytes). */
+int kqvm_actor_proxy_unreachable_class(kqvm_actor_registry_t* reg, uint64_t id, char* name, size_t cap);
 /* Whether the node of the proxy `id`'s actor was declared lost; then the `detail` of its `gone`
  * copied into `detail` (`cap` bytes) when it is not NULL. */
 int kqvm_actor_proxy_lost_detail(kqvm_actor_registry_t* reg, uint64_t id, char* detail, size_t cap);

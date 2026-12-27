@@ -9,6 +9,13 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`net.link.remote_raising<I, E>`: the library that makes a reference chooses the class of an
+  unreachable actor.** A call through a reference it makes raises `E`, a class that derives from
+  `ActorUnreachableException`, where it raised `ActorUnreachableException`: no link to the node,
+  the link lost while the call waits, the actor not on the node. A `catch` of
+  `ActorUnreachableException` still takes it. The system sets its `message`, `target`, `detail`,
+  and a field `handled` of an enum type when it has one (`1` nothing handled, `2` it may have
+  been); the first class given for an identity stays. A send pays nothing for it.
 - **`os.exit` while a thread waits in a read of a pipe no longer reads the table of open files
   unguarded**: when an actor waited in such a read, the flush of the program's files went on
   without the lock, and a file opened or closed at that moment could make it flush a stream
