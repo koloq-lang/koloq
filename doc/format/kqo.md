@@ -195,7 +195,7 @@ The codes below 1000 are the syntax codes of the language (`toolchain/kqtc/forma
 
 #### Values
 
-The default value of an argument and the value of a constant start with a `u8` code: `0` none; `40`–`47` an integer of that type (1, 2, 4 or 8 bytes); `48` / `49` a float (4 / 8 bytes, IEEE-754); `50` a char (one byte); `51` a string (`str`); `52` a bool (one byte); `62` nil (followed by `u16` 0); `123` a tuple and `96` a list (`count:u16`, then `count` values). An enum value is written as an `int32`. A number is written with the declared type of the constant or argument (`const C : uint8 = 200` stores a `uint8`), the items of a tuple or a list with the declared item types.
+The default value of an argument and the value of a constant start with a `u8` code: `0` none; `40`–`47` an integer of that type (1, 2, 4 or 8 bytes); `48` / `49` a float (4 / 8 bytes, IEEE-754); `50` a char (one byte); `51` a string (`str`); `52` a bool (one byte); `62` nil (followed by `u16` 0); `123` a tuple and `96` a list (`count:u16`, then `count` values). A map is written as a list of its pairs, each a tuple `(key, value)`, in the order they are written: the importer, for a parameter of a map type, builds the map from them. An enum value is written as an `int32`. A number is written with the declared type of the constant or argument (`const C : uint8 = 200` stores a `uint8`), the items of a tuple or a list with the declared item types.
 
 ## 6. Data Section (`0x02`)
 
