@@ -877,13 +877,29 @@ then consumes everything with `kqvm_actor_registry_take_reply_any`. A worker nee
 pieces:
 
 1. **A broadcast wake-up list** (`reg->peek_waiters`): the actor registers in it
-   before yielding, and each resolution, whatever it is, wakes and empties
-   the list. Once woken, the actor checks its batch again.
+   before yielding, with the correlation it yields on (its gate), and each resolution,
+   whatever it is, wakes and empties the list. Once woken, the actor checks its batch
+   again. An await that its deadline ends leaves the list.
 2. **A private gate**: a new correlation (`await_gate_correlation_id`), which nothing
    resolves, and an internal timer (`KQVM_TIMER_KIND_INTERNAL_WAIT`) armed once at
    the deadline (`await_timer_armed`). At the deadline, the timer tries to remove the gate
    (`kqvm_actor_registry_timeout_waiter`, "remove if still unresolved"); if it
-   wins, it sets `pending_wait_timed_out` and wakes the actor.
+   wins, it wakes the actor on its deadline.
+
+> **Two wakers, so each wake names its wait.** A reply of any actor and the deadline both
+> wake this actor, and neither knows where the other left it: woken by a reply, it may be
+> looking at its batch, be past the await, or already wait for the reply of a call. Both go
+> through `kqvm_scheduler_wake_wait(sched, actor, wake_id, timed_out)`, which ends the wait
+> of that correlation (`wait_wake_id`) and no other: parked on it, the actor is queued;
+> running, the wake is noted (`sched_wake_asked_id`, `sched_timeout_asked_id`) and its
+> worker compares it with the wait it parks on (`kqvm_scheduler_file_waiting_locked`);
+> queued for its resume from that wait already, a deadline marks it timed out; anything
+> else is dropped. `pending_wait_timed_out` is written under the scheduler's mutex, as the
+> wake is given, never in the CPU of an actor that runs. `kqvm_scheduler_wake`, which names
+> no wait, stays for the wakers that hold the one claim on a wait (a reply to its registered
+> waiter, `lang.actor.stop`). Before each yield the native also sets `pending_wait_opcode`
+> to `CALLN`: the opcode of an earlier wait of the actor would have the resume raise a
+> call's timeout in place of the await's.
 
 > **Why a gate, and why disarm it.** The timer cannot target the
 > correlation of a real future: the one that blocks changes as the batch advances, and

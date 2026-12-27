@@ -341,6 +341,17 @@ typedef struct kqvm_actor {
      */
     int sched_resume_pending;
 
+    /* The wait a wake that names its wait (kqvm_scheduler_wake_wait) asked to end while the
+     * actor ran: 0 for none, else that wait's correlation (of several asked, the one the actor
+     * may still be in: kqvm_scheduler_wake_wait). Its worker compares it with `wait_wake_id` as it files the actor: the same wait, and the
+     * actor is queued for its resume in place of parked; another -- a wait that ended since --,
+     * and the wake is dropped. `sched_timeout_asked_id` is the same for a wake by the wait's
+     * deadline, which the worker then writes in the CPU (`pending_wait_timed_out`). Under the
+     * dispatch scheduler's lock.
+     */
+    uint64_t sched_wake_asked_id;
+    uint64_t sched_timeout_asked_id;
+
     /* A group restart (one-for-all, rest-for-one) that found this actor busy
      * -- running, queued or waiting at a `=>` -- and could not claim it: its
      * worker restarts it once the message in hand is done, so no member of
@@ -863,6 +874,13 @@ typedef struct kqvm_actor_pending_reply {
     int filling;
 } kqvm_actor_pending_reply_t;
 
+/* One of those any reply wakes (kqvm_actor_registry_t.peek_waiters): the actor, and the
+ * correlation of the wait it yielded on -- the wake ends that wait and no other. */
+typedef struct kqvm_peek_waiter {
+    struct kqvm_actor* actor;
+    uint64_t wake_id;
+} kqvm_peek_waiter_t;
+
 /* A stream (`stream<T>`): the values an actor method gives with `yield` (SYIELD) to the reader
  * of the call's correlation, which takes them in order (SNEXT). At most `credits` wait here; past
  * them the producer waits for room, or the oldest is dropped (`drop_oldest`). Every wait of
@@ -1056,7 +1074,7 @@ typedef struct kqvm_actor_registry {
      * just changed). Guarded by `mutex` above; expected to stay small
      * (a handful of actors mid-timeout-wait at once, not hundreds).
      */
-    struct kqvm_actor** peek_waiters;
+    struct kqvm_peek_waiter* peek_waiters;
     size_t peek_waiter_count;
     size_t peek_waiter_capacity;
 
@@ -1561,9 +1579,11 @@ int kqvm_actor_registry_take_reply_any(kqvm_actor_registry_t* reg, uint64_t corr
  * non-consuming peek wait (the _timeout awaits). Idempotent
  * is NOT guaranteed (the caller is responsible for adding itself at most
  * once per yield, matching how it is actually used -- one add, then one
- * wake-and-clear consumes it).
+ * wake-and-clear consumes it). `wake_id` is the correlation it yields on (its deadline gate,
+ * the actor's `wait_wake_id`): the wake names it, and ends that wait only
+ * (kqvm_scheduler_wake_wait).
  */
-void kqvm_actor_registry_add_peek_waiter(kqvm_actor_registry_t* reg, struct kqvm_actor* waiter);
+void kqvm_actor_registry_add_peek_waiter(kqvm_actor_registry_t* reg, struct kqvm_actor* waiter, uint64_t wake_id);
 /* `waiter` out of that list: it no longer waits, and no later resolution is to wake it. */
 void kqvm_actor_registry_remove_peek_waiter(kqvm_actor_registry_t* reg, const struct kqvm_actor* waiter);
 
@@ -2286,6 +2306,20 @@ int kqvm_scheduler_start(kqvm_scheduler_t* sched, size_t worker_count);
  * must not see it twice.
  */
 void kqvm_scheduler_wake(kqvm_scheduler_t* sched, kqvm_actor_t* actor);
+
+/* Wakes `actor` from the wait of correlation `wake_id` (its `wait_wake_id`), and from that
+ * wait only. For the wakes that can come once that wait is over: the one of those any reply
+ * wakes (kqvm_actor_registry_wake_peek_waiters), which nothing claims first in the registry,
+ * and the one of a deadline (kqvm_timer_deliver_timeout, `timed_out` set), which finds the
+ * actor of a `_timeout` await woken by a reply already. The actor may by then run on, or wait
+ * for something else. Parked on that wait, it is queued for its resume; running, the wake is
+ * noted (`sched_wake_asked_id`, `sched_timeout_asked_id`) and its worker decides as it files
+ * the actor; queued for its resume from that wait already, it resumes on its deadline when
+ * the wake is a deadline's; in any other case, or parked on another wait, nothing is done. With `timed_out`,
+ * the wait is marked ended by its deadline (`cpu.pending_wait_timed_out`), under the
+ * scheduler's lock and only when the wake is given: never in the CPU of an actor that runs.
+ */
+void kqvm_scheduler_wake_wait(kqvm_scheduler_t* sched, kqvm_actor_t* actor, uint64_t wake_id, int timed_out);
 
 /* Blocks the calling thread until every posted message has been fully
  * processed (`pending` reaches 0) AND no external work is pending --

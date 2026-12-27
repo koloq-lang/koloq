@@ -590,6 +590,28 @@ static void kqvm_native_await_timeout_worker_disarm_gate(kqvm_cpu_t* cpu, kqvm_a
     self->await_timer_armed = 0;
 }
 
+/* Its deadline ended the wait: no reply woke the actor, so it is still among those the next
+ * reply of any actor wakes (kqvm_actor_registry_add_peek_waiter), and it leaves that list here.
+ * Left there, that reply would resume whatever wait it is in by then -- a call, a future -- as
+ * if answered, with nothing in its destination register. A wake by a reply cleared the list
+ * already, and a stop takes it out itself (kqvm_actor_resume_message).
+ */
+static void kqvm_native_await_timeout_worker_leave_peek(kqvm_cpu_t* cpu, kqvm_actor_t* self) {
+    kqvm_actor_registry_remove_peek_waiter(cpu->actor_registry, self);
+}
+
+/* Yields on the wait, its gate armed: woken by the next reply of any actor, to look at its
+ * futures again, or by its deadline. The wait is a native's (KQVM_OP_CALLN), said here: the
+ * opcode left by an earlier wait of this actor -- a call, a future -- would have its resume
+ * take the deadline for that wait's own (kqvm_actor_resume_message), raise a call's timeout
+ * in place of this await's, and leave the await's state active for the next one to find.
+ */
+static void kqvm_native_await_timeout_worker_yield(kqvm_cpu_t* cpu, kqvm_actor_t* self) {
+    cpu->pending_wait_opcode = KQVM_OP_CALLN;
+    kqvm_actor_registry_add_peek_waiter(cpu->actor_registry, self, self->await_gate_correlation_id);
+    kqvm_cpu_request_yield(cpu, self->await_gate_correlation_id);
+}
+
 int kqvm_native_await_all_timeout_root(kqvm_cpu_t* cpu) {
     size_t arg0_size, arg1_size;
     kqvm_val_t futures_val = kqvm_native_read_stack(cpu, 0, &arg0_size);
@@ -699,6 +721,7 @@ int kqvm_native_await_all_timeout_worker(kqvm_cpu_t* cpu) {
         int timed_out = cpu->pending_wait_timed_out;
         cpu->pending_wait_timed_out = 0;
         if (timed_out) {
+            kqvm_native_await_timeout_worker_leave_peek(cpu, self);
             kqvm_native_await_timeout_worker_disarm_gate(cpu, self);
             kqvm_native_await_all_timeout_worker_cleanup(self);
             return kqvm_native_throw_await_timeout(cpu, "all_responses: timed out waiting for futures");
@@ -781,8 +804,7 @@ int kqvm_native_await_all_timeout_worker(kqvm_cpu_t* cpu) {
             cpu->status = KQVM_STATUS_FAULTED;
             return 0;
         }
-        kqvm_actor_registry_add_peek_waiter(reg, self);
-        kqvm_cpu_request_yield(cpu, self->await_gate_correlation_id);
+        kqvm_native_await_timeout_worker_yield(cpu, self);
         return 1;
     }
 
@@ -901,6 +923,7 @@ int kqvm_native_await_any_timeout_worker(kqvm_cpu_t* cpu) {
         int timed_out = cpu->pending_wait_timed_out;
         cpu->pending_wait_timed_out = 0;
         if (timed_out) {
+            kqvm_native_await_timeout_worker_leave_peek(cpu, self);
             kqvm_native_await_timeout_worker_disarm_gate(cpu, self);
             self->await_active = 0;
             return kqvm_native_throw_await_timeout(cpu, "first_response: timed out waiting for a future");
@@ -972,7 +995,6 @@ int kqvm_native_await_any_timeout_worker(kqvm_cpu_t* cpu) {
         cpu->status = KQVM_STATUS_FAULTED;
         return 0;
     }
-    kqvm_actor_registry_add_peek_waiter(reg, self);
-    kqvm_cpu_request_yield(cpu, self->await_gate_correlation_id);
+    kqvm_native_await_timeout_worker_yield(cpu, self);
     return 1;
 }

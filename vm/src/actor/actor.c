@@ -384,6 +384,8 @@ kqvm_actor_t* kqvm_actor_spawn(kqvm_actor_registry_t* reg, const kqvm_rtti_table
     actor->sched_next = NULL;
     actor->sched_blocked = 0;
     actor->sched_resume_pending = 0;
+    actor->sched_wake_asked_id = 0;
+    actor->sched_timeout_asked_id = 0;
     actor->supervision = NULL;
     actor->restart_times = NULL;
     actor->restart_time_count = 0;
@@ -1316,20 +1318,23 @@ static void kqvm_actor_registry_wake_peek_waiters(kqvm_actor_registry_t* reg) {
         pal_mutex_unlock(reg->mutex);
         return;
     }
-    kqvm_actor_t** snapshot = (kqvm_actor_t**)pal_alloc(sizeof(kqvm_actor_t*) * count);
+    kqvm_peek_waiter_t* snapshot = (kqvm_peek_waiter_t*)pal_alloc(sizeof(kqvm_peek_waiter_t) * count);
     if (snapshot == NULL) {
         pal_mutex_unlock(reg->mutex);
         return;
     }
-    memcpy(snapshot, reg->peek_waiters, sizeof(kqvm_actor_t*) * count);
+    memcpy(snapshot, reg->peek_waiters, sizeof(kqvm_peek_waiter_t) * count);
     reg->peek_waiter_count = 0;
     pal_mutex_unlock(reg->mutex);
 
+    /* Each one from the wait it listed itself for, and from that wait only: its deadline may
+     * have ended that wait since the snapshot, and the actor be running on, or waiting for
+     * the reply of a call -- which this wake must not resume. */
     for (size_t i = 0; i < count; i++) {
-        kqvm_actor_t* waiter = snapshot[i];
+        kqvm_actor_t* waiter = snapshot[i].actor;
         struct kqvm_scheduler* dispatch = (waiter->pool != NULL) ? waiter->pool : reg->scheduler;
         if (dispatch != NULL) {
-            kqvm_scheduler_wake(dispatch, waiter);
+            kqvm_scheduler_wake_wait(dispatch, waiter, snapshot[i].wake_id, 0);
         }
     }
     pal_free(snapshot);
@@ -1753,12 +1758,12 @@ int kqvm_actor_registry_take_reply_any(kqvm_actor_registry_t* reg, uint64_t corr
 
 static int kqvm_actor_registry_grow_peek_waiters(kqvm_actor_registry_t* reg) {
     size_t new_cap = (reg->peek_waiter_capacity == 0) ? 8 : reg->peek_waiter_capacity * 2;
-    kqvm_actor_t** grown = (kqvm_actor_t**)pal_alloc(sizeof(kqvm_actor_t*) * new_cap);
+    kqvm_peek_waiter_t* grown = (kqvm_peek_waiter_t*)pal_alloc(sizeof(kqvm_peek_waiter_t) * new_cap);
     if (grown == NULL) {
         return 0;
     }
     if (reg->peek_waiters != NULL) {
-        memcpy(grown, reg->peek_waiters, sizeof(kqvm_actor_t*) * reg->peek_waiter_count);
+        memcpy(grown, reg->peek_waiters, sizeof(kqvm_peek_waiter_t) * reg->peek_waiter_count);
         pal_free(reg->peek_waiters);
     }
     reg->peek_waiters = grown;
@@ -1766,10 +1771,12 @@ static int kqvm_actor_registry_grow_peek_waiters(kqvm_actor_registry_t* reg) {
     return 1;
 }
 
-void kqvm_actor_registry_add_peek_waiter(kqvm_actor_registry_t* reg, kqvm_actor_t* waiter) {
+void kqvm_actor_registry_add_peek_waiter(kqvm_actor_registry_t* reg, kqvm_actor_t* waiter, uint64_t wake_id) {
     pal_mutex_lock(reg->mutex);
     if (reg->peek_waiter_count < reg->peek_waiter_capacity || kqvm_actor_registry_grow_peek_waiters(reg)) {
-        reg->peek_waiters[reg->peek_waiter_count++] = waiter;
+        reg->peek_waiters[reg->peek_waiter_count].actor = waiter;
+        reg->peek_waiters[reg->peek_waiter_count].wake_id = wake_id;
+        reg->peek_waiter_count++;
     }
     pal_mutex_unlock(reg->mutex);
 }
@@ -1778,7 +1785,7 @@ void kqvm_actor_registry_remove_peek_waiter(kqvm_actor_registry_t* reg, const kq
     pal_mutex_lock(reg->mutex);
     size_t kept = 0;
     for (size_t i = 0; i < reg->peek_waiter_count; i++) {
-        if (reg->peek_waiters[i] != waiter) {
+        if (reg->peek_waiters[i].actor != waiter) {
             reg->peek_waiters[kept++] = reg->peek_waiters[i];
         }
     }

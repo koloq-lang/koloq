@@ -123,15 +123,36 @@ static uint64_t kqvm_scheduler_park_locked(kqvm_scheduler_t* sched, kqvm_actor_t
     return actor->stop_interrupted ? actor->wait_wake_id : 0;
 }
 
+/* Files `actor`, which its worker or its holder leaves on a wait, `sched->mutex` held: queued
+ * for its resume when a wake came for it while it was theirs -- kqvm_scheduler_wake, or
+ * kqvm_scheduler_wake_wait for the very wait it is in --, else parked
+ * (kqvm_scheduler_park_locked, whose result this returns). A wake asked for another wait, one
+ * that ended while the actor ran, is dropped here. */
+static uint64_t kqvm_scheduler_file_waiting_locked(kqvm_scheduler_t* sched, kqvm_actor_t* actor) {
+    uint64_t asked = actor->sched_wake_asked_id;
+    uint64_t timed_out = actor->sched_timeout_asked_id;
+    actor->sched_wake_asked_id = 0;
+    actor->sched_timeout_asked_id = 0;
+    if (asked != 0 && asked == actor->wait_wake_id) {
+        actor->sched_resume_pending = 1;
+    }
+    if (timed_out != 0 && timed_out == actor->wait_wake_id) {
+        actor->cpu.pending_wait_timed_out = 1;
+        actor->cpu.has_pending_wait = 0;
+        actor->sched_resume_pending = 1;
+    }
+    if (actor->sched_resume_pending) {
+        kqvm_scheduler_enqueue_locked(sched, actor);
+        return 0;
+    }
+    return kqvm_scheduler_park_locked(sched, actor);
+}
+
 void kqvm_scheduler_release_waiting(kqvm_scheduler_t* sched, kqvm_actor_t* actor) {
     uint64_t wake = 0;
     pal_mutex_lock(sched->mutex);
     actor->sched_running = 0;
-    if (actor->sched_resume_pending) {
-        kqvm_scheduler_enqueue_locked(sched, actor);
-    } else {
-        wake = kqvm_scheduler_park_locked(sched, actor);
-    }
+    wake = kqvm_scheduler_file_waiting_locked(sched, actor);
     pal_mutex_unlock(sched->mutex);
     if (wake != 0) {
         kqvm_actor_wake_stopped(sched->registry, actor, wake);
@@ -483,12 +504,7 @@ static void kqvm_scheduler_run_taken(kqvm_scheduler_t* sched, kqvm_actor_t* acto
          * wakeup would be silently lost forever. Otherwise (the
          * ordinary case), park as usual.
          */
-        uint64_t wake = 0;
-        if (actor->sched_resume_pending) {
-            kqvm_scheduler_enqueue_locked(sched, actor);
-        } else {
-            wake = kqvm_scheduler_park_locked(sched, actor);
-        }
+        uint64_t wake = kqvm_scheduler_file_waiting_locked(sched, actor);
         pal_mutex_unlock(sched->mutex);
         if (wake != 0) {
             kqvm_actor_wake_stopped(sched->registry, actor, wake);
@@ -498,6 +514,8 @@ static void kqvm_scheduler_run_taken(kqvm_scheduler_t* sched, kqvm_actor_t* acto
     /* A wake that came while it ran, for a wait it is no longer in: forgotten, or the next
      * dispatch would resume a message that is over. */
     actor->sched_resume_pending = 0;
+    actor->sched_wake_asked_id = 0;
+    actor->sched_timeout_asked_id = 0;
     if (sched->pending > 0) {
         sched->pending--;
     }
@@ -725,12 +743,49 @@ int kqvm_scheduler_start(kqvm_scheduler_t* sched, size_t worker_count) {
 void kqvm_scheduler_wake(kqvm_scheduler_t* sched, kqvm_actor_t* actor) {
     pal_mutex_lock(sched->mutex);
     /* Parked, or still with its worker on the way to park. Otherwise it is queued for its resume
-     * already, or waits for nothing: a `_timeout` await that its deadline ended stays listed for
-     * the next reply of any actor, and that late wake must resume nothing. */
+     * already, or waits for nothing, and a late wake must resume nothing. The caller holds the
+     * one claim on the wait it ends (the registry's entry): this wake names no wait. */
     if (actor->sched_blocked || actor->sched_running) {
         actor->sched_blocked = 0;
         actor->sched_resume_pending = 1;
         kqvm_scheduler_enqueue_locked(sched, actor);
+    }
+    pal_mutex_unlock(sched->mutex);
+}
+
+void kqvm_scheduler_wake_wait(kqvm_scheduler_t* sched, kqvm_actor_t* actor, uint64_t wake_id, int timed_out) {
+    pal_mutex_lock(sched->mutex);
+    if (actor->sched_blocked) {
+        /* parked: `wait_wake_id` is readable (its doc comment, actor.h), and its CPU is nobody's
+         * until the worker that takes it from the queue, under this lock */
+        if (actor->wait_wake_id == wake_id) {
+            if (timed_out) {
+                actor->cpu.pending_wait_timed_out = 1;
+                actor->cpu.has_pending_wait = 0;
+            }
+            actor->sched_blocked = 0;
+            actor->sched_resume_pending = 1;
+            kqvm_scheduler_enqueue_locked(sched, actor);
+        }
+    } else if (actor->sched_running) {
+        /* with its worker: on the way to park on that wait, or past it already, which only its
+         * worker can tell (kqvm_scheduler_file_waiting_locked). One wait is kept of those asked,
+         * the one the actor may still be in. Deadlines are delivered one at a time, each after
+         * its claim in the registry, and a wait's claim is gone before the actor starts another
+         * wait: the last one asked. The wakes by a reply come from any thread, late or not, and
+         * each names a gate, minted as its await first waits: the latest minted. */
+        if (timed_out) {
+            actor->sched_timeout_asked_id = wake_id;
+        } else if (wake_id > actor->sched_wake_asked_id) {
+            actor->sched_wake_asked_id = wake_id;
+        }
+    } else if (timed_out && actor->sched_resume_pending && actor->wait_wake_id == wake_id) {
+        /* woken from that wait already -- by a reply of any actor -- and queued for its resume,
+         * which no worker took yet: it resumes on its deadline instead. Dropped here, the
+         * deadline would be lost: the actor would look at its futures and wait again, with no
+         * timer left to end the wait. */
+        actor->cpu.pending_wait_timed_out = 1;
+        actor->cpu.has_pending_wait = 0;
     }
     pal_mutex_unlock(sched->mutex);
 }
@@ -1147,11 +1202,16 @@ static void kqvm_timer_deliver_timeout(kqvm_timer_manager_t* tm, uint64_t actor_
     if (!kqvm_actor_registry_timeout_waiter(reg, correlation_id, actor, -1)) {
         return;
     }
-    actor->cpu.pending_wait_timed_out = 1;
-    actor->cpu.has_pending_wait = 0;
+    /* The claim is the deadline's, but the actor is not always parked on that wait: one in a
+     * `_timeout` await is also woken by the replies of any actor, and may be running -- to look
+     * at its futures again, or past the await already. So the wake names the wait, and the
+     * scheduler marks it timed out only as it gives the wake (kqvm_scheduler_wake_wait). */
     struct kqvm_scheduler* dispatch = (actor->pool != NULL) ? actor->pool : reg->scheduler;
     if (dispatch != NULL) {
-        kqvm_scheduler_wake(dispatch, actor);
+        kqvm_scheduler_wake_wait(dispatch, actor, correlation_id, 1);
+    } else {
+        actor->cpu.pending_wait_timed_out = 1;
+        actor->cpu.has_pending_wait = 0;
     }
 }
 
