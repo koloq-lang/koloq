@@ -15,6 +15,22 @@ What the next published build brings, gathered here until it is cut.
   declaration added after a generic reported it as changed. The text now ends with the
   declaration itself. The fingerprint of nearly every generic differs once from the one an
   earlier build wrote, with no change of its API.
+- **`lang.actor.stop` ends every wait of the actor it stops**: a stop that landed while the
+  actor's message was about to wait, or on an actor in an `await ... within` of
+  `all_responses` or `first_response`, left it waiting for its reply or its time limit; one
+  that landed as a `time.sleep` or a read was starting could instead end the program with the
+  fault of that native. The stop read the actor's wait while the actor wrote it.
+- **A call that leaves out an argument whose default is a map takes the default when the function
+  comes from a library**: `texts : map<string, string> = {}` (or `{"a": "b"}`) on a function or a
+  method of a library, called by an importer without that argument, failed with `KQC-E260`
+  (`No matching function for call`): the library's metadata did not carry the map, so the
+  importer saw a parameter without a default. It now writes it as a list of `(key, value)`
+  tuples (the metadata format gets no new code), and the call builds a new map of the
+  parameter's type from it. Within one module the default already worked. **A library has to be
+  built again** for its map defaults to be used by its importers; built again, the API
+  fingerprint of each such function holds its default, so a binary built against the library
+  built by an earlier build is refused by it and is compiled again (no standard library
+  function has such a parameter).
 - **`net.link.remote_raising<I, E>`: the library that makes a reference chooses the class of an
   unreachable actor.** A call through a reference it makes raises `E`, a class that derives from
   `ActorUnreachableException`, where it raised `ActorUnreachableException`: no link to the node,

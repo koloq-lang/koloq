@@ -90,7 +90,8 @@ void kqvm_cpu_init(kqvm_cpu_t* cpu, kqvm_mem_t* mem, const kqvm_rtti_table_t* rt
 }
 
 
-void kqvm_cpu_request_yield(kqvm_cpu_t* cpu) {
+void kqvm_cpu_request_yield(kqvm_cpu_t* cpu, uint64_t wake_id) {
+    cpu->self_actor->wait_wake_id = wake_id;
     cpu->has_pending_yield = 1;
 }
 
@@ -221,7 +222,6 @@ int kqvm_cpu_blocking_resume(kqvm_cpu_t* cpu, uint32_t native_id) {
         return 0;
     }
     self->await_active = 0;
-    self->blocking_correlation_id = 0;
     if (self->await_reply_delta != KQVM_BLOCKING_NO_REPLY) {
         kqvm_native_write_stack(cpu, self->await_reply_delta, cpu->pending_wait_native_value);
     }
@@ -293,7 +293,6 @@ int kqvm_cpu_blocking_start(kqvm_cpu_t* cpu, uint32_t native_id, int has_reply, 
     self->await_active = 1;
     self->await_native_id = native_id;
     self->await_reply_delta = has_reply ? reply_delta : KQVM_BLOCKING_NO_REPLY;
-    self->blocking_correlation_id = corr;
 
     if (kqvm_det_on()) {
         kqvm_det_external_begin();
@@ -327,7 +326,7 @@ int kqvm_cpu_blocking_start(kqvm_cpu_t* cpu, uint32_t native_id, int has_reply, 
         }
         return 1;
     }
-    kqvm_cpu_request_yield(cpu);
+    kqvm_cpu_request_yield(cpu, corr);
     return 1;
 }
 
@@ -359,7 +358,6 @@ int kqvm_cpu_sleep_virtual(kqvm_cpu_t* cpu, uint32_t native_id, int64_t ns) {
     self->await_active = 1;
     self->await_native_id = native_id;
     self->await_reply_delta = KQVM_BLOCKING_NO_REPLY;
-    self->blocking_correlation_id = corr;
     if (!kqvm_timer_manager_arm_native_done(reg->timers, corr, deadline)) {
         self->await_active = 0;
         cpu->fault_opcode = KQVM_OP_CALLN;
@@ -372,7 +370,7 @@ int kqvm_cpu_sleep_virtual(kqvm_cpu_t* cpu, uint32_t native_id, int64_t ns) {
         self->await_active = 0; /* due already: nothing to wait for */
         return 1;
     }
-    kqvm_cpu_request_yield(cpu);
+    kqvm_cpu_request_yield(cpu, corr);
     return 1;
 }
 

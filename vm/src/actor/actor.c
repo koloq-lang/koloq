@@ -1774,6 +1774,18 @@ void kqvm_actor_registry_add_peek_waiter(kqvm_actor_registry_t* reg, kqvm_actor_
     pal_mutex_unlock(reg->mutex);
 }
 
+void kqvm_actor_registry_remove_peek_waiter(kqvm_actor_registry_t* reg, const kqvm_actor_t* waiter) {
+    pal_mutex_lock(reg->mutex);
+    size_t kept = 0;
+    for (size_t i = 0; i < reg->peek_waiter_count; i++) {
+        if (reg->peek_waiters[i] != waiter) {
+            reg->peek_waiters[kept++] = reg->peek_waiters[i];
+        }
+    }
+    reg->peek_waiter_count = kept;
+    pal_mutex_unlock(reg->mutex);
+}
+
 int kqvm_actor_registry_timeout_waiter(kqvm_actor_registry_t* reg, uint64_t correlation_id,
                                        kqvm_actor_t* expected_waiter, int keep) {
     pal_mutex_lock(reg->mutex);

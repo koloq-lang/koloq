@@ -514,9 +514,14 @@ typedef struct kqvm_actor {
      * fault).
      */
     int await_active;
-    /* a blocking native's job running for this actor (kqvm_cpu_blocking_start): the correlation it
-     * resolves, which lang.actor.stop fails to wake the actor; 0 otherwise */
-    uint64_t blocking_correlation_id;
+    /* The correlation of the wait the actor last yielded on, by which lang.actor.stop ends it: the reply's, the
+     * blocking job's, or the deadline gate's of a `_timeout` await. Written by the actor's own
+     * thread as it yields (kqvm_cpu_request_yield), with no lock: any other thread reads it only
+     * once it has seen `sched_blocked` under the dispatch scheduler's lock, which the worker sets
+     * after it (kqvm_scheduler_park_locked). The other fields that describe a wait
+     * (`cpu.has_pending_wait`, `cpu.pending_wait_correlation_id`, `await_active`) are never read
+     * by another thread while the actor runs. */
+    uint64_t wait_wake_id;
     uint32_t await_native_id; /* sanity check: which native owns this state */
     /* awaitAll: a future of the batch failed. The batch still waits for every
      * future, then raises the FIRST failure in list order (`await_failure`,
@@ -1389,6 +1394,11 @@ void kqvm_actor_registry_abandon_reply(kqvm_actor_registry_t* reg, uint64_t corr
 void kqvm_actor_registry_fail_reply(kqvm_actor_registry_t* reg, uint64_t correlation_id);
 /* The callee stopped before it replied: the waiter raises ActorStoppedException. */
 void kqvm_actor_registry_fail_reply_stopped(kqvm_actor_registry_t* reg, uint64_t correlation_id);
+/* lang.actor.stop of `actor`, parked on `correlation_id`: the wait is taken from the registry and
+ * the actor woken, to abandon its message (kqvm_actor_resume_message). Nothing is written in its
+ * CPU. Nothing is done when it no longer waits on it (answered, or its time limit passed: whoever
+ * did that wakes it). The caller holds no scheduler lock. */
+void kqvm_actor_wake_stopped(kqvm_actor_registry_t* reg, struct kqvm_actor* actor, uint64_t correlation_id);
 /* The waiter of `correlation_id` waits in place on `cpu` (the root's blocking wait): the callee may
  * copy the reply straight into its heap (kqvm_actor_registry_begin_fill). */
 void kqvm_actor_registry_note_wait_cpu(kqvm_actor_registry_t* reg, uint64_t correlation_id, struct kqvm_cpu* cpu);
@@ -1554,6 +1564,8 @@ int kqvm_actor_registry_take_reply_any(kqvm_actor_registry_t* reg, uint64_t corr
  * wake-and-clear consumes it).
  */
 void kqvm_actor_registry_add_peek_waiter(kqvm_actor_registry_t* reg, struct kqvm_actor* waiter);
+/* `waiter` out of that list: it no longer waits, and no later resolution is to wake it. */
+void kqvm_actor_registry_remove_peek_waiter(kqvm_actor_registry_t* reg, const struct kqvm_actor* waiter);
 
 /* For the _timeout awaits: called two ways against the SAME
  * `correlation_id` -- (1) an internal deadline-wake (vm/dev 15.15's

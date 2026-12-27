@@ -38,11 +38,11 @@ Error tests named `core/…` are in `tests/lang/core/programs/`; run-time tests 
    `regression/var_copy__*`, `regression/struct_array__copied_or_shared`)*
 3. A fixed-size array is not accepted for a parameter `array<T>` (3.5 rule 3).
 4. **Default values.** `p : T = e` gives `p` a default value, used when the call omits
-   the argument. `e` is a constant expression -- a tuple or an array literal of constants
+   the argument. `e` is a constant expression -- a tuple, an array or a map literal of constants
    included --, or the address of a global, or `nil` for a pointer or a function: an array or a map has no `nil` value. *(tested by
    `native_fixes__nil_default_of_an_array`)*
    *(tested by `vmlang/114_enum_default_arg`, `vmlang/124_primitive_default_arg_cast`,
-   `vmlang/181_constructor_default_arguments`)*
+   `vmlang/181_constructor_default_arguments`, `vmlang/405_imported_map_defaults`)*
 
 5. **What a `var` parameter is given.** Since a `var` parameter of a type that holds
    references (an array, a map, a class instance, a struct holding one) changes what the
