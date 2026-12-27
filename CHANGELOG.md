@@ -9,6 +9,9 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`lang.actor.stop` no longer risks skipping `onStop`**: when the actor's worker took the
+  stop request while the caller was still recording it, the interruption meant for the
+  stopped message could fall on `onStop` itself, which then did not run to its end.
 - **`os.exit` ends the process even while a thread waits for input**: called from an actor while
   `main` waited in `io.read_line` (or from `main` while an actor did, or read a pipe), the
   process stayed until the input came, and took the line typed next as an answer. The exit now
