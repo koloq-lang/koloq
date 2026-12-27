@@ -9,6 +9,14 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A call that leaves out an argument whose default is a map takes the default when the function
+  comes from a library**: `texts : map<string, string> = {}` (or `{"a": "b"}`) on a function or a
+  method of a library, called by an importer without that argument, failed with `KQC-E260`
+  (`No matching function for call`): the library's metadata did not carry the map, so the
+  importer saw a parameter without a default. It now writes it as a list of `(key, value)`
+  tuples (the metadata format gets no new code), and the call builds a new map of the
+  parameter's type from it. Within one module the default already worked. **A library has to be
+  built again** for its map defaults to be used by its importers.
 - **`lang.actor.stop` no longer risks skipping `onStop`**: when the actor's worker took the
   stop request while the caller was still recording it, the interruption meant for the
   stopped message could fall on `onStop` itself, which then did not run to its end.
