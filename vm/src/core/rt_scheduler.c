@@ -115,8 +115,8 @@ int kqvm_scheduler_hold_waiting(kqvm_scheduler_t* sched, kqvm_actor_t* actor) {
 
 /* Parks `actor`, which its worker or its holder leaves on a wait whose reply has not come,
  * `sched->mutex` held. A lang.actor.stop asked while it was still theirs found it running and
- * could not wake it: the correlation that ends the wait is returned, for the caller to fail
- * (kqvm_actor_registry_fail_wait_stopped) once the lock is let go; 0 when no stop was asked. */
+ * could not wake it: the correlation that ends the wait is returned, for the caller to wake it
+ * (kqvm_actor_wake_stopped) once the lock is let go; 0 when no stop was asked. */
 static uint64_t kqvm_scheduler_park_locked(kqvm_scheduler_t* sched, kqvm_actor_t* actor) {
     actor->sched_blocked = 1;
     pal_cond_broadcast(sched->cond);
@@ -134,7 +134,7 @@ void kqvm_scheduler_release_waiting(kqvm_scheduler_t* sched, kqvm_actor_t* actor
     }
     pal_mutex_unlock(sched->mutex);
     if (wake != 0) {
-        kqvm_actor_registry_fail_wait_stopped(sched->registry, wake, actor);
+        kqvm_actor_wake_stopped(sched->registry, actor, wake);
     }
 }
 
@@ -491,10 +491,13 @@ static void kqvm_scheduler_run_taken(kqvm_scheduler_t* sched, kqvm_actor_t* acto
         }
         pal_mutex_unlock(sched->mutex);
         if (wake != 0) {
-            kqvm_actor_registry_fail_wait_stopped(sched->registry, wake, actor);
+            kqvm_actor_wake_stopped(sched->registry, actor, wake);
         }
         return;
     }
+    /* A wake that came while it ran, for a wait it is no longer in: forgotten, or the next
+     * dispatch would resume a message that is over. */
+    actor->sched_resume_pending = 0;
     if (sched->pending > 0) {
         sched->pending--;
     }
@@ -721,10 +724,22 @@ int kqvm_scheduler_start(kqvm_scheduler_t* sched, size_t worker_count) {
 
 void kqvm_scheduler_wake(kqvm_scheduler_t* sched, kqvm_actor_t* actor) {
     pal_mutex_lock(sched->mutex);
-    actor->sched_blocked = 0;
-    actor->sched_resume_pending = 1;
-    kqvm_scheduler_enqueue_locked(sched, actor);
+    /* Parked, or still with its worker on the way to park. Otherwise it is queued for its resume
+     * already, or waits for nothing: a `_timeout` await that its deadline ended stays listed for
+     * the next reply of any actor, and that late wake must resume nothing. */
+    if (actor->sched_blocked || actor->sched_running) {
+        actor->sched_blocked = 0;
+        actor->sched_resume_pending = 1;
+        kqvm_scheduler_enqueue_locked(sched, actor);
+    }
     pal_mutex_unlock(sched->mutex);
+}
+
+void kqvm_actor_wake_stopped(kqvm_actor_registry_t* reg, kqvm_actor_t* actor, uint64_t correlation_id) {
+    kqvm_scheduler_t* sched = kqvm_actor_dispatch_scheduler(reg, actor);
+    if (sched != NULL && kqvm_actor_registry_timeout_waiter(reg, correlation_id, actor, 0)) {
+        kqvm_scheduler_wake(sched, actor);
+    }
 }
 
 /* ---- Actor timers (vm/dev 15.15) --------------------------------------------

@@ -1384,10 +1384,11 @@ void kqvm_actor_registry_abandon_reply(kqvm_actor_registry_t* reg, uint64_t corr
 void kqvm_actor_registry_fail_reply(kqvm_actor_registry_t* reg, uint64_t correlation_id);
 /* The callee stopped before it replied: the waiter raises ActorStoppedException. */
 void kqvm_actor_registry_fail_reply_stopped(kqvm_actor_registry_t* reg, uint64_t correlation_id);
-/* The same for lang.actor.stop of `waiter`, parked on `correlation_id`: nothing when `waiter` no
- * longer waits on it (answered, or its time limit passed -- a future stays for a later wait). */
-void kqvm_actor_registry_fail_wait_stopped(kqvm_actor_registry_t* reg, uint64_t correlation_id,
-                                          const struct kqvm_actor* waiter);
+/* lang.actor.stop of `actor`, parked on `correlation_id`: the wait is taken from the registry and
+ * the actor woken, to abandon its message (kqvm_actor_resume_message). Nothing is written in its
+ * CPU. Nothing is done when it no longer waits on it (answered, or its time limit passed: whoever
+ * did that wakes it). The caller holds no scheduler lock. */
+void kqvm_actor_wake_stopped(kqvm_actor_registry_t* reg, struct kqvm_actor* actor, uint64_t correlation_id);
 /* The waiter of `correlation_id` waits in place on `cpu` (the root's blocking wait): the callee may
  * copy the reply straight into its heap (kqvm_actor_registry_begin_fill). */
 void kqvm_actor_registry_note_wait_cpu(kqvm_actor_registry_t* reg, uint64_t correlation_id, struct kqvm_cpu* cpu);

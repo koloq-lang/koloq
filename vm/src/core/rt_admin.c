@@ -437,7 +437,8 @@ int kqvm_exec_syscall_admin(kqvm_cpu_t* cpu, uint64_t function, uint64_t arg1, u
                 ok = target->state != KQVM_ACTOR_STOPPED && !target->stop_marked;
                 if (ok && kqvm_actor_mailbox_post_front(target, KQVM_ACTOR_STOP_MARKER, 1)) {
                     target->stop_marked = 1;
-                    int busy = target->sched_running || target->sched_blocked;
+                    /* queued to resume, it is in its message too: its resume may wait again */
+                    int busy = target->sched_running || target->sched_blocked || target->sched_resume_pending;
                     if (busy) {
                         target->stop_interrupted = 1;
                         KQVM_FLAG_STORE(&target->cpu.interrupt_pending, KQVM_INTERRUPT_STOP);
@@ -455,7 +456,7 @@ int kqvm_exec_syscall_admin(kqvm_cpu_t* cpu, uint64_t function, uint64_t arg1, u
                 }
                 if (dispatch != NULL) pal_mutex_unlock(dispatch->mutex);
                 if (wake != 0) {
-                    kqvm_actor_registry_fail_wait_stopped(reg, wake, target);   /* its wait ends: abandoned on resume */
+                    kqvm_actor_wake_stopped(reg, target, wake);   /* its wait ends: abandoned on resume */
                 }
             }
             kqvm_syscall_write_bool(cpu, arg2, ok);
