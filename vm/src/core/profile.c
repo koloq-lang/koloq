@@ -1710,7 +1710,7 @@ static void prof_end_requested(void) {
     kqvm_profile_pause();
     pal_sleep_ms(20);
     kqvm_profile_dump();
-    fflush(NULL);
+    kqvm_io_flush_outputs();
     pal_process_exit_now(143);
 }
 

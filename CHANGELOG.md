@@ -9,6 +9,40 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`lang.actor.stop` no longer risks skipping `onStop`**: when the actor's worker took the
+  stop request while the caller was still recording it, the interruption meant for the
+  stopped message could fall on `onStop` itself, which then did not run to its end.
+- **`net.websocket`: a `receive(timeout_ms)` that runs out in the middle of a message no longer
+  loses it**: the start of the message was dropped and the connection closed, which cut a client
+  waiting in short slices over a slow link. What had arrived is now kept, the connection stays
+  open (`is_open()` is `true`) and the next `receive` returns the message whole. A program that
+  counted on the closing to drop a peer stopped in the middle of a message calls `close()`
+  itself. `WebSocket` has new private fields, added after the others: its frozen layout grows.
+- **A call to an actor of another node finds its method when the two programs do not number
+  their types alike**: the fingerprint by which a call names its method's signature hashed the
+  names the registry gives the types of its parameters and of its result, and a type without a
+  name of its own -- an array, a pointer, a tuple, a variant -- is named there by its rank in
+  its binary (`array#2`). Two programs compiled apart that met their arrays in another order
+  did not agree, and a call that takes or returns an `array<string>` ended in
+  `UnknownMessageException` (`the actor's node knows no such method`); between two runs of one
+  program, or by chance, the ranks were the same. The fingerprint now names such a type by what
+  it is made of (`array<string>`, `tuple<string,bool>`, the specification 14.2 rule 4), the
+  same in every program. **The fingerprint of a method whose signature has such a type, or an
+  alias of a primitive, is no longer the one earlier builds computed**: a node of this build
+  and a node of an earlier one do not find each other's such methods (they did only when
+  their ranks agreed); the fingerprints of the other methods and the frames' layout are
+  unchanged.
+- **`os.exit` ends the process even while a thread waits for input**: called from an actor while
+  `main` waited in `io.read_line` (or from `main` while an actor did, or read a pipe), the
+  process stayed until the input came, and took the line typed next as an answer. The exit now
+  flushes only what was written: standard output, error output and the files written to. A
+  program's test case can hold its standard input open (`stdin_open = true` in `cases.toml`).
+- **`shell.LineReader` takes Ctrl-D and Ctrl-R at a terminal**: both were inserted in the line
+  as characters, so a prompt could not be left with Ctrl-D. Ctrl-D on an empty input now ends it
+  as the end of a redirected input does (`read_line` raises `ExitRequestedException`, and
+  `Shell.run` returns the last command's status); on a line that is not empty it deletes the
+  character under the cursor. Ctrl-R searches the history backwards, as in readline: Enter runs
+  the command found, Ctrl-G or Escape gives the line back.
 - **`sys.user_name()` gives the account the process runs as, what `id -un` prints**: under
   Linux and macOS it gave the session's login name first (`getlogin()`), so in a session opened
   from a root context, or after a `su`, it gave `root` where `id -un` gives the user, and a
