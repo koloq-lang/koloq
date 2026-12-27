@@ -46,12 +46,29 @@ int kqvm_trace_cast = 0;
 int kqvm_trace_actors = 0;
 int kqvm_trace_gc = 0;
 
+/* Sets *p to 1 and says whether it was 0: atomic, under MSVC too (no __atomic_* there). */
+#if defined(_MSC_VER)
+#include <intrin.h>
+static int kqvm_take_once(volatile long* p) {
+    return _InterlockedExchange(p, 1) == 0;
+}
+#else
+static int kqvm_take_once(volatile long* p) {
+    return __atomic_exchange_n(p, 1, __ATOMIC_ACQ_REL) == 0;
+}
+#endif
+
 int kqvm_vm_init(kqvm_vm_t* vm, kqvm_cpu_t* cpu, const kqvm_prog_t* prog) {
-    /* the trace switches, before any worker reads them (they run messages this VM posts) */
-    kqvm_trace_load = getenv("KQVM_TRACE_LOAD") != NULL;
-    kqvm_trace_cast = getenv("KQVM_TRACE_CAST") != NULL;
-    kqvm_trace_actors = getenv("KQVM_TRACE_ACTORS") != NULL;
-    kqvm_trace_gc = getenv("KQVM_TRACE_GC") != NULL;
+    /* the trace switches, read by the first VM only, before any worker reads them (they run
+     * messages this VM posts): a later VM rewrote them while the workers of a previous registry
+     * still read them, a race under TSan (test_vm_actors_supervision on macOS). */
+    static volatile long trace_read = 0;
+    if (kqvm_take_once(&trace_read)) {
+        kqvm_trace_load = getenv("KQVM_TRACE_LOAD") != NULL;
+        kqvm_trace_cast = getenv("KQVM_TRACE_CAST") != NULL;
+        kqvm_trace_actors = getenv("KQVM_TRACE_ACTORS") != NULL;
+        kqvm_trace_gc = getenv("KQVM_TRACE_GC") != NULL;
+    }
     if (!kqvm_vm_init_common(vm, cpu, prog, 1024)) return 0;
     vm->fn = &prog->fns[prog->entry];
     vm->base = vm->stack;
@@ -1239,7 +1256,11 @@ static int kqvm_vm_stack_walk(kqvm_cpu_t* cpu, kqvm_gc_stack_sink_t sink, void* 
         if (end != NULL && (above_end == NULL || end > above_end)) above_end = end;
     }
     if (vm->fn != NULL && vm->base != NULL) {
-        kqvm_vm_frame_t f = { vm->base, vm->fn, vm->pc };
+        /* the walk reads liveness at the instruction before `pc`, the one executing; between two
+         * instructions (COMPACT_IF_DUE) `pc` is the one about to run, whose locals are the live
+         * ones -- the one before it may be a call whose result no local holds yet, or, after a
+         * jump, any instruction of the function */
+        kqvm_vm_frame_t f = { vm->base, vm->fn, vm->between_instructions ? vm->pc + 1 : vm->pc };
         kqvm_vm_walk_frame(vm, &f, UINT32_MAX, UINT32_MAX, sink, ctx);
     }
     for (uint32_t k = 0; k < KQVM_REG_SLOTS; k++) {                     /* EXC and the parked exceptions */
@@ -2148,7 +2169,9 @@ kqvm_status_t kqvm_vm_run(kqvm_vm_t* vm, uint64_t max_steps) {
     if (cpu->compact_stress_due && cpu->nested_call_depth == 0 && !cpu->gc_suspended) {              \
         SYNC();                                                                                      \
         cpu->compact_stress_due = 0;                                                                 \
+        vm->between_instructions = 1;                                                                \
         kqvm_gc_compact(cpu, NULL, NULL);                                                             \
+        vm->between_instructions = 0;                                                                \
     }                                                                                                \
 } while (0)
 #else

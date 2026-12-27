@@ -261,6 +261,33 @@ static void kqvm_capstress_count(int made, const char* why) {
 }
 #endif
 
+/* The CPU fields the end of a wait sets, written by the thread that runs `actor` next. */
+static void kqvm_actor_apply_wait_outcome(kqvm_actor_t* actor) {
+    kqvm_cpu_t* cpu = &actor->cpu;
+    const kqvm_wait_outcome_t* o = &actor->wait_outcome;
+    switch (o->kind) {
+    case KQVM_WAIT_NONE:
+        return;
+    case KQVM_WAIT_REPLY:
+        cpu->r[o->dest_reg] = o->value;
+        break;
+    case KQVM_WAIT_NATIVE_REPLY:
+        cpu->pending_wait_native_value = o->value;
+        cpu->os_error_kind = o->os_error_kind;
+        cpu->os_error_code = o->os_error_code;
+        break;
+    case KQVM_WAIT_FAILED:
+        cpu->pending_wait_faulted = 1;
+        cpu->pending_wait_failure = o->value;
+        break;
+    case KQVM_WAIT_TIMED_OUT:
+        cpu->pending_wait_timed_out = 1;
+        break;
+    }
+    cpu->has_pending_wait = 0;
+    actor->wait_outcome.kind = KQVM_WAIT_NONE;
+}
+
 /* Takes `actor`, which follows `prev` in `sched`'s queue (NULL: it is the head), out of the
  * queue and claims it (`sched_running`), `sched->mutex` held; `*resume` and `*stopped` say how
  * kqvm_scheduler_run_taken runs it. */
@@ -279,6 +306,9 @@ static void kqvm_scheduler_take_locked(kqvm_scheduler_t* sched, kqvm_actor_t* pr
     actor->sched_running = 1;
     *resume = actor->sched_resume_pending;
     actor->sched_resume_pending = 0;
+    if (*resume) {
+        kqvm_actor_apply_wait_outcome(actor);
+    }
     *stopped = actor->state == KQVM_ACTOR_STOPPED; /* kqvm_actor_terminate, under this lock */
 }
 
@@ -498,6 +528,7 @@ static void kqvm_scheduler_run_taken(kqvm_scheduler_t* sched, kqvm_actor_t* acto
     /* A wake that came while it ran, for a wait it is no longer in: forgotten, or the next
      * dispatch would resume a message that is over. */
     actor->sched_resume_pending = 0;
+    actor->wait_outcome.kind = KQVM_WAIT_NONE;
     if (sched->pending > 0) {
         sched->pending--;
     }
@@ -722,8 +753,7 @@ int kqvm_scheduler_start(kqvm_scheduler_t* sched, size_t worker_count) {
     return started == worker_count;
 }
 
-void kqvm_scheduler_wake(kqvm_scheduler_t* sched, kqvm_actor_t* actor) {
-    pal_mutex_lock(sched->mutex);
+static void kqvm_scheduler_wake_locked(kqvm_scheduler_t* sched, kqvm_actor_t* actor) {
     /* Parked, or still with its worker on the way to park. Otherwise it is queued for its resume
      * already, or waits for nothing: a `_timeout` await that its deadline ended stays listed for
      * the next reply of any actor, and that late wake must resume nothing. */
@@ -731,6 +761,26 @@ void kqvm_scheduler_wake(kqvm_scheduler_t* sched, kqvm_actor_t* actor) {
         actor->sched_blocked = 0;
         actor->sched_resume_pending = 1;
         kqvm_scheduler_enqueue_locked(sched, actor);
+    }
+}
+
+void kqvm_scheduler_wake(kqvm_scheduler_t* sched, kqvm_actor_t* actor) {
+    pal_mutex_lock(sched->mutex);
+    kqvm_scheduler_wake_locked(sched, actor);
+    pal_mutex_unlock(sched->mutex);
+}
+
+void kqvm_actor_end_wait(kqvm_scheduler_t* sched, kqvm_actor_t* actor, const kqvm_wait_outcome_t* outcome) {
+    if (sched == NULL) {   /* no worker: the caller's thread is the one that runs the actor */
+        actor->wait_outcome = *outcome;
+        kqvm_actor_apply_wait_outcome(actor);
+        return;
+    }
+    pal_mutex_lock(sched->mutex);
+    /* parked, on its way to park, or queued already for a resume another wake asked */
+    if (actor->sched_blocked || actor->sched_running || actor->sched_resume_pending) {
+        actor->wait_outcome = *outcome;
+        kqvm_scheduler_wake_locked(sched, actor);
     }
     pal_mutex_unlock(sched->mutex);
 }
@@ -1131,11 +1181,8 @@ static void kqvm_timer_deliver_fire(kqvm_timer_manager_t* tm, uint64_t actor_id,
  * exactly once" contract kqvm_actor_registry_timeout_waiter documents.
  * Winning it means this actor is genuinely still waiting: deliver the
  * timeout the same way kqvm_actor_registry_complete_reply delivers an
- * ordinary reply (set the CPU field, then wake on whichever scheduler
- * actually dispatches this actor), safe for the identical reason that
- * function's own doc comment gives (the waiter is `sched_blocked`, only
- * reachable via this claim, until kqvm_scheduler_wake's own mutex makes
- * these writes visible).
+ * ordinary reply (kqvm_actor_end_wait, on whichever scheduler actually
+ * dispatches this actor).
  */
 static void kqvm_timer_deliver_timeout(kqvm_timer_manager_t* tm, uint64_t actor_id, uint64_t correlation_id) {
     kqvm_actor_registry_t* reg = tm->registry;
@@ -1147,12 +1194,9 @@ static void kqvm_timer_deliver_timeout(kqvm_timer_manager_t* tm, uint64_t actor_
     if (!kqvm_actor_registry_timeout_waiter(reg, correlation_id, actor, -1)) {
         return;
     }
-    actor->cpu.pending_wait_timed_out = 1;
-    actor->cpu.has_pending_wait = 0;
-    struct kqvm_scheduler* dispatch = (actor->pool != NULL) ? actor->pool : reg->scheduler;
-    if (dispatch != NULL) {
-        kqvm_scheduler_wake(dispatch, actor);
-    }
+    kqvm_wait_outcome_t outcome = {0};
+    outcome.kind = KQVM_WAIT_TIMED_OUT;
+    kqvm_actor_end_wait((actor->pool != NULL) ? actor->pool : reg->scheduler, actor, &outcome);
 }
 
 /* One step of the manager at `now`, `tm->mutex` held: the earliest entry taken when it is due
