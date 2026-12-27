@@ -9,6 +9,11 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A program that ends while a stopped actor's blocking call is still under way no longer
+  crashes**: `lang.actor.stop` of an actor in `time.sleep`, or in a blocking read or accept,
+  abandons the call, which goes on by itself. When it ended while the program did, it delivered
+  into the runtime already freed: a segmentation fault at the exit. While such a call is left,
+  the VM now ends the process without freeing what the call still uses, as for `os.exit`.
 - **Declaring something after a generic no longer changes its API fingerprint**: the text a
   library keeps of a generic declaration ran up to the next declaration, blank lines and the
   place of its comments included, and the fingerprint in the API index hashes that text, so a

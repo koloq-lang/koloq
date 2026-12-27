@@ -1408,6 +1408,13 @@ void kqvm_actor_registry_discard_reply(kqvm_actor_registry_t* reg, uint64_t corr
  * kqvm_actor_registry_new_correlation_id first).
  */
 void kqvm_actor_registry_resolve_reply(kqvm_actor_registry_t* reg, uint64_t correlation_id, kqvm_val_t value);
+/* The blocking work still on a thread of its own or on the I/O reactor, in this process: +1
+ * before it is handed over, -1 once it has delivered its reply and touches nothing of the
+ * program any more. A lang.actor.stop abandons such work, which goes on by itself and later uses
+ * the registry, the schedulers and its actor's memory: while any is left, the end of the
+ * program frees none of them (main.c). */
+void kqvm_background_work_add(int delta);
+int kqvm_background_work_pending(void);
 /* The same, for a blocking native's work, with the cause its system call left: the waiting
  * CPU's os_error_kind and os_error_code get it with the value. */
 void kqvm_actor_registry_resolve_native_reply(kqvm_actor_registry_t* reg, uint64_t correlation_id, kqvm_val_t value,
