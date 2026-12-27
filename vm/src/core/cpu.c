@@ -47,11 +47,16 @@ int kqvm_trace_actors = 0;
 int kqvm_trace_gc = 0;
 
 int kqvm_vm_init(kqvm_vm_t* vm, kqvm_cpu_t* cpu, const kqvm_prog_t* prog) {
-    /* the trace switches, before any worker reads them (they run messages this VM posts) */
-    kqvm_trace_load = getenv("KQVM_TRACE_LOAD") != NULL;
-    kqvm_trace_cast = getenv("KQVM_TRACE_CAST") != NULL;
-    kqvm_trace_actors = getenv("KQVM_TRACE_ACTORS") != NULL;
-    kqvm_trace_gc = getenv("KQVM_TRACE_GC") != NULL;
+    /* the trace switches, read by the first VM only, before any worker reads them (they run
+     * messages this VM posts): a later VM rewrote them while the workers of a previous registry
+     * still read them, a race under TSan (test_vm_actors_supervision on macOS). */
+    static int trace_read = 0;
+    if (!__atomic_exchange_n(&trace_read, 1, __ATOMIC_ACQ_REL)) {
+        kqvm_trace_load = getenv("KQVM_TRACE_LOAD") != NULL;
+        kqvm_trace_cast = getenv("KQVM_TRACE_CAST") != NULL;
+        kqvm_trace_actors = getenv("KQVM_TRACE_ACTORS") != NULL;
+        kqvm_trace_gc = getenv("KQVM_TRACE_GC") != NULL;
+    }
     if (!kqvm_vm_init_common(vm, cpu, prog, 1024)) return 0;
     vm->fn = &prog->fns[prog->entry];
     vm->base = vm->stack;
