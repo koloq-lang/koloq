@@ -9,13 +9,56 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
-- **A tuple and an array of a fixed size cross to an actor of another node**, as a parameter or
-  a result, alone or inside one another or a dynamic array, as between two actors of one
-  program: the call ended in `ArrivalRefusedException` (`the call was refused on the actor's
-  node`), and a method returning one in `RemoteFailureException` (`the reply cannot be read`).
-  The node that reads a call or its reply now reads each value as the type the method's
-  signature declares. As the value of a `map` parameter, a tuple or an array of a fixed size
-  is still refused.
+- **An array of a fixed size crosses to an actor of another node**, as a parameter or a result,
+  alone or inside another array, as between two actors of one program: the call ended in
+  `ArrivalRefusedException` (`the call was refused on the actor's node`), and a method
+  returning one in `RemoteFailureException` (`the reply cannot be read`). The node that reads a
+  call or its reply reads each value whose bytes name no type as the type the method's signature
+  declares. As the value of a `map` parameter, an array of a fixed size is still refused.
+- **A tuple crosses from one node to another**: a call to an actor of another node that returned
+  a tuple -- alone, or in an array -- ended in `RemoteFailureException` (`the reply cannot be
+  read`), and a call that gave one as an argument was refused on the actor's node. The node that
+  reads the message now finds its own type by what the tuple is made of (`tuple<string,bool>`),
+  as it is numbered differently in each program.
+- **A capture of an actor parked on an `await` no longer races with what ends the wait**: a
+  reply or a time limit landing while the VM looked at the actor, or held it to write its image,
+  wrote the fields and the register the capture was reading.
+- **`lang.actor.stop` ends every wait of the actor it stops**: a stop that landed while the
+  actor's message was about to wait, or on an actor in an `await ... within` of
+  `all_responses` or `first_response`, left it waiting for its reply or its time limit; one
+  that landed as a `time.sleep` or a read was starting could instead end the program with the
+  fault of that native. The stop read the actor's wait while the actor wrote it.
+- **A call that leaves out an argument whose default is a map takes the default when the function
+  comes from a library**: `texts : map<string, string> = {}` (or `{"a": "b"}`) on a function or a
+  method of a library, called by an importer without that argument, failed with `KQC-E260`
+  (`No matching function for call`): the library's metadata did not carry the map, so the
+  importer saw a parameter without a default. It now writes it as a list of `(key, value)`
+  tuples (the metadata format gets no new code), and the call builds a new map of the
+  parameter's type from it. Within one module the default already worked. **A library has to be
+  built again** for its map defaults to be used by its importers; built again, the API
+  fingerprint of each such function holds its default, so a binary built against the library
+  built by an earlier build is refused by it and is compiled again (no standard library
+  function has such a parameter).
+- **`net.link.remote_raising<I, E>`: the library that makes a reference chooses the class of an
+  unreachable actor.** A call through a reference it makes raises `E`, a class that derives from
+  `ActorUnreachableException`, where it raised `ActorUnreachableException`: no link to the node,
+  the link lost while the call waits, the actor not on the node. A `catch` of
+  `ActorUnreachableException` still takes it. The system sets its `message`, `target`, `detail`,
+  and a field `handled` of an enum type when it has one (`1` nothing handled, `2` it may have
+  been); the first class given for an identity stays. A send pays nothing for it.
+- **`os.exit` while a thread waits in a read of a pipe no longer reads the table of open files
+  unguarded**: when an actor waited in such a read, the flush of the program's files went on
+  without the lock, and a file opened or closed at that moment could make it flush a stream
+  already closed. The flush now takes a lock of its own, never held across a read.
+- **`lang.actor.stop` no longer risks skipping `onStop`**: when the actor's worker took the
+  stop request while the caller was still recording it, the interruption meant for the
+  stopped message could fall on `onStop` itself, which then did not run to its end.
+- **`net.websocket`: a `receive(timeout_ms)` that runs out in the middle of a message no longer
+  loses it**: the start of the message was dropped and the connection closed, which cut a client
+  waiting in short slices over a slow link. What had arrived is now kept, the connection stays
+  open (`is_open()` is `true`) and the next `receive` returns the message whole. A program that
+  counted on the closing to drop a peer stopped in the middle of a message calls `close()`
+  itself. `WebSocket` has new private fields, added after the others: its frozen layout grows.
 - **A call to an actor of another node finds its method when the two programs do not number
   their types alike**: the fingerprint by which a call names its method's signature hashed the
   names the registry gives the types of its parameters and of its result, and a type without a
@@ -88,6 +131,16 @@ What the next published build brings, gathered here until it is cut.
   Status, …) { total.ok += 1 }` changed nothing for its caller, without a word. The message says
   what to write: return the struct and let the caller assign it, or make the type a class (spec
   7.2 rule 7). A tuple parameter is checked the same way.
+- **`koloq build` refuses a factory the package does not export**: the `factory` of an anchored
+  "on-demand" or "actor-pool" name (and a `prepare`) must be a function the package exports, of
+  the signature the schema gives; one its sources declare without `export` was told "not a
+  function of the package", and is now refused as such, with `KAM-E102`. Each message of a
+  factory names the package and says the signature expected: `factory: make is not a function
+  of the package app, expected fn (string) -> app.Holder`, `… make is a function the package app
+  does not export, expected export fn (string) -> app.Holder`, `… make of the package app is
+  fn () -> app.Holder, not fn (string) -> app.Holder` (spec `koloq` 2.19 rule 8).
+  `koloq add bus-actor` refuses it the same way, and no longer writes a second function of
+  its name.
 - **`koloq add bus-actor <Class> --name <name> --kind <kind>` publishes an actor class on the
   bus without an editor**: it writes the `[[bus.actor]]` element in `koloq.toml` and, for an
   anchored "on-demand" or "actor-pool", a factory of the right signature in the file of the

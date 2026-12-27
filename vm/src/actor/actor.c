@@ -1280,17 +1280,13 @@ void kqvm_actor_registry_discard_reply(kqvm_actor_registry_t* reg, uint64_t corr
  * isn't blocked on anything right now) since resolving ANY correlation
  * could be the one root's wait_reply_blocking is sitting on.
  *
- * The waiter's own CPU fields are written AFTER releasing `reg->mutex`,
- * deliberately: kqvm_scheduler_wake (called last, only when a waiter
+ * How the waiter's wait ended is posted to it AFTER releasing `reg->mutex`,
+ * deliberately: kqvm_actor_end_wait (called last, only when a waiter
  * exists) itself acquires the scheduler's own mutex, and this function
  * must never hold two locks at once (no fixed order between reg->mutex
  * and a kqvm_scheduler_t's own mutex exists anywhere else in the
- * codebase, so avoiding the nesting entirely is simpler than inventing
- * one just for this). This is still race-free: the waiter is
- * `sched_blocked` (nothing else touches its CPU) until kqvm_scheduler_wake
- * itself acquires the scheduler mutex right after these writes, and that
- * acquire/release pair is what makes them visible to whichever worker
- * dequeues it next -- ordinary mutex happens-before, nothing more exotic.
+ * codebase). This thread writes nothing in the waiter's CPU: the worker
+ * that takes the waiter for its resume does (kqvm_actor_t.wait_outcome).
  */
 /* Snapshots+clears the registry's own broadcast-wake list, then wakes
  * each entry on whichever scheduler actually dispatches it -- called by
@@ -1366,29 +1362,19 @@ static void kqvm_actor_registry_complete_reply(kqvm_actor_registry_t* reg, uint6
             pal_cond_broadcast(reg->reply_cond);
             kqvm_actor_registry_wake_peek_waiters(reg);
 
-            if (faulted) {
-                waiter->cpu.pending_wait_faulted = 1;
-                waiter->cpu.pending_wait_failure = value;
-            } else if (is_native) {
-                waiter->cpu.pending_wait_native_value = value;
-                waiter->cpu.os_error_kind = os_error_kind;
-                waiter->cpu.os_error_code = os_error_code;
-            } else {
-                waiter->cpu.r[dest_reg] = value;
-            }
-            waiter->cpu.has_pending_wait = 0;
+            kqvm_wait_outcome_t outcome = {0};
+            outcome.kind = faulted ? KQVM_WAIT_FAILED : is_native ? KQVM_WAIT_NATIVE_REPLY : KQVM_WAIT_REPLY;
+            outcome.dest_reg = dest_reg;
+            outcome.value = value;
+            outcome.os_error_kind = os_error_kind;
+            outcome.os_error_code = os_error_code;
             /* Wake `waiter` on whichever scheduler actually dispatches
              * it -- its own named pool if ACTOR_SPAWN_POOL routed it to
              * one (vm/dev 15.6), else the registry's default. Waking it
              * on the WRONG scheduler would enqueue it onto a run-queue
              * none of its own workers ever service.
              */
-            {
-                struct kqvm_scheduler* dispatch = (waiter->pool != NULL) ? waiter->pool : reg->scheduler;
-                if (dispatch != NULL) {
-                    kqvm_scheduler_wake(dispatch, waiter);
-                }
-            }
+            kqvm_actor_end_wait((waiter->pool != NULL) ? waiter->pool : reg->scheduler, waiter, &outcome);
             return;
         }
         reg->pending_replies[i].resolved = 1;
@@ -1771,6 +1757,18 @@ void kqvm_actor_registry_add_peek_waiter(kqvm_actor_registry_t* reg, kqvm_actor_
     if (reg->peek_waiter_count < reg->peek_waiter_capacity || kqvm_actor_registry_grow_peek_waiters(reg)) {
         reg->peek_waiters[reg->peek_waiter_count++] = waiter;
     }
+    pal_mutex_unlock(reg->mutex);
+}
+
+void kqvm_actor_registry_remove_peek_waiter(kqvm_actor_registry_t* reg, const kqvm_actor_t* waiter) {
+    pal_mutex_lock(reg->mutex);
+    size_t kept = 0;
+    for (size_t i = 0; i < reg->peek_waiter_count; i++) {
+        if (reg->peek_waiters[i] != waiter) {
+            reg->peek_waiters[kept++] = reg->peek_waiters[i];
+        }
+    }
+    reg->peek_waiter_count = kept;
     pal_mutex_unlock(reg->mutex);
 }
 
@@ -2530,6 +2528,7 @@ static void kqvm_actor_proxy_free(kqvm_actor_proxy_t* p) {
     free(p->url);
     free(p->lost_detail);
     free(p->contract);
+    free(p->unreachable_class);
     free(p);
 }
 
@@ -2587,6 +2586,36 @@ int kqvm_actor_proxy_set_link(kqvm_actor_registry_t* reg, uint64_t id, uint64_t 
     }
     pal_mutex_unlock(reg->proxy_mutex);
     return p != NULL;
+}
+
+int kqvm_actor_proxy_set_unreachable_class(kqvm_actor_registry_t* reg, uint64_t id, const char* name) {
+    if (reg == NULL || reg->proxy_mutex == NULL || name == NULL || name[0] == '\0') {
+        return 0;
+    }
+    pal_mutex_lock(reg->proxy_mutex);
+    kqvm_actor_proxy_t* p = kqvm_actor_proxy_find_locked(reg, id);
+    int ok = p != NULL;
+    if (ok && p->unreachable_class == NULL) {
+        /* the first class given stays, whichever actor gives the next: the same outcome in any order */
+        p->unreachable_class = strdup(name);
+        ok = p->unreachable_class != NULL;
+    }
+    pal_mutex_unlock(reg->proxy_mutex);
+    return ok;
+}
+
+int kqvm_actor_proxy_unreachable_class(kqvm_actor_registry_t* reg, uint64_t id, char* name, size_t cap) {
+    if (reg == NULL || reg->proxy_mutex == NULL || (id & KQVM_ACTOR_REMOTE_BIT) == 0 || name == NULL || cap == 0) {
+        return 0;
+    }
+    pal_mutex_lock(reg->proxy_mutex);
+    kqvm_actor_proxy_t* p = kqvm_actor_proxy_find_locked(reg, id);
+    int has = p != NULL && p->unreachable_class != NULL;
+    if (has) {
+        snprintf(name, cap, "%s", p->unreachable_class);
+    }
+    pal_mutex_unlock(reg->proxy_mutex);
+    return has;
 }
 
 int kqvm_actor_proxy_lost_detail(kqvm_actor_registry_t* reg, uint64_t id, char* detail, size_t cap) {

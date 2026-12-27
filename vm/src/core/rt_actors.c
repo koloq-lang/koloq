@@ -1639,7 +1639,10 @@ int kqvm_actor_supervise_crash(kqvm_actor_registry_t* reg, kqvm_actor_t* actor) 
         kqvm_actor_gone(reg, actor, KQVM_GONE_FAILED);
         actor->cpu.status = KQVM_STATUS_RUNNING;
         KQVM_FLAG_STORE(&actor->cpu.interrupt_pending, 0);
+        kqvm_scheduler_t* dispatch = kqvm_actor_dispatch_scheduler(reg, actor);
+        if (dispatch != NULL) pal_mutex_lock(dispatch->mutex);   /* lang.actor.stop reads `stop_marked` */
         actor->stop_marked = 1;
+        if (dispatch != NULL) pal_mutex_unlock(dispatch->mutex);
         actor->stop_requested = 3;
         kqvm_actor_finish_stop(reg, actor);
         kqvm_actor_release_if_stopped(reg, actor);
