@@ -9,6 +9,13 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **An actor whose `all_responses` or `first_response` reached its time limit waits rightly
+  afterwards**: on a worker, such an actor could resume its next wait -- an awaited call, a
+  future -- before its reply, at the next reply any other actor received or as its own time
+  limit was delivered late, and go on with a wrong value. And after an ordinary awaited
+  call in the same actor, the limit raised `call timed out after 0 ms` in place of
+  `all_responses: timed out waiting for futures`, and left the next such await of the actor
+  in the state of the first. Each wake now ends the wait it was meant for, and no other.
 - **`shell.LineReader` draws an input of several lines, or wider than the terminal, where it
   is**: the cursor and the text were misplaced once the input had a second line or went past
   the right edge, and `Left` and `Right` counted a double-width character as one column.
