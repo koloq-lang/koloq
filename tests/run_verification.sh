@@ -26,6 +26,9 @@
 #   5c. playground         -- the playground's page in a headless Chrome: its examples print what
 #                             the native VM prints (playground/check.sh); N2 and N3, where Chrome
 #                             and emcc are
+#   5d. terminal           -- shell.LineReader's keys typed in a pseudo-terminal with expect
+#                             (tests/lang/modules/shell/run_tty.sh); N2 and N3, macOS and Linux,
+#                             where expect is
 #   6. ThreadSanitizer     -- the VM's cases, its language programs and the threaded
 #                             modules on bin/kqvm_tsan (macOS and Linux; N3 only)
 #   7. Modules off         -- the VM built with each module of kqvm_config.h off (N3 only)
@@ -86,7 +89,7 @@ cd "$REPO" || exit 1
 # The steps of the gate, by the names KQ_GATE_STEPS takes: `form` (the checks of form that
 # run_checks.sh runs at N2 and N3), then the numbered steps below. `--steps` prints them: the
 # parts of an N3 split over several machines (tests/n3_parts.sh) are checked against them.
-GATE_STEPS_ALL="form 1 2 3 3b 3c 3d 4 5 5b 5c 6 7"
+GATE_STEPS_ALL="form 1 2 3 3b 3c 3d 4 5 5b 5c 5d 6 7"
 if [ "${1:-}" = "--steps" ]; then
     echo "$GATE_STEPS_ALL"
     exit 0
@@ -571,6 +574,38 @@ else
     echo "                                 (expected: 0 that differ)"
 fi
 step_time "playground"
+
+echo "=== 5d. terminal (shell.LineReader's keys typed in a pseudo-terminal by expect) ==="
+# The sweeps give their programs no terminal: tests/lang/modules/shell/run_tty.sh runs a program
+# in one and types the keys. A case that fails fails the step, named by the script. N2 and N3
+# only (a few seconds); macOS and Linux. Without expect it says it is skipped. At N2 it counts
+# every change not pushed.
+tty_due() {
+    if [ "$LEVEL" = n2 ] && [ -n "${KQ_N2_FULL_LIST:-}" ] && [ -f "$KQ_N2_FULL_LIST" ]; then
+        local AREAS=" $(kq_change_areas <"$KQ_N2_FULL_LIST" | tr '\n' ' ') "
+        concerns c compiler std:shell std:term
+        return
+    fi
+    due c compiler std:shell std:term
+}
+if ! wanted 5d; then
+    elsewhere
+elif [ "$LEVEL" = n0 ] || [ "$LEVEL" = n1 ]; then
+    echo "   (level $LEVEL: skipped -- the terminal step runs at N2 and N3)"
+elif ! tty_due; then
+    skipped "neither the C VM, the compiler, std/shell, std/term nor the terminal cases changed"
+elif ! command -v expect >/dev/null 2>&1; then
+    echo "   tty: skipped: expect not installed"
+else
+    if tests/lang/modules/shell/run_tty.sh >"$WORK/tty.out" 2>&1; then
+        tail -3 "$WORK/tty.out" | cut -c1-300
+    else
+        grep -a -E "FAIL|run_tty" "$WORK/tty.out" | cut -c1-300 | tail -10
+        echo "   tty: FAILED -- the case above (tests/lang/modules/shell/run_tty.sh)"
+    fi
+    echo "                                 (expected: every case passed)"
+fi
+step_time "terminal"
 
 echo "=== 6. tsan (the VM's cases, vm/lang, the threaded modules and the DAP sessions) ==="
 # A data race fails the step, named with its case and the place TSan gives, and so does a case

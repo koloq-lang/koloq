@@ -536,9 +536,8 @@ sequenceDiagram
     W1->>W1: sched_blocked = 1, serves other actors
     W2->>B: runs MSG_WAIT(c)
     B->>R: resolve_reply(c, transfer)
-    R->>A: cpu.r[1] = transfer (still closed)
-    R->>R: kqvm_scheduler_wake(A): sched_resume_pending = 1
-    Note over A: a worker resumes A
+    R->>A: kqvm_actor_end_wait: wait_outcome = transfer (still closed),<br/>sched_resume_pending = 1
+    Note over A: a worker takes A and writes cpu.r[1]
     A->>A: kqvm_actor_resume_message: opens r[1],<br/>kqvm_vm_actor_deliver stores it in R[wait_slot],<br/>then kqvm_actor_drive
 ```
 
@@ -549,20 +548,22 @@ yield.
 Two details of ordering matter:
 
 - The waiter sets `pending_wait_*` and `has_pending_wait` **before**
-  `register_waiter`: from the registration on, another thread can write into its CPU.
-- `kqvm_actor_registry_complete_reply` removes the entry and releases `reg->mutex` **before**
-  writing into the waiter's CPU and waking it. This is safe: the waiter is
-  `sched_blocked`, and the scheduler's mutex, taken by `kqvm_scheduler_wake`, publishes these
-  writes to the worker that will resume it.
+  `register_waiter`: from the registration on, another thread can claim the wait.
+- A thread that ends a wait (a reply, a failure, a time limit) writes nothing in the waiter's
+  CPU. It posts the outcome with `kqvm_actor_end_wait` (`kqvm_actor_t.wait_outcome`, under the
+  scheduler's mutex), and the worker that takes the waiter writes it into the CPU. A parked actor
+  can be held meanwhile (`kqvm_scheduler_hold_waiting`: an image in progress, a reply copied
+  straight into its heap), its frames read by another thread. `complete_reply` removes the entry
+  and releases `reg->mutex` **before** posting, so that no thread holds both mutexes.
 
 If the wake-up arrives while the worker has not finished giving control back (`sched_running`
 still 1), the enqueue is refused but `sched_resume_pending` is set; the worker's end of
 turn sees this flag and enqueues the actor instead of parking it.
 
-**Where the reply is deposited.** `complete_reply` writes into the waiter's CPU according to the
-kind of wait; `kqvm_actor_resume_message` finishes the work on the actor's thread.
+**Where the reply is deposited.** The worker that takes the waiter writes its CPU according to the
+outcome posted; `kqvm_actor_resume_message` then finishes the work, on the same thread.
 
-| Wait | Deposited by the resolving thread | On resumption |
+| Wait | Written before the resumption | On resumption |
 |---|---|---|
 | `actor_call_wait`, `future_wait` | `cpu.r[KQVM_WAIT_REG]` (closed transfer) | open the transfer in `r[1]` (`kqvm_actor_open_reply_reg`), then store it in the slot `vm->wait_slot` of the suspended frame (`kqvm_actor_vm_hooks.deliver` = `kqvm_vm_actor_deliver`); `pc` is already after the instruction |
 | native (`all_responses`, `first_response`, blocking native) | `cpu.pending_wait_native_value` | the `calln` is run again, the native reads the value (15.14, 15.16) |
@@ -592,7 +593,7 @@ catchable:
 |---|---|
 | synchronous draining | none: it exists only in the C tests, without a scheduler |
 | wait in place | `kqvm_actor_registry_wait_reply_until`: at the deadline, the entry is removed under `reg->mutex` |
-| yield | after `register_waiter`, an internal timer (`kqvm_timer_manager_arm_internal_wait`) on **the call's correlation**; at the deadline, `kqvm_timer_deliver_timeout` claims the waiter with `kqvm_actor_registry_timeout_waiter`, sets `pending_wait_timed_out` and wakes the actor; `kqvm_actor_resume_message` raises the exception |
+| yield | after `register_waiter`, an internal timer (`kqvm_timer_manager_arm_internal_wait`) on **the call's correlation**; at the deadline, `kqvm_timer_deliver_timeout` claims the waiter with `kqvm_actor_registry_timeout_waiter` and posts the outcome (`pending_wait_timed_out` on resumption); `kqvm_actor_resume_message` raises the exception |
 
 The reply and the deadline compete for the same entry: the first removes it, the other
 finds nothing. A reply that arrives after the deadline therefore finds no entry:

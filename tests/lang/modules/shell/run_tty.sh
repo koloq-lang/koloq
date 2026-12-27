@@ -6,7 +6,7 @@
 # `expect`. The sweeps give their programs no terminal, so the keys of the editor (Ctrl-D,
 # Ctrl-R and what they share the line with) are checked here.
 #
-# Usage: tests/lang/modules/shell/run_tty.sh
+# Usage: tests/lang/modules/shell/run_tty.sh   (the gate runs it at N2 and N3: tests/run_verification.sh, step 5d)
 # Requires KOLOQ_STD_BIN and KOLOQ_STD_LIB (a built toolchain), and `expect` on PATH.
 #########################################################################################
 

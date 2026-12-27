@@ -214,6 +214,23 @@ struct kqvm_scheduler;
  */
 struct kqvm_timer_manager;
 
+/* How a parked actor's wait ended (kqvm_actor_t.wait_outcome, kqvm_actor_end_wait). */
+typedef enum {
+    KQVM_WAIT_NONE = 0,
+    KQVM_WAIT_REPLY,          /* `value` goes to the register `dest_reg` */
+    KQVM_WAIT_NATIVE_REPLY,   /* `value` and the OS error, for the native that waits */
+    KQVM_WAIT_FAILED,         /* `value`: the callee's exception (cpu.pending_wait_failure) */
+    KQVM_WAIT_TIMED_OUT
+} kqvm_wait_outcome_kind_t;
+
+typedef struct {
+    kqvm_wait_outcome_kind_t kind;
+    uint8_t dest_reg;
+    int32_t os_error_kind;
+    int32_t os_error_code;
+    kqvm_val_t value;
+} kqvm_wait_outcome_t;
+
 typedef struct kqvm_actor {
     uint64_t id;
     kqvm_type_id_t class_type_id;
@@ -340,6 +357,12 @@ typedef struct kqvm_actor {
      * so it reflects "what to do next", never "what just happened".
      */
     int sched_resume_pending;
+
+    /* How the wait of this parked actor ended, posted by the thread that ended it (a reply, a
+     * failure, a time limit: kqvm_actor_end_wait) under the dispatching scheduler's mutex, and
+     * written into its CPU by the worker that takes it for its resume. No other thread writes the
+     * CPU of an actor for a wait: its holder (kqvm_scheduler_hold_waiting) reads it meanwhile. */
+    kqvm_wait_outcome_t wait_outcome;
 
     /* A group restart (one-for-all, rest-for-one) that found this actor busy
      * -- running, queued or waiting at a `=>` -- and could not claim it: its
@@ -2286,6 +2309,11 @@ int kqvm_scheduler_start(kqvm_scheduler_t* sched, size_t worker_count);
  * must not see it twice.
  */
 void kqvm_scheduler_wake(kqvm_scheduler_t* sched, kqvm_actor_t* actor);
+
+/* Ends the wait of `actor` with `outcome`, from the thread that claimed the waiter: posted and the
+ * actor woken on `sched`, its CPU written by the worker that takes it. `sched` NULL (no worker
+ * dispatches it): written at once. */
+void kqvm_actor_end_wait(kqvm_scheduler_t* sched, kqvm_actor_t* actor, const kqvm_wait_outcome_t* outcome);
 
 /* Blocks the calling thread until every posted message has been fully
  * processed (`pending` reaches 0) AND no external work is pending --

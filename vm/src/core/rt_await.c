@@ -346,8 +346,8 @@ int kqvm_native_await_all_worker(kqvm_cpu_t* cpu) {
         }
         kqvm_val_t value;
         int faulted;
-        /* the wait is noted before the waiter is registered: from then on, the thread that
-         * resolves it writes these fields, ordered after these writes by the registry's lock */
+        /* the wait is noted before the waiter is registered: from then on a thread may claim it
+         * (kqvm_actor_end_wait) */
         cpu->pending_wait_correlation_id = corr;
         cpu->pending_wait_opcode = KQVM_OP_CALLN;
         cpu->has_pending_wait = 1;
