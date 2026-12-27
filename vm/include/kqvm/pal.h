@@ -947,8 +947,6 @@ typedef struct pal_mutex pal_mutex_t;
 pal_mutex_t* pal_mutex_create(void);
 void         pal_mutex_destroy(pal_mutex_t* mutex);
 void         pal_mutex_lock(pal_mutex_t* mutex);
-/* 1 if the mutex was free and is now the caller's, 0 (without waiting) if it is held. */
-int          pal_mutex_trylock(pal_mutex_t* mutex);
 void         pal_mutex_unlock(pal_mutex_t* mutex);
 
 /* A condition variable, always used together with a pal_mutex_t the

@@ -129,6 +129,25 @@ package `app` 0.3.1, and `Holder` implementing the actor interface `Store`, whic
 `Cart`, it prints `app 0.3.1` then `shop.carts (group): app.Cart, app.Store`. The package
 is what the manifest says: the VM does not prove it.
 
+What the manifest declares, `koloq build` checks against the code before anything runs. A
+name `kind = "on-demand"` of a program without `[mesh]` names its `factory`, the function that
+makes the actor of a key: one the package exports, `fn (key : string) -> <the class>` (for
+`"actor-pool"`, `fn () -> <the class>`).
+
+```koloq no-check
+/# Makes the holder of a key. @param key The key. @returns The holder. #/
+export fn new_holder(key : string) -> Holder {
+    return spawn<Holder>()
+}
+```
+
+A factory the package does not have, does not export, or of another signature is refused
+with `KAM-E102`, the package, the name and the signature expected in the message:
+
+```text
+error[KAM-E102]: koloq.toml:13: [[bus.actor]] name = "shop.sessions": factory: new_holder is a function the package app does not export, expected export fn (string) -> app.Holder
+```
+
 ## 144.4 Limitations
 
 - Each actor is read in turn, under its own lock, while the others run: the figures are

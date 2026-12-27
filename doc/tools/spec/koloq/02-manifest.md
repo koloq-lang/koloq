@@ -797,9 +797,13 @@ they mean, and the VS Code extension reads the same file to complete and documen
      `member-of-implemented` (the member the key `key` names, or else the table's `<member>`,
      is a message of an interface the descriptor's class implements: `[[message]] name =
      "cart_api.CartApi.ad": cart_api.CartApi.ad is not a message of an interface cart.Cart
-     implements`); `member-of-dependency` (of an interface a dependency exports); `function-of-package` (the function `key` names is the package's, of the
-     `signature` given, `<class>` standing for the table's `class`: `[[bus.actor]] name =
-     "pool": factory: make is fn (string) -> app.Pool, not fn () -> app.Pool`);
+     implements`); `member-of-dependency` (of an interface a dependency exports); `function-of-package` (the function `key` names is one the package exports, of the
+     `signature` given, `<class>` standing for the table's `class`; the message names the
+     package and the signature expected: `[[bus.actor]] name = "pool": factory: make is not a
+     function of the package app, expected fn () -> app.Pool`; `… factory: make is a function
+     the package app does not export, expected export fn () -> app.Pool`, a function its
+     sources declare at their top level without `export`; `… factory: make of the package app
+     is fn (string) -> app.Pool, not fn () -> app.Pool`);
      `subset-of` (the array `key` holds only elements of the array `of`);
      `implemented-interface` (each element of the array `key` is an actor interface the
      package or a dependency exports, that the class the key `of` names implements, `../class`
