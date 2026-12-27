@@ -365,6 +365,8 @@ typedef struct kqvm_cpu {
      * copy, `crossing_refused` says why), KQVM_REFUSAL_UNREACHABLE or KQVM_REFUSAL_STALE (a proxy:
      * `crossing_refused` holds its identity). */
     uint8_t post_refusal;
+    /* The proxy of the last send refused as KQVM_REFUSAL_UNREACHABLE: the class its exception is of. */
+    uint64_t refused_proxy;
     /* The time limit of the `await` being sent, in ms (0: none): a call to another node carries it as
      * its delay (A.9 r. 19). Set by the send, read by kqvm_remote_post. */
     uint32_t post_delay_ms;
@@ -1200,6 +1202,12 @@ void kqvm_hash_module_init(void);
  */
 void kqvm_io_module_init(void);
 void kqvm_io_module_destroy(void);
+
+/* Flushes what the process has written and not yet sent: stdout, stderr and the files of
+ * `io.file` written to. For an end that does not run the C runtime's (pal_process_exit_now).
+ * Not `fflush(NULL)`: it takes the lock of every stream, stdin's included, and a thread
+ * waiting for input holds that lock until the input comes. */
+void kqvm_io_flush_outputs(void);
 
 /* Registers an externally-created, already-open FILE* (e.g. `fs`'s own
  * `fs_mkstemp`, fs_natives.c) into `io.file`'s SAME open-file handle

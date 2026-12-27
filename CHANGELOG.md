@@ -9,6 +9,45 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`net.link.remote_raising<I, E>`: the library that makes a reference chooses the class of an
+  unreachable actor.** A call through a reference it makes raises `E`, a class that derives from
+  `ActorUnreachableException`, where it raised `ActorUnreachableException`: no link to the node,
+  the link lost while the call waits, the actor not on the node. A `catch` of
+  `ActorUnreachableException` still takes it. The system sets its `message`, `target`, `detail`,
+  and a field `handled` of an enum type when it has one (`1` nothing handled, `2` it may have
+  been); the first class given for an identity stays. A send pays nothing for it.
+- **`os.exit` while a thread waits in a read of a pipe no longer reads the table of open files
+  unguarded**: when an actor waited in such a read, the flush of the program's files went on
+  without the lock, and a file opened or closed at that moment could make it flush a stream
+  already closed. The flush now takes a lock of its own, never held across a read.
+- **`lang.actor.stop` no longer risks skipping `onStop`**: when the actor's worker took the
+  stop request while the caller was still recording it, the interruption meant for the
+  stopped message could fall on `onStop` itself, which then did not run to its end.
+- **`net.websocket`: a `receive(timeout_ms)` that runs out in the middle of a message no longer
+  loses it**: the start of the message was dropped and the connection closed, which cut a client
+  waiting in short slices over a slow link. What had arrived is now kept, the connection stays
+  open (`is_open()` is `true`) and the next `receive` returns the message whole. A program that
+  counted on the closing to drop a peer stopped in the middle of a message calls `close()`
+  itself. `WebSocket` has new private fields, added after the others: its frozen layout grows.
+- **A call to an actor of another node finds its method when the two programs do not number
+  their types alike**: the fingerprint by which a call names its method's signature hashed the
+  names the registry gives the types of its parameters and of its result, and a type without a
+  name of its own -- an array, a pointer, a tuple, a variant -- is named there by its rank in
+  its binary (`array#2`). Two programs compiled apart that met their arrays in another order
+  did not agree, and a call that takes or returns an `array<string>` ended in
+  `UnknownMessageException` (`the actor's node knows no such method`); between two runs of one
+  program, or by chance, the ranks were the same. The fingerprint now names such a type by what
+  it is made of (`array<string>`, `tuple<string,bool>`, the specification 14.2 rule 4), the
+  same in every program. **The fingerprint of a method whose signature has such a type, or an
+  alias of a primitive, is no longer the one earlier builds computed**: a node of this build
+  and a node of an earlier one do not find each other's such methods (they did only when
+  their ranks agreed); the fingerprints of the other methods and the frames' layout are
+  unchanged.
+- **`os.exit` ends the process even while a thread waits for input**: called from an actor while
+  `main` waited in `io.read_line` (or from `main` while an actor did, or read a pipe), the
+  process stayed until the input came, and took the line typed next as an answer. The exit now
+  flushes only what was written: standard output, error output and the files written to. A
+  program's test case can hold its standard input open (`stdin_open = true` in `cases.toml`).
 - **`shell.LineReader` takes Ctrl-D and Ctrl-R at a terminal**: both were inserted in the line
   as characters, so a prompt could not be left with Ctrl-D. Ctrl-D on an empty input now ends it
   as the end of a redirected input does (`read_line` raises `ExitRequestedException`, and
@@ -62,6 +101,16 @@ What the next published build brings, gathered here until it is cut.
   Status, …) { total.ok += 1 }` changed nothing for its caller, without a word. The message says
   what to write: return the struct and let the caller assign it, or make the type a class (spec
   7.2 rule 7). A tuple parameter is checked the same way.
+- **`koloq build` refuses a factory the package does not export**: the `factory` of an anchored
+  "on-demand" or "actor-pool" name (and a `prepare`) must be a function the package exports, of
+  the signature the schema gives; one its sources declare without `export` was told "not a
+  function of the package", and is now refused as such, with `KAM-E102`. Each message of a
+  factory names the package and says the signature expected: `factory: make is not a function
+  of the package app, expected fn (string) -> app.Holder`, `… make is a function the package app
+  does not export, expected export fn (string) -> app.Holder`, `… make of the package app is
+  fn () -> app.Holder, not fn (string) -> app.Holder` (spec `koloq` 2.19 rule 8).
+  `koloq add bus-actor` refuses it the same way, and no longer writes a second function of
+  its name.
 - **`koloq add bus-actor <Class> --name <name> --kind <kind>` publishes an actor class on the
   bus without an editor**: it writes the `[[bus.actor]]` element in `koloq.toml` and, for an
   anchored "on-demand" or "actor-pool", a factory of the right signature in the file of the

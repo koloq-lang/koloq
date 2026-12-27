@@ -5329,9 +5329,9 @@ A name `kqc --bus-actor NAME:KIND:CLASS` gives for the program's `bus_data` reco
 which kqc cannot write: a value of another form, a name or a kind that holds a separator of
 what the VM gives (tab, line feed, comma, NUL), a name given twice, a class the program and
 its libraries do not have, a class that is no actor, or an actor interface given for a
-class. `koloq build` passes the `[[bus.actor]]` elements of the manifest so, after checking
-them: the error comes from a `kqc` run by hand, or from a manifest whose class changed since.
-Nothing is linked.
+class. A class of the program counts whether it is exported or not. `koloq build` passes the
+`[[bus.actor]]` elements of the manifest so, before the configuration schemas read the code:
+a class the program does not have is refused here, before its `KAM-E102`. Nothing is linked.
 
 **Messages**
 - `--bus-actor VALUE: expected NAME:KIND:CLASS`
