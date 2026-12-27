@@ -1195,6 +1195,7 @@ static void dl_free_desc_arrays(kqvm_type_desc_t* d) {
     if (d->fields) pal_free(d->fields);
     if (d->methods) pal_free(d->methods);
     if (d->variant_arms) pal_free(d->variant_arms);
+    if (d->enum_members) pal_free(d->enum_members);
     memset(d, 0, sizeof(*d));
 }
 
@@ -1208,6 +1209,8 @@ static int dl_copy_desc(const kqvm_dynlib_registry_t* reg, const kqvm_dynlib_t* 
      * read (kqvm_vm_call_gives_stream) -- a plain future here, a method of the library's class
      * started when its stream was opened */
     dst->is_stream = src->is_stream;
+    /* a `#flags` enum stays one: RTTI reports its own kind, FLAGS_ENUM */
+    dst->is_flags = src->is_flags;
     dst->exclusive = src->exclusive;
     {
         const char* own = dl_lib_string(lib, src->name_idx);
@@ -1252,9 +1255,23 @@ static int dl_copy_desc(const kqvm_dynlib_registry_t* reg, const kqvm_dynlib_t* 
         for (uint32_t k = 0; k < src->variant_arm_count; k++) {
             dst->variant_arms[k] = src->variant_arms[k];
             dst->variant_arms[k].type_id = dl_map_type(lib, src->variant_arms[k].type_id);
-            dst->variant_arms[k].boxed_pointer = 0;   /* the library's ids: resolved in the program's table */
+            /* the library's ids: resolved in the program's table */
+            dst->variant_arms[k].boxed_pointer = 0;
+            dst->variant_arms[k].boxed_type = 0;
+            dst->variant_arms[k].boxed_size = 0;
         }
         dst->variant_arm_count = src->variant_arm_count;
+    }
+    /* an enum's members: what `serialize` writes and reads a value of it by, and folds into
+     * its schema */
+    if (src->enum_member_count > 0) {
+        dst->enum_members = (kqvm_enum_member_t*)pal_alloc(sizeof(kqvm_enum_member_t) * src->enum_member_count);
+        if (dst->enum_members == NULL) return 0;
+        for (uint32_t k = 0; k < src->enum_member_count; k++) {
+            dst->enum_members[k].value = src->enum_members[k].value;
+            dst->enum_members[k].name_idx = dl_map_name(reg, lib, src->enum_members[k].name_idx);
+        }
+        dst->enum_member_count = src->enum_member_count;
     }
     return 1;
 }
