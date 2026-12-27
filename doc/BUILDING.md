@@ -71,6 +71,9 @@ as the release builds do, so the VM reads the system's trust store (`/etc/ssl/ce
 libraries' `-isystem /usr/include` comes first, so name the headers and the archives:
 `KQVM_OPENSSL_CFLAGS="-I<deps>/include" KQVM_OPENSSL_LDFLAGS="<deps>/lib/libssl.a <deps>/lib/libcrypto.a -ldl -pthread"`.
 
+When `KQVM_OPENSSL_PREFIX` holds `libssl.a` and `libcrypto.a`, the VM binaries depend on them:
+after `deps_openssl.sh` rebuilds the archives, `make` relinks `bin/kqvm` by itself, with no `make clean`.
+
 `pkg-config` is not strictly required — the Makefile falls back to `brew
 --prefix`, which answers correctly on both Intel and Apple Silicon Macs — but
 installing it lets the build *ask* where the libraries are instead of guessing,
