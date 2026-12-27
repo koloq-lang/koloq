@@ -16,7 +16,10 @@ What the next published build brings, gathered here until it is cut.
   importer saw a parameter without a default. It now writes it as a list of `(key, value)`
   tuples (the metadata format gets no new code), and the call builds a new map of the
   parameter's type from it. Within one module the default already worked. **A library has to be
-  built again** for its map defaults to be used by its importers.
+  built again** for its map defaults to be used by its importers; built again, the API
+  fingerprint of each such function holds its default, so a binary built against the library
+  built by an earlier build is refused by it and is compiled again (no standard library
+  function has such a parameter).
 - **`lang.actor.stop` no longer risks skipping `onStop`**: when the actor's worker took the
   stop request while the caller was still recording it, the interruption meant for the
   stopped message could fall on `onStop` itself, which then did not run to its end.
