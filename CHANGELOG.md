@@ -9,6 +9,13 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`serialize` writes a `#flags` value that combines members**: `Access.READ | Access.EXEC`
+  was refused with `an enum value that is none of its members`. It is written as the names of
+  its members and read back, in streams and in images.
+- **The `serialize` stream's format is version 1** (`serialize.FORMAT_VERSION`), before 1.0.0.
+  A stream an earlier build wrote (version 2) is refused with `format version 2, not 1`: write
+  it again. Programs that exchange streams, nodes included, are updated together.
+
 - **A stream's method starts at the first read of its stream, as the spec says (11.15)**: kqc
   wrote no result type in the record of a method returning `stream<T>`, so the VM never knew
   that the call opened a stream and sent it at once. The method ran as soon as the stream was
