@@ -14,6 +14,9 @@ What the next published build brings, gathered here until it is cut.
   read`), and a call that gave one as an argument was refused on the actor's node. The node that
   reads the message now finds its own type by what the tuple is made of (`tuple<string,bool>`),
   as it is numbered differently in each program.
+- **`lang.actor.stop` no longer risks skipping `onStop`**: when the actor's worker took the
+  stop request while the caller was still recording it, the interruption meant for the
+  stopped message could fall on `onStop` itself, which then did not run to its end.
 - **`net.websocket`: a `receive(timeout_ms)` that runs out in the middle of a message no longer
   loses it**: the start of the message was dropped and the connection closed, which cut a client
   waiting in short slices over a slow link. What had arrived is now kept, the connection stays
