@@ -1086,13 +1086,7 @@ static void kqvm_vm_walk_frame(kqvm_vm_t* vm, const kqvm_vm_frame_t* f, uint32_t
         const kqvm_local_t* l = &f->fn->locals[i];
         if (!kqvm_vm_is_composite_tag(vm, l->type_id)) continue;
         declared[l->slot] = 1;
-        if (!(l->start <= pc_index && pc_index < l->end) && !(l->start == 0 && l->end == UINT32_MAX)) {
-            /* the result of the call just made starts to live at the next instruction: once its
-             * slot holds it, what it refers to is followed from here on -- walked as a dead
-             * composite's slots, an array or a map in a tuple an actor returned was freed or moved
-             * under it */
-            if (l->start != pc_index + 1u || l->slot >= frame_size || f->base[l->slot].tag != l->type_id) continue;
-        }
+        if (!(l->start <= pc_index && pc_index < l->end) && !(l->start == 0 && l->end == UINT32_MAX)) continue;
         uint32_t n = kqvm_vm_composite_slots(vm, l->type_id);
         if (!(((uint32_t)l->slot + n < n_slots) || ((uint32_t)l->slot >= upper && (uint32_t)l->slot + n < frame_size))) continue;
         covered[l->slot] = 1;
@@ -1245,7 +1239,11 @@ static int kqvm_vm_stack_walk(kqvm_cpu_t* cpu, kqvm_gc_stack_sink_t sink, void* 
         if (end != NULL && (above_end == NULL || end > above_end)) above_end = end;
     }
     if (vm->fn != NULL && vm->base != NULL) {
-        kqvm_vm_frame_t f = { vm->base, vm->fn, vm->pc };
+        /* the walk reads liveness at the instruction before `pc`, the one executing; between two
+         * instructions (COMPACT_IF_DUE) `pc` is the one about to run, whose locals are the live
+         * ones -- the one before it may be a call whose result no local holds yet, or, after a
+         * jump, any instruction of the function */
+        kqvm_vm_frame_t f = { vm->base, vm->fn, vm->between_instructions ? vm->pc + 1 : vm->pc };
         kqvm_vm_walk_frame(vm, &f, UINT32_MAX, UINT32_MAX, sink, ctx);
     }
     for (uint32_t k = 0; k < KQVM_REG_SLOTS; k++) {                     /* EXC and the parked exceptions */
@@ -2154,7 +2152,9 @@ kqvm_status_t kqvm_vm_run(kqvm_vm_t* vm, uint64_t max_steps) {
     if (cpu->compact_stress_due && cpu->nested_call_depth == 0 && !cpu->gc_suspended) {              \
         SYNC();                                                                                      \
         cpu->compact_stress_due = 0;                                                                 \
+        vm->between_instructions = 1;                                                                \
         kqvm_gc_compact(cpu, NULL, NULL);                                                             \
+        vm->between_instructions = 0;                                                                \
     }                                                                                                \
 } while (0)
 #else
