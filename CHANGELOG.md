@@ -9,6 +9,10 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A map that crosses a link can be used**: a `map<K,V>` returned by a call to an actor of
+  another node, or held as a value of such a map, ended the program at its first use with
+  `KQVM-E304`. The VM now tags the map it reads from the link as it tags
+  a program's own.
 - **A call to an actor of another node finds its method when the two programs do not number
   their types alike**: the fingerprint by which a call names its method's signature hashed the
   names the registry gives the types of its parameters and of its result, and a type without a

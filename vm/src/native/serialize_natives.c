@@ -3954,6 +3954,11 @@ static kqvm_val_t dec_map_value(kqvm_decoder_t* dec, uint64_t cell, int keep, kq
         v = kqvm_val_decode(local, kqvm_mem_ptr(dec->cpu->mem, cell));
     } else {
         v = kqvm_val_address(local, kqvm_sz_load_ref(dec->cpu, cell));
+        /* A map held as a value is tagged untyped, as the program holds its own: a register
+         * tagged with the pointer type of its header is not one the map's natives can read. */
+        if (v.as.u64 != 0 && kqvm_sz_is_map(dec->cpu, local)) {
+            v.tag = KQVM_TYPE_OBJREF;
+        }
     }
     return v;
 }
