@@ -521,7 +521,7 @@ else
             make_kept asan -j8 -C vm bin/kqvm_asan || echo "  (bin/kqvm_asan build: FAILED)"
         fi
         tests/vm/cases/leaks/run.sh "$WORK/leaks" | cut -c1-300
-        echo "                                 (expected: 0 leak(s), and no case named before it)"
+        echo "                                 (expected: 0 leak(s), 0 run(s) with no report, and no case named before it)"
     fi
 fi
 step_time "leaks"

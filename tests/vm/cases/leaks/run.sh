@@ -8,7 +8,7 @@
 # is named, with the functions that allocated what leaked. A process with no report (it
 # did not end, or leaks could not read it) fails too. The counts end the output:
 #
-#   leaks: 147 runs of 126 cases, 0 exceptions used, 0 leaks
+#   leaks: 147 runs of 126 cases, 0 exception(s) used, 0 leak(s), 0 run(s) with no report
 #
 # A case's own `timeout` is raised to the step's (--min-timeout): it bounds the program's run,
 # and here would also count the time of the checker, which a slow or loaded machine takes past
@@ -87,7 +87,7 @@ awk -v allowed="$here/allowed.txt" -v cases="$cases" '
         runs++
         if (!summary) {
             printf "leaks: FAILED: %s: no leaks report (the process did not end, or leaks could not read it): %s\n", c, argv
-            bad++
+            bad++; missing++
         } else if (count > 0) {
             refused = ""
             for (fn in fns) {
@@ -114,7 +114,7 @@ awk -v allowed="$here/allowed.txt" -v cases="$cases" '
         finish()
         n = 0
         for (k in ok) if (!(k in used)) { printf "leaks: an exception that accepted nothing (remove it): %s\n", text[k] } else n++
-        printf "leaks: %d runs of %d cases, %d exception(s) used, %d leak(s)\n", runs, cases, n, leaked + 0
+        printf "leaks: %d runs of %d cases, %d exception(s) used, %d leak(s), %d run(s) with no report\n", runs, cases, n, leaked + 0, missing + 0
         exit bad > 0
     }
 ' "$reports"/run.*
