@@ -14,6 +14,10 @@ What the next published build brings, gathered here until it is cut.
   enum was reported as `ENUM` by `lang.rtti`, not `FLAGS_ENUM`, and `serialize` refused every
   value of an enum of the library (`an enum value that is none of its members`). Both are
   imported now. No rebuild needed.
+- **An exported generic `typealias` is part of a library's API**: it had no entry in the API
+  index, so changing it went unseen by the frozen references. The index now lists it (`generic
+  typealias 1`) with the fingerprint of its text, and a unit that uses it records it with the
+  APIs it was compiled against. Rebuild a library that exports one for its index to list it.
 - **An array of a fixed size crosses to an actor of another node**, as a parameter or a result,
   alone or inside another array, as between two actors of one program: the call ended in
   `ArrivalRefusedException` (`the call was refused on the actor's node`), and a method
