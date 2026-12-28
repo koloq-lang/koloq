@@ -14,6 +14,11 @@ What the next published build brings, gathered here until it is cut.
   enum was reported as `ENUM` by `lang.rtti`, not `FLAGS_ENUM`, and `serialize` refused every
   value of an enum of the library (`an enum value that is none of its members`). Both are
   imported now. No rebuild needed.
+- **The listing of a program that reads a stream assembles again**: kqc holds every stream
+  in a `future` alone (type 18), and `koloq-dis` lists it so, but `kqa` refused `stream_next`
+  on such a handle (`KQA-E222`). `stream_next` and `stream_next_within` now read a `future`
+  alone too, the value untyped, read with a modifier as the result of `future_wait`; a
+  `future<T>` is still refused.
 - **An exported generic `typealias` is part of a library's API**: it had no entry in the API
   index, so changing it went unseen by the frozen references. The index now lists it (`generic
   typealias 1`) with the fingerprint of its text, and a unit that uses it records it with the
