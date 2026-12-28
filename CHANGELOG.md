@@ -13,6 +13,11 @@ What the next published build brings, gathered here until it is cut.
   another node, or held as a value of such a map, ended the program at its first use with
   `KQVM-E304`. The VM now tags the map it reads from the link as it tags
   a program's own.
+- **A copy still out of heap after a compaction says `out of heap`**: a value copied whole
+  (`var kept = f()` of an `array<array<uint8>>` that fills half the heap) that found no room
+  after its compactions stopped with `KQVM-E304 fault at opcode 0xC6`. It now stops with
+  `KQVM-E302 out of heap ... retry with a larger --heap-size`, as on its first attempt. No
+  rebuild needed.
 - **A receive no longer stops the program out of heap on a fragmented heap**: `recv`, `peek`
   and `recv_from` of a socket, and the receives of TLS, stopped with `KQVM-E302` when no free
   block held the bytes received, however much of the heap was free (102 KiB of 1 MiB live, the
