@@ -511,20 +511,12 @@ static int kqvm_tls_read_bytes(kqvm_cpu_t* cpu, size_t sp_delta, size_t* out_del
 
 /* Allocates `data` as a fresh array<uint8,0>. Returns the VALUE rather than
  * writing it, so the blocking work function below (which must RETURN its
- * reply) can use it too. */
+ * reply) can use it too. `data` is a C buffer: the heap may be compacted for
+ * the array, as for a socket's receive (kqvm_net_make_bytes). */
 static kqvm_val_t kqvm_tls_make_bytes(kqvm_cpu_t* cpu, const uint8_t* data, uint32_t len) {
-    kqvm_type_id_t byte_array_type;
-    if (!kqvm_find_dynamic_array_type(cpu->rtti, KQVM_TYPE_UINT8, &byte_array_type)) {
-        return kqvm_val_address(KQVM_TYPE_ADDRESS, 0);
-    }
     kqvm_val_t result;
-    if (!kqvm_array_create(cpu, byte_array_type, len, len, 1, &result)) {
+    if (!kqvm_native_new_byte_array(cpu, data, len, &result)) {
         return kqvm_val_address(KQVM_TYPE_ADDRESS, 0);
-    }
-    if (len > 0) {
-        kqvm_array_view_t view;
-        kqvm_array_load(cpu, result.as.u64, &view);
-        memcpy(kqvm_mem_ptr(cpu->mem, view.elements_off), data, len);
     }
     return result;
 }
