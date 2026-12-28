@@ -9,6 +9,11 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **The enums of a `.kqd` keep what they are once it is loaded**: the VM imported a type the
+  program does not name itself without its `#flags` mark nor its members. Such a `#flags`
+  enum was reported as `ENUM` by `lang.rtti`, not `FLAGS_ENUM`, and `serialize` refused every
+  value of an enum of the library (`an enum value that is none of its members`). Both are
+  imported now. No rebuild needed.
 - **`serialize` writes a `#flags` value that combines members**: `Access.READ | Access.EXEC`
   was refused with `an enum value that is none of its members`. It is written as the names of
   its members and read back, in streams and in images.
