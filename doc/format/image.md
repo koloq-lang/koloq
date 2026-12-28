@@ -78,7 +78,8 @@ too: the size, in the bundle, of the records of `latest` that `old` has not.
 
 ## 4. Values
 
-A value is written by its shape, as in the stream (`serialize.md` sections 3 and 4), except
+A value is written by its shape, as in the stream (`serialize.md` sections 3 and 4; a `#flags`
+value as there), except
 the shape of a type, which writes the type's canonical name (`str`) instead of an index, and
 a reference:
 

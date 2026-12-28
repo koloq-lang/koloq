@@ -617,14 +617,22 @@ int pal_term_is_utf8(void);
 
 /* Raw mode on stdin: no line buffering, no echo, no signal keys; keystrokes
  * arrive as bytes, cursor and function keys as ANSI escape sequences (on
- * Windows that takes ENABLE_VIRTUAL_TERMINAL_INPUT). Returns the previous
+ * Windows that takes ENABLE_VIRTUAL_TERMINAL_INPUT). On POSIX the CR-to-NL
+ * translation stays as it was, so that input left unread is whole lines for
+ * the next reader in cooked mode. Returns the previous
  * state to hand back to pal_term_raw_exit, or NULL when stdin is not a
  * terminal or the mode cannot be changed. */
 typedef struct pal_term_mode pal_term_mode_t;
 pal_term_mode_t* pal_term_raw_enter(void);
 
-/* Restores the state `saved` recorded and releases it. 1 on success. */
-int pal_term_raw_exit(pal_term_mode_t* saved);
+/* Restores the state `saved` recorded and releases it. 1 on success. Input not
+ * read yet stays for the next read, unless `discard` is set; entering raw mode
+ * never discards it. */
+int pal_term_raw_exit(pal_term_mode_t* saved, int discard);
+
+/* The smallest `cap` pal_term_read takes, so what reading one key asks for: one
+ * byte, and on Windows one character with room for a surrogate pair. */
+size_t pal_term_read_min(void);
 
 /* Reads what stdin has, at most `cap` bytes, waiting at most `timeout_ms`
  * (negative: no limit). Returns the byte count, 0 on timeout, -1 at end of
@@ -947,8 +955,6 @@ typedef struct pal_mutex pal_mutex_t;
 pal_mutex_t* pal_mutex_create(void);
 void         pal_mutex_destroy(pal_mutex_t* mutex);
 void         pal_mutex_lock(pal_mutex_t* mutex);
-/* 1 if the mutex was free and is now the caller's, 0 (without waiting) if it is held. */
-int          pal_mutex_trylock(pal_mutex_t* mutex);
 void         pal_mutex_unlock(pal_mutex_t* mutex);
 
 /* A condition variable, always used together with a pal_mutex_t the

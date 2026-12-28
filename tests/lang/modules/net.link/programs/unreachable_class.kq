@@ -1,0 +1,239 @@
+/*
+The class a library chooses for an actor that cannot be reached: node-a holds references that
+`net.link.remote_raising` made, and a call through one whose actor cannot be reached raises that
+class, which a `catch` of ActorUnreachableException takes too. The three ways a call meets no
+actor: node-b answers that no actor is bound to the identity (nothing was handled), the link falls
+while the call waits (it may have been handled), no link to node-b at all (nothing left). The
+system fills the class's `handled`, an enum, and its message, target and detail. The class is
+kept with the reference to an identity, which every holder shares: the first one given stays, and
+a reference `remote` makes to the same identity raises it too.
+*/
+
+program unreachable_class
+
+import io
+import os
+import fs
+import fs.temp
+import sys
+import time
+import process
+import net
+import net.socket
+import net.link
+
+const COUNTER : string = "cnx://test/shop/counter/1"
+const NOBODY : string = "cnx://test/shop/nobody/1"
+
+actor interface CounterApi {
+    fn add(n : int64) -> int64
+    fn end_process() -> int64
+}
+
+/# Whether a call may have been handled, as a library says it. #/
+enum Handled {
+    /# Nothing was handled. #/
+    NO = 1,
+    /# It is not known. #/
+    MAYBE = 2,
+    /# It was handled. #/
+    YES = 3
+}
+
+/# The class a library documents for an actor it cannot reach. #/
+export required class MeshUnreachableException extends ActorUnreachableException {
+    /# Whether the call may have been handled. #/
+    var handled : enum Handled
+
+    fn init(message : string, target : string, detail : string, handled : enum Handled) {
+        super.init(message, target, detail)
+        self.handled = handled
+    }
+}
+
+/# Another library's class: given second for the same identity, it is ignored. #/
+export required class OtherUnreachableException extends ActorUnreachableException {
+    fn init(message : string, target : string, detail : string) {
+        super.init(message, target, detail)
+    }
+}
+
+actor class Counter extends Actor implements CounterApi {
+    var total : int64 = 0
+
+    fn add(n : int64) var -> int64 {
+        self.total = self.total + n
+        return self.total
+    }
+
+    // Ends its node's process before it answers.
+    fn end_process() -> int64 {
+        os.exit(0)
+        return 0
+    }
+}
+
+// What a link's `lost` said, kept until it is asked.
+actor class Watcher extends Actor {
+    var said : string = ""
+
+    fn watch(l : net.link.Link) var {
+        subscribe l.lost
+    }
+
+    fn on_lost(reason : string) handles net.link.Link.lost var {
+        self.said = reason
+    }
+
+    fn said_so_far() -> string {
+        return self.said
+    }
+}
+
+fn local_socket() -> net.socket.Socket {
+    return net.socket.Socket.create(net.socket.AddressFamily.LOCAL, net.socket.SocketType.STREAM)
+}
+
+fn start(args : array<string, 0>, path : string) -> process.Child {
+    var cmd : process.Command = process.Command.create(os.get_env_or("KOLOQ_CHECK_VM", "kqvm"))
+    _ = cmd.arg("--host")
+    _ = cmd.arg("--node")
+    _ = cmd.arg("node-b")
+    _ = cmd.arg(args[0])
+    _ = cmd.arg("peer")
+    _ = cmd.arg(path)
+    return cmd.start()
+}
+
+// node-b started, and its link once it said it is ready.
+fn link_to(server : net.socket.Socket) -> net.link.Link {
+    var control : net.socket.Socket = server.accept()
+    var data : net.socket.Socket = server.accept()
+    val l : net.link.Link = net.link.adopt_local("node-b", control.raw(), data.raw())
+    var ready : net.socket.Socket = server.accept()   // the peer bound its counter
+    ready.close()
+    return l
+}
+
+// Waits until the watcher heard the link is lost.
+fn wait_lost(w : Watcher) -> string {
+    var lost : string = await w.said_so_far()
+    while lost == "" {
+        time.sleep(time.Duration.from_millis(10))
+        lost = await w.said_so_far()
+    }
+    return lost
+}
+
+fn handled_text(h : enum Handled) -> string {
+    if h == Handled.NO {
+        return "NO"
+    }
+    if h == Handled.MAYBE {
+        return "MAYBE"
+    }
+    if h == Handled.YES {
+        return "YES"
+    }
+    return "unset"
+}
+
+// One call through `c`: which class it raised, and what the system filled.
+fn call(what : string, c : CounterApi) {
+    try {
+        val n : int64 = await c.add(1) within 5000
+        io.println("node-a: {what}: answered {n}")
+    } catch (e : MeshUnreachableException) {
+        io.println("node-a: {what}: MeshUnreachableException, handled {handled_text(e.handled)}, " +
+            "target given {e.target != ""}: {e.message}")
+    } catch (e : OtherUnreachableException) {
+        io.println("node-a: {what}: OtherUnreachableException")
+    } catch (e : ActorUnreachableException) {
+        io.println("node-a: {what}: ActorUnreachableException")
+    }
+}
+
+// The same call, caught by the base class alone.
+fn call_base(what : string, c : CounterApi) {
+    try {
+        val n : int64 = await c.add(1) within 5000
+        io.println("node-a: {what}: answered {n}")
+    } catch (e : ActorUnreachableException) {
+        io.println("node-a: {what}: caught as ActorUnreachableException: {e.message}")
+    }
+}
+
+fn main() -> int32 {
+    var args : array<string, 0> = os.args()
+    if args.len() > 2 and args[1] == "peer" {
+        return peer(args[2])
+    }
+    var path : string = fs.temp.temp_dir() + "/kq_unreachable_{sys.process_id()}.sock"
+    if fs.exists(path) {
+        fs.remove(path)
+    }
+    var server : net.socket.Socket = local_socket()
+    server.bind_path(path)
+    server.listen(4)
+
+    var b : process.Child = start(args, path)
+    val l : net.link.Link = link_to(server)
+    val w : Watcher = spawn<Watcher>()
+    await w.watch(l)
+
+    val counter : CounterApi = net.link.remote_raising<CounterApi, MeshUnreachableException>(l, COUNTER, 1)
+    // the same identity: the first class given stays
+    val again : CounterApi = net.link.remote_raising<CounterApi, OtherUnreachableException>(l, COUNTER, 1)
+    val plain : CounterApi = net.link.remote<CounterApi>(l, COUNTER, 1)
+    val nobody : CounterApi = net.link.remote_raising<CounterApi, MeshUnreachableException>(l, NOBODY, 1)
+    val nobody_root : CounterApi = net.link.remote<CounterApi>(l, "cnx://test/shop/nobody/2", 1)
+
+    call("the counter", counter)
+    // node-b has no actor bound to the identity: nothing was handled
+    call("an identity bound to nothing", nobody)
+    call_base("an identity bound to nothing, by the base class", nobody)
+    call("an identity bound to nothing, by remote", nobody_root)
+
+    // the call in flight when node-b's process ends: it may have been handled
+    try {
+        val n : int64 = await counter.end_process() within 5000
+        io.println("node-a: the ended node answered {n}")
+    } catch (e : MeshUnreachableException) {
+        io.println("node-a: the call in flight: MeshUnreachableException, handled {handled_text(e.handled)}, " +
+            "detail given {e.detail != ""}: {e.message}")
+    }
+    io.println("node-a: the link is lost: {wait_lost(w) != ""}")
+    io.println("node-b ended: {b.wait().code()}")
+
+    // no link to node-b: nothing leaves
+    call("with no link", counter)
+    call("with no link, the class given second", again)
+    call("with no link, by remote", plain)
+    call_base("with no link, by the base class", counter)
+
+    server.close()
+    fs.remove(path)
+    return 0
+}
+
+// node-b: its counter bound, linked to node-a.
+fn peer(path : string) -> int32 {
+    var control : net.socket.Socket = local_socket()
+    control.connect_path(path)
+    var data : net.socket.Socket = local_socket()
+    data.connect_path(path)
+    try {
+        val l : net.link.Link = net.link.adopt_local("node-a", control.raw(), data.raw())
+        val w : Watcher = spawn<Watcher>()
+        await w.watch(l)
+        val counter : Counter = spawn<Counter>()
+        net.link.bind(counter, COUNTER, 1, 1)
+        var ready : net.socket.Socket = local_socket()
+        ready.connect_path(path)
+        ready.close()
+        return wait_lost(w) == "closed by the peer" ? 0 : 3
+    } catch (e : net.link.LinkException) {
+        io.println("{e.message}")
+        return 4
+    }
+}

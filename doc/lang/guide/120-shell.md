@@ -274,14 +274,31 @@ a familiar UNIX shell editing experience.
 | Key Binding | Action |
 |---|---|
 | `Left` / `Right` | Move cursor backward / forward by one character |
-| `Home` / `End` | Jump to beginning / end of the line |
+| `Home` / `Ctrl-A` | Jump to the beginning of the line |
+| `End` / `Ctrl-E` | Jump to the end of the line |
 | `Up` / `Down` | Browse previous / next command history |
 | `Backspace` | Delete the character before the cursor |
+| `Ctrl-K` | Erase from the cursor to the end of the line |
+| `Ctrl-U` | Erase from the beginning of the line to the cursor |
+| `Ctrl-W` | Erase the word before the cursor (words are separated by blanks) |
 | `Ctrl-D` | On an empty input, end it; else delete the character under the cursor |
 | `Ctrl-R` | Search the command history backwards (below) |
 | `Tab` | Trigger auto-completion (a plain list of the proposals) |
 | `Enter` | Submit command line for execution |
 | `Ctrl-C` | Print `^C`, cancel the current input line and call `Shell.on_interrupt` |
+
+In an input of several lines, "the line" is the one the cursor is on. What `Ctrl-K`,
+`Ctrl-U` and `Ctrl-W` erase is not kept: there is no `Ctrl-Y`. Any other `Ctrl` or `Alt`
+key does nothing.
+
+The editor draws the input again as it changes, over as many rows as it takes: a line wider
+than the terminal goes on the next row, and `Left` and `Backspace` cross rows and lines. An
+input taller than the terminal shows the rows around the cursor, without colors, and is
+written whole once submitted.
+
+What is typed or pasted ahead, while a command runs or in the same paste as an `Enter`, is
+not lost: each line is read in turn, by the next `read_line` or by whatever reads the
+standard input first.
 
 Without a terminal (input from a pipe or a file), the end of the input ends `run()` with
 the status of the last command. At a terminal, `Ctrl-D` on an empty input does the same:

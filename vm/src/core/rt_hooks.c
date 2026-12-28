@@ -386,7 +386,7 @@ void kqvm_actor_run_one_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor,
             return;
         }
         actor->cpu.status = KQVM_STATUS_RUNNING;      /* after an interrupted message: onStop runs on a clean stack */
-        kqvm_actor_clear_stop_interrupted(reg, actor);   /* after the request: under its lock */
+        (void)kqvm_actor_take_stop_interrupted(reg, actor);   /* after the request: under its lock */
         KQVM_FLAG_STORE(&actor->cpu.interrupt_pending, 0);   /* asked of a message that ended first */
         if (actor->stop_requested == 0) {
             actor->stop_requested = 1;
@@ -833,10 +833,9 @@ void kqvm_actor_resume_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor, 
     /* its wait is over, however it ended: the arguments it lent and the receiver did not copy are
      * taken back before anything of it runs again (kqvm_value_transfer_lend) */
     kqvm_cpu_settle_lent(cpu);
-    if (actor->stop_interrupted) {
+    if (kqvm_actor_take_stop_interrupted(reg, actor)) {
         /* lang.actor.stop woke it from its wait: the message goes no further, no handler runs;
          * the stop marker first in its mailbox does the rest */
-        actor->stop_interrupted = 0;
         KQVM_FLAG_STORE(&cpu->interrupt_pending, 0);
         cpu->pending_wait_faulted = 0;
         cpu->pending_wait_timed_out = 0;
@@ -851,8 +850,14 @@ void kqvm_actor_resume_message(kqvm_actor_registry_t* reg, kqvm_actor_t* actor, 
                 actor->await_results = NULL;
             }
             actor->await_active = 0;
-            actor->blocking_correlation_id = 0;
         }
+        /* a `_timeout` await of futures: its deadline and its place among those woken by any
+         * reply go too, or one of them would wake the actor again, with no message to resume */
+        if (actor->await_timer_armed) {
+            (void)kqvm_actor_registry_timeout_waiter(reg, actor->await_gate_correlation_id, actor, 0);
+            actor->await_timer_armed = 0;
+        }
+        kqvm_actor_registry_remove_peek_waiter(reg, actor);
         kqvm_actor_abandon_message(reg, actor);
         return;
     }
@@ -1120,16 +1125,12 @@ int kqvm_actor_wait_for_correlation(kqvm_cpu_t* cpu, uint64_t correlation_id, ui
     }
 
     /* Set BEFORE calling register_waiter, not after -- register_waiter
-     * makes this CPU visible to a concurrent resolver (kqvm_actor_
+     * makes this actor visible to a concurrent resolver (kqvm_actor_
      * registry_complete_reply, actor.c) the MOMENT it durably registers
-     * the waiter, on some OTHER thread that could start writing
-     * `cpu->r[dest]`/`cpu->has_pending_wait` immediately. Setting these
-     * fields first means that whenever such a write does happen, it's
-     * safely ordered after this thread's own writes (via reg->mutex's
-     * ordinary release/acquire pairing between register_waiter and
-     * whichever thread resolves it), never racing them -- the exact
-     * data race a TSan run of this mechanism caught before this
-     * ordering fix (vm/dev 15.9).
+     * the waiter, on some OTHER thread. That thread writes nothing here
+     * (kqvm_actor_end_wait posts how the wait ended, vm/dev 15.9), but
+     * the timer's reads `pending_wait_opcode` under reg->mutex
+     * (kqvm_actor_registry_timeout_waiter).
      */
     cpu->pending_wait_correlation_id = correlation_id;
     cpu->pending_wait_dest_reg = dest;
@@ -1160,7 +1161,7 @@ int kqvm_actor_wait_for_correlation(kqvm_cpu_t* cpu, uint64_t correlation_id, ui
         (void)kqvm_timer_manager_arm_internal_wait(cpu->actor_registry->timers, cpu->actor_id, correlation_id,
                                                   deadline_ns);
     }
-    kqvm_cpu_request_yield(cpu);
+    kqvm_cpu_request_yield(cpu, correlation_id);
     return 1;
 }
 

@@ -214,6 +214,23 @@ struct kqvm_scheduler;
  */
 struct kqvm_timer_manager;
 
+/* How a parked actor's wait ended (kqvm_actor_t.wait_outcome, kqvm_actor_end_wait). */
+typedef enum {
+    KQVM_WAIT_NONE = 0,
+    KQVM_WAIT_REPLY,          /* `value` goes to the register `dest_reg` */
+    KQVM_WAIT_NATIVE_REPLY,   /* `value` and the OS error, for the native that waits */
+    KQVM_WAIT_FAILED,         /* `value`: the callee's exception (cpu.pending_wait_failure) */
+    KQVM_WAIT_TIMED_OUT
+} kqvm_wait_outcome_kind_t;
+
+typedef struct {
+    kqvm_wait_outcome_kind_t kind;
+    uint8_t dest_reg;
+    int32_t os_error_kind;
+    int32_t os_error_code;
+    kqvm_val_t value;
+} kqvm_wait_outcome_t;
+
 typedef struct kqvm_actor {
     uint64_t id;
     kqvm_type_id_t class_type_id;
@@ -340,6 +357,23 @@ typedef struct kqvm_actor {
      * so it reflects "what to do next", never "what just happened".
      */
     int sched_resume_pending;
+
+    /* The wait a wake that names its wait (kqvm_scheduler_wake_wait) asked to end while the
+     * actor ran: 0 for none, else that wait's correlation (of several asked, the one the actor
+     * may still be in). Its worker compares it with `wait_wake_id` as it files the actor: the
+     * same wait, and the actor is queued for its resume in place of parked; another -- a wait
+     * that ended since --, and the wake is dropped. `sched_timeout_asked_id` is the same for
+     * the end of a wait by its deadline (kqvm_actor_end_wait_timed_out), which the worker then
+     * posts in `wait_outcome`. Under the dispatch scheduler's lock.
+     */
+    uint64_t sched_wake_asked_id;
+    uint64_t sched_timeout_asked_id;
+
+    /* How the wait of this parked actor ended, posted by the thread that ended it (a reply, a
+     * failure, a time limit: kqvm_actor_end_wait) under the dispatching scheduler's mutex, and
+     * written into its CPU by the worker that takes it for its resume. No other thread writes the
+     * CPU of an actor for a wait: its holder (kqvm_scheduler_hold_waiting) reads it meanwhile. */
+    kqvm_wait_outcome_t wait_outcome;
 
     /* A group restart (one-for-all, rest-for-one) that found this actor busy
      * -- running, queued or waiting at a `=>` -- and could not claim it: its
@@ -514,9 +548,14 @@ typedef struct kqvm_actor {
      * fault).
      */
     int await_active;
-    /* a blocking native's job running for this actor (kqvm_cpu_blocking_start): the correlation it
-     * resolves, which lang.actor.stop fails to wake the actor; 0 otherwise */
-    uint64_t blocking_correlation_id;
+    /* The correlation of the wait the actor last yielded on, by which lang.actor.stop ends it: the reply's, the
+     * blocking job's, or the deadline gate's of a `_timeout` await. Written by the actor's own
+     * thread as it yields (kqvm_cpu_request_yield), with no lock: any other thread reads it only
+     * once it has seen `sched_blocked` under the dispatch scheduler's lock, which the worker sets
+     * after it (kqvm_scheduler_park_locked). The other fields that describe a wait
+     * (`cpu.has_pending_wait`, `cpu.pending_wait_correlation_id`, `await_active`) are never read
+     * by another thread while the actor runs. */
+    uint64_t wait_wake_id;
     uint32_t await_native_id; /* sanity check: which native owns this state */
     /* awaitAll: a future of the batch failed. The batch still waits for every
      * future, then raises the FIRST failure in list order (`await_failure`,
@@ -858,6 +897,13 @@ typedef struct kqvm_actor_pending_reply {
     int filling;
 } kqvm_actor_pending_reply_t;
 
+/* One of those any reply wakes (kqvm_actor_registry_t.peek_waiters): the actor, and the
+ * correlation of the wait it yielded on -- the wake ends that wait and no other. */
+typedef struct kqvm_peek_waiter {
+    struct kqvm_actor* actor;
+    uint64_t wake_id;
+} kqvm_peek_waiter_t;
+
 /* A stream (`stream<T>`): the values an actor method gives with `yield` (SYIELD) to the reader
  * of the call's correlation, which takes them in order (SNEXT). At most `credits` wait here; past
  * them the producer waits for room, or the oldest is dropped (`drop_oldest`). Every wait of
@@ -907,6 +953,9 @@ typedef struct kqvm_actor_proxy {
     uint64_t dropped;                    /* calls without a reply that could not leave, counted */
     char* lost_detail;                   /* its node declared lost: the `detail` a watch of it is told
                                           * (malloc'd); NULL while it is not */
+    char* unreachable_class;             /* the class a call raises when the actor cannot be reached, by
+                                          * its mangled name (malloc'd): the first one a library gave
+                                          * (net.link.remote_raising); NULL, ActorUnreachableException */
     struct kqvm_actor_proxy* next;
 } kqvm_actor_proxy_t;
 
@@ -1048,7 +1097,7 @@ typedef struct kqvm_actor_registry {
      * just changed). Guarded by `mutex` above; expected to stay small
      * (a handful of actors mid-timeout-wait at once, not hundreds).
      */
-    struct kqvm_actor** peek_waiters;
+    struct kqvm_peek_waiter* peek_waiters;
     size_t peek_waiter_count;
     size_t peek_waiter_capacity;
 
@@ -1302,6 +1351,13 @@ void kqvm_actor_proxy_close(kqvm_actor_registry_t* reg, uint64_t id);
 /* The link to the node of the proxy `id`'s actor (link.h; 0: none): a call through it goes by it. 0
  * when `id` names no proxy. */
 int kqvm_actor_proxy_set_link(kqvm_actor_registry_t* reg, uint64_t id, uint64_t link);
+/* The class a call through the proxy `id` raises when its actor cannot be reached, by its mangled
+ * name: kept when the proxy has none yet, ignored when it has one (the first class given stays).
+ * 0 when `id` names no proxy or out of memory. */
+int kqvm_actor_proxy_set_unreachable_class(kqvm_actor_registry_t* reg, uint64_t id, const char* name);
+/* Whether the proxy `id` has a class of its own for an unreachable actor; then its mangled name
+ * copied into `name` (`cap` bytes). */
+int kqvm_actor_proxy_unreachable_class(kqvm_actor_registry_t* reg, uint64_t id, char* name, size_t cap);
 /* Whether the node of the proxy `id`'s actor was declared lost; then the `detail` of its `gone`
  * copied into `detail` (`cap` bytes) when it is not NULL. */
 int kqvm_actor_proxy_lost_detail(kqvm_actor_registry_t* reg, uint64_t id, char* detail, size_t cap);
@@ -1352,6 +1408,13 @@ void kqvm_actor_registry_discard_reply(kqvm_actor_registry_t* reg, uint64_t corr
  * kqvm_actor_registry_new_correlation_id first).
  */
 void kqvm_actor_registry_resolve_reply(kqvm_actor_registry_t* reg, uint64_t correlation_id, kqvm_val_t value);
+/* The blocking work still on a thread of its own or on the I/O reactor, in this process: +1
+ * before it is handed over, -1 once it has delivered its reply and touches nothing of the
+ * program any more. A lang.actor.stop abandons such work, which goes on by itself and later uses
+ * the registry, the schedulers and its actor's memory: while any is left, the end of the
+ * program frees none of them (main.c). */
+void kqvm_background_work_add(int delta);
+int kqvm_background_work_pending(void);
 /* The same, for a blocking native's work, with the cause its system call left: the waiting
  * CPU's os_error_kind and os_error_code get it with the value. */
 void kqvm_actor_registry_resolve_native_reply(kqvm_actor_registry_t* reg, uint64_t correlation_id, kqvm_val_t value,
@@ -1379,6 +1442,11 @@ void kqvm_actor_registry_abandon_reply(kqvm_actor_registry_t* reg, uint64_t corr
 void kqvm_actor_registry_fail_reply(kqvm_actor_registry_t* reg, uint64_t correlation_id);
 /* The callee stopped before it replied: the waiter raises ActorStoppedException. */
 void kqvm_actor_registry_fail_reply_stopped(kqvm_actor_registry_t* reg, uint64_t correlation_id);
+/* lang.actor.stop of `actor`, parked on `correlation_id`: the wait is taken from the registry and
+ * the actor woken, to abandon its message (kqvm_actor_resume_message). Nothing is written in its
+ * CPU. Nothing is done when it no longer waits on it (answered, or its time limit passed: whoever
+ * did that wakes it). The caller holds no scheduler lock. */
+void kqvm_actor_wake_stopped(kqvm_actor_registry_t* reg, struct kqvm_actor* actor, uint64_t correlation_id);
 /* The waiter of `correlation_id` waits in place on `cpu` (the root's blocking wait): the callee may
  * copy the reply straight into its heap (kqvm_actor_registry_begin_fill). */
 void kqvm_actor_registry_note_wait_cpu(kqvm_actor_registry_t* reg, uint64_t correlation_id, struct kqvm_cpu* cpu);
@@ -1405,10 +1473,11 @@ int kqvm_actor_terminate(kqvm_actor_registry_t* reg, kqvm_actor_t* actor);
  * dispatching scheduler's lock (kqvm_actor_terminate), so it is read under that
  * lock too. The caller holds no scheduler lock. */
 int kqvm_actor_is_alive(kqvm_actor_registry_t* reg, kqvm_actor_t* actor);
-/* Clears the flag `lang.actor.stop` sets on a busy actor, under the same
- * lock it was set (rt_admin.c, Actor.stop): the worker that saw the stop
- * interrupt clears it while the stopping thread may still be writing it. */
-void kqvm_actor_clear_stop_interrupted(kqvm_actor_registry_t* reg, kqvm_actor_t* actor);
+/* Reads and clears the flag `lang.actor.stop` sets on a busy actor (1 if it was
+ * set), under the same lock it was set (rt_admin.c, Actor.stop): the actor's
+ * worker does so while the stopping thread may still be writing it. The caller
+ * holds no scheduler lock. */
+int kqvm_actor_take_stop_interrupted(kqvm_actor_registry_t* reg, kqvm_actor_t* actor);
 /* Same, carrying the callee's exception: `failure.as.u64` is a
  * kqvm_value_transfer_t* (cpu.h), or 0. It lands in the entry's `value`, or in
  * a registered waiter's `pending_wait_failure`, for the requester to raise in
@@ -1540,9 +1609,13 @@ int kqvm_actor_registry_take_reply_any(kqvm_actor_registry_t* reg, uint64_t corr
  * non-consuming peek wait (the _timeout awaits). Idempotent
  * is NOT guaranteed (the caller is responsible for adding itself at most
  * once per yield, matching how it is actually used -- one add, then one
- * wake-and-clear consumes it).
+ * wake-and-clear consumes it). `wake_id` is the correlation it yields on (its deadline gate,
+ * the actor's `wait_wake_id`): the wake names it, and ends that wait only
+ * (kqvm_scheduler_wake_wait).
  */
-void kqvm_actor_registry_add_peek_waiter(kqvm_actor_registry_t* reg, struct kqvm_actor* waiter);
+void kqvm_actor_registry_add_peek_waiter(kqvm_actor_registry_t* reg, struct kqvm_actor* waiter, uint64_t wake_id);
+/* `waiter` out of that list: it no longer waits, and no later resolution is to wake it. */
+void kqvm_actor_registry_remove_peek_waiter(kqvm_actor_registry_t* reg, const struct kqvm_actor* waiter);
 
 /* For the _timeout awaits: called two ways against the SAME
  * `correlation_id` -- (1) an internal deadline-wake (vm/dev 15.15's
@@ -2263,6 +2336,32 @@ int kqvm_scheduler_start(kqvm_scheduler_t* sched, size_t worker_count);
  * must not see it twice.
  */
 void kqvm_scheduler_wake(kqvm_scheduler_t* sched, kqvm_actor_t* actor);
+
+/* Wakes `actor` from the wait of correlation `wake_id` (its `wait_wake_id`), and from that
+ * wait only, with no outcome: the wake of those any reply wakes
+ * (kqvm_actor_registry_wake_peek_waiters), which nothing claims first in the registry and which
+ * can come once that wait is over -- the actor may by then run on, or wait for something else.
+ * Parked on that wait, it is queued for its resume; running, the wake is noted
+ * (`sched_wake_asked_id`) and its worker decides as it files the actor; in any other case, or
+ * parked on another wait, nothing is done.
+ */
+void kqvm_scheduler_wake_wait(kqvm_scheduler_t* sched, kqvm_actor_t* actor, uint64_t wake_id);
+
+/* Ends the wait of `actor` with `outcome`, from the thread that claimed the waiter: posted and the
+ * actor woken on `sched`, its CPU written by the worker that takes it. `sched` NULL (no worker
+ * dispatches it): written at once. */
+void kqvm_actor_end_wait(kqvm_scheduler_t* sched, kqvm_actor_t* actor, const kqvm_wait_outcome_t* outcome);
+
+/* Ends by its deadline the wait of correlation `wake_id` (the actor's `wait_wake_id`), and that
+ * wait only: kqvm_actor_end_wait for a claim that does not say where the actor is. The actor of
+ * a `_timeout` await is also woken by the replies of any actor, so its deadline can find it
+ * running -- on the way to park on that wait, or past the await -- or queued for its resume.
+ * Parked on that wait, or queued for its resume from it, the outcome is posted; running, the
+ * end is noted (`sched_timeout_asked_id`) and its worker posts it as it files the actor on
+ * that wait, or drops it. The CPU is written by the worker that takes the actor, as for any
+ * end of a wait. `sched` NULL: written at once.
+ */
+void kqvm_actor_end_wait_timed_out(kqvm_scheduler_t* sched, kqvm_actor_t* actor, uint64_t wake_id);
 
 /* Blocks the calling thread until every posted message has been fully
  * processed (`pending` reaches 0) AND no external work is pending --

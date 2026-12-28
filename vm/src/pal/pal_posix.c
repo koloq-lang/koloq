@@ -2117,21 +2117,31 @@ pal_term_mode_t* pal_term_raw_enter(void) {
     }
     struct termios raw = saved->attr;
     cfmakeraw(&raw);
-    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) {
+    /* CR still reads as NL when the terminal did so. A tty translates a byte when it arrives:
+     * what follows Enter and is not read in raw mode stays for the next reader of stdin, and
+     * with a bare CR Linux never ends that line (macOS processes it again, Linux does not). */
+    raw.c_iflag |= saved->attr.c_iflag & ICRNL;
+    if (tcsetattr(STDIN_FILENO, TCSADRAIN, &raw) != 0) {
         free(saved);
         return NULL;
     }
     return saved;
 }
 
-int pal_term_raw_exit(pal_term_mode_t* saved) {
+int pal_term_raw_exit(pal_term_mode_t* saved, int discard) {
     if (saved == NULL) {
         return 0;
     }
-    tcflush(STDIN_FILENO, TCIFLUSH);
-    int ok = tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved->attr) == 0;
+    if (discard) {
+        tcflush(STDIN_FILENO, TCIFLUSH);
+    }
+    int ok = tcsetattr(STDIN_FILENO, TCSADRAIN, &saved->attr) == 0;
     free(saved);
     return ok;
+}
+
+size_t pal_term_read_min(void) {
+    return 1;
 }
 
 long pal_term_read(char* buf, size_t cap, int64_t timeout_ms) {
@@ -2566,10 +2576,6 @@ void pal_mutex_destroy(pal_mutex_t* mutex) {
 
 void pal_mutex_lock(pal_mutex_t* mutex) {
     pthread_mutex_lock(&mutex->handle);
-}
-
-int pal_mutex_trylock(pal_mutex_t* mutex) {
-    return pthread_mutex_trylock(&mutex->handle) == 0;
 }
 
 void pal_mutex_unlock(pal_mutex_t* mutex) {

@@ -58,6 +58,7 @@ typedef struct kqvm_remote_call {
     uint8_t* bytes;              /* its MESSAGE as written, sent again after a NOT-HERE (malloc'd) */
     size_t len;
     uint8_t redirects;           /* how many NOT-HEREs moved it already */
+    kqvm_type_id_t result;       /* the result's type the method declares, which its REPLY is read as; 0 for none */
     char call_id[KQVM_CALL_ID_HEX + 1];   /* its call id, which its CANCEL names */
     struct kqvm_remote_call* next;
 } kqvm_remote_call_t;
@@ -524,19 +525,26 @@ static void signature_part(const kqvm_rtti_table_t* rtti, kqvm_type_id_t id, bla
     }
 }
 
-/* The fingerprint of the signature of the method `name` of `type`: the first 16 bytes of
- * the BLAKE3 of the canonical name of its function type, `fnobj(T,...)->R` -- the names of its
- * parameters' types and of its result's (signature_part), without `self`, without `var` nor
- * `mov`, no `->R` for none. Two programs compiled apart give one method one fingerprint. */
-static void signature_of(const kqvm_rtti_table_t* rtti, kqvm_type_id_t type, const char* name, uint8_t out[16]) {
+/* The function type of the method `name` of `type` (its parameters, without `self`, and its result),
+ * or NULL. */
+static const kqvm_type_desc_t* method_signature(const kqvm_rtti_table_t* rtti, kqvm_type_id_t type, const char* name) {
     const kqvm_type_desc_t* d = kqvm_rtti_get(rtti, type);
-    const kqvm_type_desc_t* f = NULL;
-    for (uint32_t i = 0; d != NULL && i < d->method_count && f == NULL; i++) {
+    for (uint32_t i = 0; d != NULL && i < d->method_count; i++) {
         const char* m = kqvm_rtti_string(rtti, d->methods[i].name_idx);
         const kqvm_type_desc_t* s = d->methods[i].signature_type_id != 0 ? kqvm_rtti_get(rtti, d->methods[i].signature_type_id)
                                                                        : NULL;
-        if (m != NULL && strcmp(m, name) == 0 && s != NULL && s->kind == KQVM_TDK_FUNCTION) f = s;
+        if (m != NULL && strcmp(m, name) == 0 && s != NULL && s->kind == KQVM_TDK_FUNCTION) return s;
     }
+    return NULL;
+}
+
+/* The fingerprint of the signature of the method `name` of `type`: the first 16 bytes of
+ * the BLAKE3 of the canonical name of its function type, `fnobj(T,...)->R` -- the names of its
+ * parameters' types and of its result's (signature_part), `self` with them (the `ptr` the
+ * compiler writes first for a method that is not static), without `var` nor `mov`, no `->R` for
+ * none. Two programs compiled apart give one method one fingerprint. */
+static void signature_of(const kqvm_rtti_table_t* rtti, kqvm_type_id_t type, const char* name, uint8_t out[16]) {
+    const kqvm_type_desc_t* f = method_signature(rtti, type, name);
     /* hashed piece by piece: the names whole, however long */
     blake3_hasher h;
     blake3_hasher_init(&h);
@@ -594,9 +602,12 @@ static int method_names(const kqvm_rtti_table_t* rtti, const char* contract, uin
 }
 
 /* The method id of the method named so in the class `cls`: KQVM_METHOD_VIA of its declaring type;
- * 0 when the class has no such method, or one of another signature. */
+ * 0 when the class has no such method, or one of another signature. Found, `params` holds the types
+ * declared for the `n` arguments of a call, 0 past them (KQVM_MAX_ACTOR_MSG_ARGS entries): the last
+ * `n` of the method's function type, whose first may be `self`. */
 static uint64_t method_found(const kqvm_rtti_table_t* rtti, kqvm_type_id_t cls, const kqvm_frame_str_t* type,
-                             const kqvm_frame_str_t* name, const uint8_t sig[16]) {
+                             const kqvm_frame_str_t* name, const uint8_t sig[16], uint32_t n,
+                             kqvm_type_id_t* params) {
     char t[KQVM_REMOTE_NAME_MAX], m[KQVM_REMOTE_NAME_MAX];
     if (type->len >= sizeof t || name->len >= sizeof m) return 0;
     memcpy(t, type->bytes, type->len);
@@ -611,6 +622,11 @@ static uint64_t method_found(const kqvm_rtti_table_t* rtti, kqvm_type_id_t cls, 
     uint8_t mine[16];
     signature_of(rtti, named, m, mine);
     if (memcmp(mine, sig, 16) != 0) return 0;
+    const kqvm_type_desc_t* f = method_signature(rtti, named, m);
+    uint32_t first = f != NULL && f->field_count > n ? f->field_count - n : 0;
+    for (uint32_t i = 0; i < KQVM_MAX_ACTOR_MSG_ARGS; i++) {
+        params[i] = f != NULL && i < n && first + i < f->field_count ? f->fields[first + i].type_id : 0;
+    }
     return KQVM_METHOD_VIA(named, (uint32_t)rank);
 }
 
@@ -620,10 +636,11 @@ static uint64_t method_found(const kqvm_rtti_table_t* rtti, kqvm_type_id_t cls, 
  * share of the messages from other nodes full. */
 enum { FROZEN_ROOM = 0, FROZEN_REGION_FULL = 1, FROZEN_SHARE_FULL = 2 };
 
-/* The `n` values of `bytes`, come by `link`, read each in transit (`out`); 0 with why, and in
+/* The `n` values of `bytes`, come by `link`, read each in transit (`out`) as the type `declared`
+ * gives it (the method's signature; NULL for an exception); 0 with why, and in
  * `*frozen` what a frozen value lacked room in, when that is why. */
-static int values_in_transit(uint64_t link, const uint8_t* bytes, size_t len, uint32_t n, kqvm_val_t* out, char* why,
-                             size_t cap, int* frozen) {
+static int values_in_transit(uint64_t link, const uint8_t* bytes, size_t len, uint32_t n, const kqvm_type_id_t* declared,
+                             kqvm_val_t* out, char* why, size_t cap, int* frozen) {
     *frozen = FROZEN_ROOM;
     size_t heap = (size_t)1 << 16;
     while (heap < len * 4 && heap < ((size_t)1 << 28)) heap <<= 3;
@@ -634,7 +651,7 @@ static int values_in_transit(uint64_t link, const uint8_t* bytes, size_t len, ui
         tc->frozen_remote = 1;   /* what it freezes again counts in the remote share */
         tc->frozen_refused = (uint8_t)KQVM_FROZEN_OK;
         kqvm_val_t vals[KQVM_MAX_ACTOR_MSG_ARGS];
-        if (n <= KQVM_MAX_ACTOR_MSG_ARGS && kqvm_frame_values_read(tc, link, bytes, len, n, vals, why, cap)) {
+        if (n <= KQVM_MAX_ACTOR_MSG_ARGS && kqvm_frame_values_read(tc, link, bytes, len, n, declared, vals, why, cap)) {
             tc->frozen_remote = 0;
             if (n == 1) {
                 out[0] = kqvm_value_transfer_finish(t, vals[0]);   /* the heap it was read in, given as it is */
@@ -747,6 +764,29 @@ static void call_fail(kqvm_remote_call_t* c, const char* type, const char* messa
     call_free(c);
 }
 
+/* The call failed because its actor cannot be reached: the exception of the class its proxy holds
+ * (kqvm_actor_new_unreachable_exception), its `handled` saying whether the message may have left. */
+static void call_fail_unreachable(kqvm_remote_call_t* c, const char* message, const char* detail, int handled) {
+    kqvm_val_t failure = kqvm_val_none();
+    kqvm_value_transfer_t* t = kqvm_value_transfer_blank(g_rtti, g_globals, (size_t)1 << 16);
+    if (t != NULL) {
+        kqvm_cpu_t* tc = kqvm_value_transfer_cpu(t);
+        uint64_t exc = kqvm_actor_new_unreachable_exception(tc, g_reg, c->proxy, message, c->target, detail, handled);
+        if (exc == 0) {
+            kqvm_value_transfer_free(t);
+        } else {
+            kqvm_val_t v = kqvm_value_transfer_finish(t, kqvm_val_address(KQVM_TYPE_ADDRESS, exc));
+            failure = kqvm_val_u64(KQVM_TYPE_UINT64, v.as.u64);
+        }
+    }
+    if (failure.tag == KQVM_TYPE_UINT64) {
+        kqvm_actor_registry_fail_reply_with(g_reg, c->correlation, failure);
+    } else {
+        kqvm_actor_registry_fail_reply(g_reg, c->correlation);
+    }
+    call_free(c);
+}
+
 static void remote_on_lost(uint64_t link, int status, void* arg) {
     (void)status;
     (void)arg;
@@ -770,7 +810,7 @@ static void remote_on_lost(uint64_t link, int status, void* arg) {
         }
         pal_mutex_unlock(g_mutex);
         if (c == NULL) break;
-        call_fail(c, "root_ActorUnreachableException", "the link to the actor's node was lost", reason);
+        call_fail_unreachable(c, "the link to the actor's node was lost", reason, KQVM_UNREACHABLE_MAY_HAVE_LEFT);
     }
 }
 
@@ -1192,8 +1232,9 @@ static uint64_t seq_next_locked(uint64_t sender, uint64_t proxy) {
     return 1;
 }
 
-static int refuse(kqvm_cpu_t* cpu, uint8_t refusal, const char* url) {
+static int refuse(kqvm_cpu_t* cpu, uint8_t refusal, const char* url, uint64_t proxy) {
     cpu->post_refusal = refusal;
+    cpu->refused_proxy = proxy;
     snprintf(cpu->crossing_refused, sizeof cpu->crossing_refused, "%s", url);
     return KQVM_POST_UNCROSSABLE;
 }
@@ -1368,7 +1409,7 @@ int kqvm_remote_post(kqvm_cpu_t* cpu, uint64_t proxy, uint64_t link, const char*
         result = KQVM_POST_FAILED;
     } else if (b.len > KQVM_LINK_MESSAGE_MAX) {
         kqvm_frame_buf_free(&b);
-        result = refuse(cpu, KQVM_REFUSAL_TOO_LARGE, url);
+        result = refuse(cpu, KQVM_REFUSAL_TOO_LARGE, url, proxy);
     } else {
         /* the call waiting is known before its MESSAGE can be answered */
         kqvm_remote_call_t* c = NULL;
@@ -1393,6 +1434,8 @@ int kqvm_remote_post(kqvm_cpu_t* cpu, uint64_t proxy, uint64_t link, const char*
                 c->len = b.len;
             }
             c->redirects = 0;
+            const kqvm_type_desc_t* f = method_signature(cpu->rtti, kqvm_rtti_find_type_by_name(cpu->rtti, type), name);
+            c->result = f != NULL ? f->element_type_id : 0;
             memcpy(c->call_id, call_id, sizeof c->call_id);
         }
         /* Known and numbered before any answer is looked up: once the frame is queued, its REPLY may
@@ -1419,10 +1462,10 @@ int kqvm_remote_post(kqvm_cpu_t* cpu, uint64_t proxy, uint64_t link, const char*
                 }
             }
             if (posted == KQVM_LINK_POST_SATURATED) {
-                result = kind == KQVM_ACTOR_MSG_CALL ? KQVM_POST_REFUSED : refuse(cpu, KQVM_REFUSAL_SATURATED, url);
+                result = kind == KQVM_ACTOR_MSG_CALL ? KQVM_POST_REFUSED : refuse(cpu, KQVM_REFUSAL_SATURATED, url, proxy);
                 if (kind == KQVM_ACTOR_MSG_CALL) (void)kqvm_actor_proxy_count_dropped(cpu->actor_registry, proxy);
             } else if (correlation != 0 || kind == KQVM_ACTOR_MSG_CALL) {
-                result = kind == KQVM_ACTOR_MSG_CALL ? KQVM_POST_REFUSED : refuse(cpu, KQVM_REFUSAL_UNREACHABLE, url);
+                result = kind == KQVM_ACTOR_MSG_CALL ? KQVM_POST_REFUSED : refuse(cpu, KQVM_REFUSAL_UNREACHABLE, url, proxy);
                 if (kind == KQVM_ACTOR_MSG_CALL) (void)kqvm_actor_proxy_count_dropped(cpu->actor_registry, proxy);
             }
             if (result != KQVM_POST_DONE) correlation = 0;
@@ -1647,7 +1690,9 @@ static void on_message(uint64_t link, const uint8_t* body, size_t len) {
         free(m);
         return;
     }
-    uint64_t method = method_found(g_rtti, actor->class_type_id, &m->type, &m->method, m->signature);
+    kqvm_type_id_t params[KQVM_MAX_ACTOR_MSG_ARGS];
+    uint64_t method = method_found(g_rtti, actor->class_type_id, &m->type, &m->method, m->signature, m->arg_count,
+                                   params);
     if (method == 0) {
         send_refusal(link, m->frame, KQVM_REFUSED_UNKNOWN_METHOD, "the actor has no such method");
         free(caller);
@@ -1669,7 +1714,7 @@ static void on_message(uint64_t link, const uint8_t* body, size_t len) {
     char why[160] = "";
     int frozen = FROZEN_ROOM;
     if (m->arg_count > KQVM_MAX_ACTOR_MSG_ARGS ||
-        !values_in_transit(link, m->args, m->args_len, m->arg_count, vals, why, sizeof why, &frozen)) {
+        !values_in_transit(link, m->args, m->args_len, m->arg_count, params, vals, why, sizeof why, &frozen)) {
         if (frozen != FROZEN_ROOM) {
             /* a frozen argument finds no room here: refused, nothing runs (A.9 r. 31) */
             char text[KQVM_REMOTE_NAME_MAX];
@@ -1823,7 +1868,7 @@ static void on_reply(uint64_t link, const uint8_t* body, size_t len) {
             /* no value: the method has no result */
             kqvm_actor_registry_resolve_reply(g_reg, c->correlation, kqvm_val_none());
             call_free(c);
-        } else if (values_in_transit(link, r.value, r.value_len, 1, &v, why, sizeof why, &frozen)) {
+        } else if (values_in_transit(link, r.value, r.value_len, 1, &c->result, &v, why, sizeof why, &frozen)) {
             kqvm_actor_registry_resolve_reply(g_reg, c->correlation, v);
             call_free(c);
         } else if (frozen != FROZEN_ROOM) {
@@ -1839,7 +1884,7 @@ static void on_reply(uint64_t link, const uint8_t* body, size_t len) {
     }
     /* an exception: its own class when this program has it, else RemoteFailureException (3.4 r. 16) */
     kqvm_val_t v;
-    if (r.value_len > 0 && values_in_transit(link, r.value, r.value_len, 1, &v, why, sizeof why, &frozen) &&
+    if (r.value_len > 0 && values_in_transit(link, r.value, r.value_len, 1, NULL, &v, why, sizeof why, &frozen) &&
         v.tag == KQVM_TYPE_TRANSFER) {
         kqvm_actor_registry_fail_reply_with(g_reg, c->correlation, kqvm_val_u64(KQVM_TYPE_UINT64, v.as.u64));
         call_free(c);
@@ -1938,7 +1983,7 @@ static void on_not_here(uint64_t link, const uint8_t* body, size_t len) {
             c = back;
         }
     }
-    call_fail(c, "root_ActorUnreachableException", "the actor is not on the node of the link", detail);
+    call_fail_unreachable(c, "the actor is not on the node of the link", detail, KQVM_UNREACHABLE_NOT_SENT);
 }
 
 static void remote_on_frame(uint64_t link, int lane, uint8_t kind, const uint8_t* body, size_t len, void* arg) {

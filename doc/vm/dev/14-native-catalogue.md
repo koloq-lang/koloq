@@ -43,7 +43,7 @@
 0x0801–0x0802  random
 0x0901–0x0907  os
 0x0A01–0x0A1E  fs  (of which 0x0A13–0x0A16: fs.watch)
-0x1D01–0x1D0F  net.link
+0x1D01–0x1D10  net.link
 0x1F01–0x1F02  lang.vm
 0x2001–0x200A  metrics, metrics.health
 ```
@@ -648,9 +648,13 @@ saved settings. Calls to the terminal go through the PAL (`pal_term_*`): `isatty
 - `TERM_CHAR_WIDTH` reads the generated `unicode` tables (category and East Asian
   width).
 - `TERM_READ_RAW` splits a **single global input buffer** into tokens: CSI sequences,
-  SGR mouse (`\x1b[<…M`), SS3 (`\x1bO…`), Alt + key. The buffer is reset by
-  `TERM_RAW_EXIT`. An ordinary character is a **one-byte** token, not a UTF-8
-  character. Excess mouse drags are coalesced.
+  SGR mouse (`\x1b[<…M`), SS3 (`\x1bO…`), Alt + key. An ordinary character is a
+  **one-byte** token, not a UTF-8 character. Excess mouse drags are coalesced.
+- Input not read yet is never discarded by `TERM_RAW_ENTER` nor `TERM_RAW_EXIT`:
+  `TERM_READ_RAW` takes one byte at a time from the terminal (one character on
+  Windows), so that what follows a key stays there for the next reader of stdin.
+  Once a mouse event is read it takes all there is, to coalesce the drags, and
+  `TERM_RAW_EXIT` then discards what is left: mouse reports would be read as text.
 - `timeout_ms < 0`: wait without limit.
 - The interactive path needs a real terminal; automated tests only go through the
   "not a terminal" branch.
@@ -1283,7 +1287,7 @@ executable (`kqvm_bind_libraries`).
 
 ## 14.30 `net.link`
 
-Range `0x1D01`–`0x1D0F`, `src/native/link_natives.c`, over `src/core/link.c` (the links) and
+Range `0x1D01`–`0x1D10`, `src/native/link_natives.c`, over `src/core/link.c` (the links) and
 `src/core/rt_remote.c` (the identities). Class `process` of the mask (`kqvm.md` 7.1); an isolated
 copy refuses the whole family. Only in a node: `kqvm --host` with its identity (`--node`), or a
 participant, a program that gave itself one (`LINK_PARTICIPATE`); elsewhere `LINK_ADOPT`,
@@ -1306,6 +1310,7 @@ participant, a program that gave itself one (`LINK_PARTICIPATE`); elsewhere `LIN
 | `0x1D0D` | `LINK_DECLARE_LOST` | `(node, cause) -> int32`: `0` declared; `1` not a node; `5` out of memory; `7` the node empty or too long; `8` the node is this one |
 | `0x1D0E` | `LINK_PARTICIPATE` | `(name) -> int32`: `0` the program holds links under `name` from now on; `1` a participant already; `2` `--node` gave it another identity; `3` the name empty, holding a NUL or a U+001F, or longer than 255 bytes |
 | `0x1D0F` | `LINK_IDENTITY` | `(package, namespace) -> int32`: what this program writes as the package and the namespace of its messages' caller, once; `0` given; `1` given already; `3` a part longer than 255 bytes, or holding a NUL or a U+001F |
+| `0x1D10` | `LINK_REMOTE_RAISING` | `<I, E>(h, url, epoch, probe, raises) -> I`: as `LINK_REMOTE`, and a call through the proxy whose actor cannot be reached raises `E`, a class from `ActorUnreachableException`; the first class given for a proxy stays; throws `LinkException`, also when `E` is not from `ActorUnreachableException` |
 
 - `LINK_PARTICIPATE` claims the state by a compare-and-swap (`kqvm_link_participate`,
   `src/core/link.c`): two actors that call it at once, one wins, the other is told `1`. The

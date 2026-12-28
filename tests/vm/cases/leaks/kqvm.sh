@@ -14,7 +14,17 @@ out="$dir/out.${report##*.}"
 # MallocStackLogging, which leaks turns on, says so on the error output: not the program's
 leaks --atExit -- "$real" "$@" > "$out" 2> >(grep -v "MallocStackLogging" >&2)
 status=$?
-# the report starts at leaks' "Process:" header, after the program's own output
-awk -v r="$report" 'found || /^Process: +kqvm \[/ { found = 1; print >> r; next } { print }' "$out"
+# The report starts at leaks' "Process:" header, after the program's own output -- on the
+# same line when the program's last line has no end (os.exit after io.print("exiting")): the
+# line is cut there, its start the program's, written as it was.
+awk -v r="$report" '
+    found { print >> r; next }
+    match($0, /Process: +kqvm \[/) {
+        found = 1
+        printf "%s", substr($0, 1, RSTART - 1)
+        print substr($0, RSTART) >> r
+        next
+    }
+    { print }' "$out"
 rm -f "$out"
 exit $status

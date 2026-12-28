@@ -20,7 +20,7 @@ followed by the UTF-8 bytes.
 
 ```text
 magic        u32     0x4B515A31 ("1ZQK" in memory)
-version      u32     2
+version      u32     1
 root name    str     the canonical name of the root's type (section 5), for peek_type_name
 type table           section 2
 root shape           section 3
@@ -81,8 +81,25 @@ value that holds one, naming the type and the field.
 | a class | `u8` 0 null, 1 a new object, 2 an object written before. A new object: the index `u32` of its dynamic class in the table, then its fields, in the table's order. An object written before: its number `u32` -- the objects are numbered 0, 1, 2... in the order they are first written |
 | a struct | its fields, in the table's order |
 | a tuple | its elements |
-| an enum | the index `u32` of its member in the table's list |
+| an enum | the index `u32` of its member in the table's list. A `#flags` value that is no member: `u32` `0xFFFFFFFF`, a count `u32`, then that many member indices `u32` (below) |
 | a variant | the index `u32` of its arm in the table's list, then the arm's value |
+
+**A `#flags` value** that a member has -- one bit, a member that names several (`ALL = 7`), a
+member of value 0 -- is written as that member's index, the first such member's. Any other value
+is written as the set of the members that name it: in the table's order, each member whose bits
+are all in the value and that adds a bit to those of the members already listed. No bit set and no
+member 0 gives a count of 0. A value with a bit that no member so listed holds is refused when it
+is written: a bit of no member, or one only a member with other bits has (`ALL = 15` alone for bit
+8, in `9`). The type table says nothing of `#flags`: it lists an enum's members, as for any enum.
+
+With `#flags enum Access { READ, WRITE, EXEC, ALL = 7 }`, whose table lists them in that order:
+
+| value | bytes, as `u32` |
+|---|---|
+| `READ` | `0` |
+| `ALL`, or `READ \| WRITE \| EXEC` | `3` |
+| `READ \| EXEC` | `0xFFFFFFFF` `2` `0` `2` |
+| no bit | `0xFFFFFFFF` `0` |
 
 Shared objects and cycles are written once and referred to after: the graph is rebuilt as it
 was.
@@ -110,7 +127,8 @@ The reader matches the stream's types with its own:
 - **a field of both** must have the same shape on both sides (a primitive the same primitive, a
   type the same type by name...), else the stream is refused, naming the type and the field;
 - **an enum** by its name, a member **by its name**: its value is the reader's; a member the
-  reader does not have refuses the stream;
+  reader does not have refuses the stream. A set of members (section 4) reads as the OR of the
+  reader's values of them, and only into an enum that is `#flags` for the reader;
 - **a variant** by its kind, an arm by its shape: a field, an element or a map's value of variant type is read into the reader's variant there (a map's declared value type is its companion tuple `map#N_map_def`), whatever the variant's canonical name; the arm the value uses is the reader's arm of the same shape, whatever its rank, and an arm the reader lacks refuses the stream, naming the field, the arm and the variant (`` Msg.p: the arm `bool` of `variant<int32,string,bool>` is not known here ``);
 - **a tuple** by its shape.
 
@@ -122,7 +140,8 @@ from a field the reader keeps, refuses the stream.
 Every refusal throws a `serialize.SerializeException` whose message says what and where: the
 type and the field that cannot be written (a function, a pointer, an actor), a stream that is
 truncated or malformed, a type the reader does not have, a field whose shape changed, a member
-the reader's enum does not have, the depth limit.
+the reader's enum does not have, a set of members read into an enum that is not `#flags`
+(`FIELD_CHANGED`), a `#flags` value no member can name, the depth limit.
 
 A refusal to read also leaves, on the actor that read, **why** -- for `serialize.kq`, which
 reads it with `__serialize_last_refusal()` in its handler of the refusal, before anything else:
@@ -132,7 +151,7 @@ a line `<reason>\t<type>\t<field>`. The reason is a number of `serialize.Unreada
 |---|---|
 | 1 `TRUNCATED` | end before the value does |
 | 2 `CORRUPT` | are no value of this format |
-| 3 `FORMAT_VERSION` | are of a later version of the format |
+| 3 `FORMAT_VERSION` | are of another version of the format |
 | 4 `OTHER_TYPE` | hold a value of another type than the one asked |
 | 5 `UNKNOWN_TYPE` | name a type this program does not have |
 | 6 `FIELD_CHANGED` | give a field a type it does not have here |

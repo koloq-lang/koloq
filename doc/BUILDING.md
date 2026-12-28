@@ -59,6 +59,22 @@ published builds do: loading OpenSSL's shared libraries costs about 1.3 ms at ev
 distribution's static `libcrypto.a` needs the libraries it was built with, which differ from
 one distribution to another. `KQVM_OPENSSL_LDFLAGS` chooses by hand on both.
 
+**Without a usable OpenSSL on the system, build it with `build/deps_openssl.sh`.** It
+builds the release's OpenSSL version as static libraries into `$KOLOQ_DEVENV/deps` (or the
+folder given), then `PKG_CONFIG_PATH=<deps>/lib/pkgconfig` or `KQVM_OPENSSL_PREFIX=<deps>`
+points the VM's build at it. Do not configure OpenSSL with that folder as its prefix by hand.
+OpenSSL writes its `OPENSSLDIR`, `ENGINESDIR` and `MODULESDIR` into `libcrypto.a`, so the
+folder, and with it your home, ends up in `kqvm`. `build/dist.sh` then refuses the kit
+("files that hold the path"). The script configures them as `/etc/ssl` and `/usr/local/lib/...`,
+as the release builds do, so the VM reads the system's trust store (`/etc/ssl/cert.pem`,
+`/etc/ssl/certs`). On a Linux that also has its own OpenSSL headers in `/usr/include`, other
+libraries' `-isystem /usr/include` comes first, so name the headers and the archives:
+`KQVM_OPENSSL_CFLAGS="-I<deps>/include" KQVM_OPENSSL_LDFLAGS="<deps>/lib/libssl.a <deps>/lib/libcrypto.a -ldl -pthread"`.
+
+The VM binaries depend on the `.a` archives that `KQVM_OPENSSL_LDFLAGS` names (the prefix's `libssl.a` and
+`libcrypto.a` on macOS, or the ones you name by hand on Linux): after `deps_openssl.sh` rebuilds them,
+`make` relinks `bin/kqvm` by itself, with no `make clean`.
+
 `pkg-config` is not strictly required — the Makefile falls back to `brew
 --prefix`, which answers correctly on both Intel and Apple Silicon Macs — but
 installing it lets the build *ask* where the libraries are instead of guessing,
