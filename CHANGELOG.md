@@ -9,6 +9,11 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **The listing of a program that reads a stream assembles again**: kqc holds every stream
+  in a `future` alone (type 18), and `koloq-dis` lists it so, but `kqa` refused `stream_next`
+  on such a handle (`KQA-E222`). `stream_next` and `stream_next_within` now read a `future`
+  alone too, the value untyped, read with a modifier as the result of `future_wait`; a
+  `future<T>` is still refused.
 - **An exported generic `typealias` is part of a library's API**: it had no entry in the API
   index, so changing it went unseen by the frozen references. The index now lists it (`generic
   typealias 1`) with the fingerprint of its text, and a unit that uses it records it with the
