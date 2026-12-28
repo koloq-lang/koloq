@@ -15,6 +15,11 @@ What the next published build brings, gathered here until it is cut.
 - **The `serialize` stream's format is version 1** (`serialize.FORMAT_VERSION`), before 1.0.0.
   A stream an earlier build wrote (version 2) is refused with `format version 2, not 1`: write
   it again. Programs that exchange streams, nodes included, are updated together.
+- **The listing of a program that reads a stream assembles again**: kqc holds every stream
+  in a `future` alone (type 18), and `koloq-dis` lists it so, but `kqa` refused `stream_next`
+  on such a handle (`KQA-E222`). `stream_next` and `stream_next_within` now read a `future`
+  alone too, the value untyped, read with a modifier as the result of `future_wait`; a
+  `future<T>` is still refused.
 - **An exported generic `typealias` is part of a library's API**: it had no entry in the API
   index, so changing it went unseen by the frozen references. The index now lists it (`generic
   typealias 1`) with the fingerprint of its text, and a unit that uses it records it with the
