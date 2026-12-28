@@ -6,7 +6,8 @@
 #
 # A case leaks when a report counts a leaked block that allowed.txt does not accept; each
 # is named, with the functions that allocated what leaked. A process with no report (it
-# did not end, or leaks could not read it) fails too. The counts end the output:
+# did not end, or leaks could not read it) fails too, with what was still running then
+# (kqvm.sh's `hang:` lines: the processes, their stacks and descriptors). The counts end the output:
 #
 #   leaks: 147 runs of 126 cases, 0 exceptions used, 0 leaks
 #
@@ -87,6 +88,8 @@ awk -v allowed="$here/allowed.txt" -v cases="$cases" '
         runs++
         if (!summary) {
             printf "leaks: FAILED: %s: no leaks report (the process did not end, or leaks could not read it): %s\n", c, argv
+            # what kqvm.sh saw still running (its `hang:` lines), when it waited long enough
+            printf "%s", hang
             bad++
         } else if (count > 0) {
             refused = ""
@@ -100,10 +103,11 @@ awk -v allowed="$here/allowed.txt" -v cases="$cases" '
                 bad++; leaked += count
             }
         }
-        delete fns; summary = 0; count = 0
+        delete fns; summary = 0; count = 0; hang = ""
     }
     FNR == 1 { finish(); file = FILENAME; argv = $0; c = case_of($0) }
     FNR == 2 && c == "?" { c = case_of($0) }
+    /^hang: / && length(hang) < 20000 { hang = hang "    " $0 "\n" }
     /^Process [0-9]+: [0-9]+ leaks? for [0-9]+ total leaked bytes/ { summary = 1; count = $3; bytes = $6 }
     /ROOT LEAK: </ {
         fn = $0; sub(/.*ROOT LEAK: </, "", fn); sub(/>.*/, "", fn); sub(/^malloc in /, "", fn)
