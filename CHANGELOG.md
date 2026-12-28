@@ -9,6 +9,11 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A link closed here says `closed by this node`, every time**: now and then, `close()`
+  ended in `lost` with `the control lane failed` (status lost, not closed). The ACK of a frame
+  read just before the CLOSE could still be written once the peer had closed in answer, and
+  its failure was told as a loss. Once `close` has begun, a lane failing on either side of
+  the link (read or write) is the close this node asked for. No rebuild needed.
 - **The enums of a `.kqd` keep what they are once it is loaded**: the VM imported a type the
   program does not name itself without its `#flags` mark nor its members. Such a `#flags`
   enum was reported as `ENUM` by `lang.rtti`, not `FLAGS_ENUM`, and `serialize` refused every
