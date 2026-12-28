@@ -466,9 +466,11 @@ static void test_frames_and_losses(void) {
 }
 
 #ifndef _WIN32
-/* The peer answering a CLOSE by shutting the reading side of its control end first: a write of
- * the link fails there while its readers see no end yet -- the order in which an ACK written just
- * after the CLOSE meets the peer's close (net.link's link_counts, now and then). */
+/* A write of the link failing after its CLOSE while its readers see no end yet -- the order in
+ * which an ACK written just after the CLOSE meets the peer's close (net.link's link_counts, now
+ * and then). The writing side of the link's own control end is shut to make that write fail on
+ * every system: a peer shutting only its reading side fails the write on Linux, but macOS still
+ * accepts it on a Unix socket. */
 typedef struct {
     pairs_t* p;
     uint64_t h;
@@ -480,7 +482,7 @@ static void half_closer_run(void* raw) {
     half_closer_t* c = (half_closer_t*)raw;
     uint8_t first[64];
     c->first_len = pal_socket_recv(c->p->control[1], first, sizeof first);
-    (void)shutdown(c->p->control[1], SHUT_RD);
+    (void)shutdown(c->p->control[0], SHUT_WR);
     kqvm_frame_buf_t f;
     kqvm_frame_buf_init(&f);
     kqvm_frame_write_ack(&f, 0);
