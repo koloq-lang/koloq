@@ -812,11 +812,6 @@ int pal_stdio_is_stream(FILE* f) {
     return h != -1 && GetFileType((HANDLE)h) == FILE_TYPE_PIPE; /* pipes and sockets */
 }
 
-size_t pal_stdio_wait_input(FILE* f) {
-    (void)f;
-    return SIZE_MAX; /* the CRT's FILE is opaque: no wait (pal.h) */
-}
-
 /* ---- Sockets ------------------------------------------------------------------ */
 int pal_socket_set_timeout_ms(pal_socket_t sock, int64_t timeout_ms) {
     /* A DWORD of milliseconds, 0 = block indefinitely -- where POSIX takes a

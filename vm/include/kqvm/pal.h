@@ -715,18 +715,6 @@ void pal_stdio_line_buffered(FILE* f);
  * (a terminal is line-buffered by the C library already, a file is read later). */
 int pal_stdio_is_stream(FILE* f);
 
-/* Waits, without holding `f`'s lock, until a read of `f` can go on without waiting: bytes in its
- * buffer, or its descriptor readable (data, the end of the input, an error). Returns the bytes
- * the buffer holds then (0: the next read refills it, which will not wait), or SIZE_MAX where
- * the buffer cannot be seen (Windows, musl): no wait, ask no more.
- *
- * A read that waits in the C library holds the stream's lock for the whole wait; any other
- * thread that then takes every stream's lock -- fflush(NULL), as an at-exit hook does (macOS's
- * `leaks --atExit`) -- waits for ever, and the process never ends, os.exit included. A reader
- * that calls this before each refill waits in poll() instead, with no lock held. A read that
- * has some bytes and waits for more (fread of more than came) can still wait under the lock. */
-size_t pal_stdio_wait_input(FILE* f);
-
 /* ---- Sockets ----------------------------------------------------------------
  * The handle type and its close; the rest of the family is further below.
  */

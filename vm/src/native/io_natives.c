@@ -342,7 +342,6 @@ static int kqvm_native_io_file_read(kqvm_cpu_t* cpu) {
     FILE* fh = kqvm_io_file_get_locked(handle_v.as.i64);
     if (fh != NULL && chunk != NULL) {
         kqvm_io_file_turn_locked(handle_v.as.i64, fh, KQVM_IO_READ);
-        (void)pal_stdio_wait_input(fh);   /* a pipe with nothing yet: the wait with no stream lock held (pal.h) */
         got = fread(chunk, 1, (size_t)max_bytes, fh);
     }
     pal_mutex_unlock(g_kqvm_io_file_mutex);
@@ -450,7 +449,6 @@ static int kqvm_native_io_file_read_bytes(kqvm_cpu_t* cpu) {
     FILE* fh = kqvm_io_file_get_locked(handle_v.as.i64);
     if (fh != NULL && chunk != NULL) {
         kqvm_io_file_turn_locked(handle_v.as.i64, fh, KQVM_IO_READ);
-        (void)pal_stdio_wait_input(fh);   /* a pipe with nothing yet: the wait with no stream lock held (pal.h) */
         got = fread(chunk, 1, (size_t)max_bytes, fh);
     }
     pal_mutex_unlock(g_kqvm_io_file_mutex);
@@ -751,26 +749,17 @@ static int kqvm_native_io_write_bytes(kqvm_cpu_t* cpu) {
  * exist on MSVC. Returns the byte count, or -1 at end of file
  * before any byte or when out of memory, with *out_line NULL -- getline's
  * -1 too. getc, not fgetc: the stream lock is taken by each call either
- * way, and getc is the one allowed to be a macro. Before each refill of the stream's buffer,
- * the wait for input is pal_stdio_wait_input's, with no lock held (pal.h: an os.exit while
- * this waits ends the process, even under an at-exit hook that flushes every stream). */
+ * way, and getc is the one allowed to be a macro. */
 static long long kqvm_io_read_line_bytes(FILE* in, char** out_line) {
     size_t cap = 128;
     size_t len = 0;
-    size_t buffered = 0;
     char* buf = (char*)malloc(cap);
     *out_line = NULL;
     if (buf == NULL) {
         return -1;
     }
     for (;;) {
-        if (buffered == 0) {
-            buffered = pal_stdio_wait_input(in);
-        }
         int ch = getc(in);
-        if (buffered > 0 && buffered != SIZE_MAX) {
-            buffered--;
-        }
         if (ch == EOF) {
             break;
         }
@@ -828,7 +817,6 @@ static kqvm_val_t kqvm_io_read_char_work(kqvm_cpu_t* cpu, void* ctx, int* out_fa
     (void)cpu;
     (void)ctx;
     *out_faulted = 0;
-    (void)pal_stdio_wait_input(stdin);   /* the wait with no lock held (pal.h) */
     int ch = fgetc(stdin);
     int64_t code = (ch == EOF) ? 0 : (int64_t)(unsigned char)ch;
     return kqvm_val_i64(KQVM_TYPE_CHAR, code);
@@ -850,20 +838,12 @@ static kqvm_val_t kqvm_io_stdin_read_work(kqvm_cpu_t* cpu, void* ctx, int* out_f
     if (buf != NULL) {
         int32_t chars = 0;
         int ch = 0;
-        size_t buffered = 0;   /* as read_line: the wait for input with no lock held (pal.h) */
-        for (;;) {
-            if (chars >= max) break;
-            if (buffered == 0) buffered = pal_stdio_wait_input(stdin);
-            ch = getc(stdin);
-            if (buffered > 0 && buffered != SIZE_MAX) buffered--;
-            if (ch == EOF) break;
+        while (chars < max && (ch = getc(stdin)) != EOF) {
             buf[len++] = (char)ch;
             /* a lead byte announces its continuation bytes: read them with it */
             int more = (ch & 0xE0) == 0xC0 ? 1 : (ch & 0xF0) == 0xE0 ? 2 : (ch & 0xF8) == 0xF0 ? 3 : 0;
             while (more > 0) {
-                if (buffered == 0) buffered = pal_stdio_wait_input(stdin);
                 int next = getc(stdin);
-                if (buffered > 0 && buffered != SIZE_MAX) buffered--;
                 if (next == EOF) break;
                 if ((next & 0xC0) != 0x80) { ungetc(next, stdin); break; }   /* not a continuation: left for the next character */
                 buf[len++] = (char)next;

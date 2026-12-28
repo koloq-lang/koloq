@@ -104,12 +104,6 @@ What the next published build brings, gathered here until it is cut.
   process stayed until the input came, and took the line typed next as an answer. The exit now
   flushes only what was written: standard output, error output and the files written to. A
   program's test case can hold its standard input open (`stdin_open = true` in `cases.toml`).
-- **`os.exit` while a thread waits for input ends the process under `leaks --atExit` too**: a
-  thread waiting in `io.read_line`, `read_char`, `io.stdin().read` or a file's `read` (a pipe)
-  held the C library's lock of its stream for the whole wait, and a hook that flushes every
-  stream as the process ends (`fflush(NULL)`, as `leaks --atExit` on macOS does) waited
-  for that lock for ever. The wait for input is now made in `poll()`, with no lock held, before
-  the stream reads (on macOS, the BSDs and glibc; musl and Windows read as before).
 - **`shell.LineReader` takes Ctrl-D and Ctrl-R at a terminal**: both were inserted in the line
   as characters, so a prompt could not be left with Ctrl-D. Ctrl-D on an empty input now ends it
   as the end of a redirected input does (`read_line` raises `ExitRequestedException`, and

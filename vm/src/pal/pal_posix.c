@@ -652,51 +652,6 @@ int pal_stdio_is_stream(FILE* f) {
     return fstat(fileno(f), &st) == 0 && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode));
 }
 
-/* The bytes `f`'s buffer holds (an ungetc'd one included), read under its lock; SIZE_MAX where
- * the C library's FILE is opaque. */
-static size_t pal_stdio_buffered(FILE* f) {
-#if defined(__EMSCRIPTEN__)
-    (void)f;
-    return SIZE_MAX;
-#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    flockfile(f);
-    size_t n = f->_r > 0 ? (size_t)f->_r : 0;
-    funlockfile(f);
-    return n;
-#elif defined(__GLIBC__)
-    flockfile(f);
-    size_t n = f->_IO_read_ptr < f->_IO_read_end ? (size_t)(f->_IO_read_end - f->_IO_read_ptr) : 0;
-    funlockfile(f);
-    return n;
-#else
-    (void)f;
-    return SIZE_MAX;
-#endif
-}
-
-size_t pal_stdio_wait_input(FILE* f) {
-    size_t n = pal_stdio_buffered(f);
-    if (n != 0) {
-        return n;
-    }
-    struct pollfd p;
-    p.fd = fileno(f);
-    p.events = POLLIN;
-    for (;;) {
-        p.revents = 0;
-        /* A bounded wait, the buffer looked at again after each: another thread reading the
-         * same stream (two actors on stdin) may have left bytes in it that poll does not see. */
-        int r = poll(&p, 1, 200);
-        if (r > 0 || (r < 0 && errno != EINTR)) {
-            return 0;   /* readable, at its end, or in error: the read sees which, without waiting */
-        }
-        n = pal_stdio_buffered(f);
-        if (n != 0) {
-            return n;
-        }
-    }
-}
-
 /* ---- Sockets ------------------------- */
 int pal_socket_set_timeout_ms(pal_socket_t sock, int64_t timeout_ms) {
     struct timeval tv;
