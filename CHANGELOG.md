@@ -14,6 +14,11 @@ What the next published build brings, gathered here until it is cut.
   read just before the CLOSE could still be written once the peer had closed in answer, and
   its failure was told as a loss. Once `close` has begun, a lane failing on either side of
   the link (read or write) is the close this node asked for. No rebuild needed.
+- **A program that ends while a stopped actor's blocking call is still under way no longer
+  crashes**: `lang.actor.stop` of an actor in `time.sleep`, or in a blocking read or accept,
+  abandons the call, which goes on by itself. When it ended while the program did, it delivered
+  into the runtime already freed: a segmentation fault at the exit. While such a call is left,
+  the VM now ends the process without freeing what the call still uses, as for `os.exit`.
 - **The enums of a `.kqd` keep what they are once it is loaded**: the VM imported a type the
   program does not name itself without its `#flags` mark nor its members. Such a `#flags`
   enum was reported as `ENUM` by `lang.rtti`, not `FLAGS_ENUM`, and `serialize` refused every

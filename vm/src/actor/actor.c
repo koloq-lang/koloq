@@ -25,6 +25,25 @@ static void kqvm_actor_mem_destroy(kqvm_actor_t* actor) {
 static void kqvm_actor_stream_free(kqvm_actor_stream_t* st);
 static void kqvm_actor_stream_complete(kqvm_actor_registry_t* reg, uint64_t correlation, kqvm_val_t value, int faulted);
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+static volatile long g_background_work;
+void kqvm_background_work_add(int delta) {
+    (void)_InterlockedExchangeAdd(&g_background_work, (long)delta);
+}
+int kqvm_background_work_pending(void) {
+    return (int)_InterlockedCompareExchange(&g_background_work, 0, 0);
+}
+#else
+static int g_background_work;
+void kqvm_background_work_add(int delta) {
+    (void)__atomic_add_fetch(&g_background_work, delta, __ATOMIC_ACQ_REL);
+}
+int kqvm_background_work_pending(void) {
+    return __atomic_load_n(&g_background_work, __ATOMIC_ACQUIRE);
+}
+#endif
+
 void kqvm_actor_registry_init(kqvm_actor_registry_t* reg) {
     reg->mutex = pal_mutex_create();
     reg->wait_collect_wanted = NULL;
