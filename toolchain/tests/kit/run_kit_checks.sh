@@ -89,11 +89,14 @@ kit_env() {
 PASSED=0
 FAILED=0
 # check <name> <expected text> <command...>: the command's output (stdout and stderr) holds the text.
+# Matched by the shell, not by `printf | grep -q`: grep -q leaves at the first match, and the
+# printf still writing the lines after it then dies of SIGPIPE (141) -- with pipefail, a check
+# failed whose output held the text (now and then, on a loaded machine).
 check() {
     local name="$1" want="$2" out
     shift 2
     out="$(cd "$WORK/run" && kit_env "$@" 2>&1)"
-    if printf '%s' "$out" | grep -q -F -- "$want"; then
+    if case "$out" in *"$want"*) true ;; *) false ;; esac; then
         PASSED=$((PASSED + 1))
     else
         FAILED=$((FAILED + 1))
