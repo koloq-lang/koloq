@@ -73,7 +73,9 @@ Some instructions write a value whose type the assembler does not know:
 - `callk` of an external function (`.extern … fn`);
 - `callr` and `callm`: a call through a value or a virtual method;
 - `geti` and `pop` on an array whose type is not an array type of the file;
-- `future_wait`.
+- `future_wait`;
+- `stream_next` and `stream_next_within` on a `future` alone (on a stream type, the
+  value takes its element type).
 
 Their destination stays untyped when it is a temporary written there for the first time.
 Reading it then needs a modifier (`KQA-E221`):

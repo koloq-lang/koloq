@@ -14,6 +14,11 @@ What the next published build brings, gathered here until it is cut.
   abandons the call, which goes on by itself. When it ended while the program did, it delivered
   into the runtime already freed: a segmentation fault at the exit. While such a call is left,
   the VM now ends the process without freeing what the call still uses, as for `os.exit`.
+- **The listing of a program that reads a stream assembles again**: kqc holds every stream
+  in a `future` alone (type 18), and `koloq-dis` lists it so, but `kqa` refused `stream_next`
+  on such a handle (`KQA-E222`). `stream_next` and `stream_next_within` now read a `future`
+  alone too, the value untyped, read with a modifier as the result of `future_wait`; a
+  `future<T>` is still refused.
 - **An exported generic `typealias` is part of a library's API**: it had no entry in the API
   index, so changing it went unseen by the frozen references. The index now lists it (`generic
   typealias 1`) with the fingerprint of its text, and a unit that uses it records it with the
