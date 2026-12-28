@@ -14,6 +14,12 @@ What the next published build brings, gathered here until it is cut.
   on such a handle (`KQA-E222`). `stream_next` and `stream_next_within` now read a `future`
   alone too, the value untyped, read with a modifier as the result of `future_wait`; a
   `future<T>` is still refused.
+- **An array of a fixed size crosses to an actor of another node**, as a parameter or a result,
+  alone or inside another array, as between two actors of one program: the call ended in
+  `ArrivalRefusedException` (`the call was refused on the actor's node`), and a method
+  returning one in `RemoteFailureException` (`the reply cannot be read`). The node that reads a
+  call or its reply reads each value whose bytes name no type as the type the method's signature
+  declares. As the value of a `map` parameter, an array of a fixed size is still refused.
 - **Declaring something after a generic no longer changes its API fingerprint**: the text a
   library keeps of a generic declaration ran up to the next declaration, blank lines and the
   place of its comments included, and the fingerprint in the API index hashes that text, so a
