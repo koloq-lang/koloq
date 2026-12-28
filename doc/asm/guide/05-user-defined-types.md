@@ -214,7 +214,10 @@ A stream is declared the same way, and named as the result of an actor method th
 Its handle is the slot of the `actor_call_async` to that method; the method gives its values
 with `stream_yield` and ends with a bare `ret`, and the reader takes them with `stream_next`
 ([Chapter 19](19-actors-concurrency.md); the VM's `kqvm.md` section 13). `stream` is a reserved
-word, and `stream` alone is no type.
+word, and `stream` alone is no type: a handle whose element is not said is a `future` alone,
+as the compiler types every stream it holds (a listing of its code writes them so).
+`stream_next` reads it too, and leaves the value untyped: it is read with a modifier
+([7.4](07-slot-types.md#74-results-the-assembler-cannot-type)), `mov v, (int32) r8`.
 
 ## 5.12 Classes
 
