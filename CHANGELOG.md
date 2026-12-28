@@ -9,6 +9,31 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A program that ends while a stopped actor's blocking call is still under way no longer
+  crashes**: `lang.actor.stop` of an actor in `time.sleep`, or in a blocking read or accept,
+  abandons the call, which goes on by itself. When it ended while the program did, it delivered
+  into the runtime already freed: a segmentation fault at the exit. While such a call is left,
+  the VM now ends the process without freeing what the call still uses, as for `os.exit`.
+- **The enums of a `.kqd` keep what they are once it is loaded**: the VM imported a type the
+  program does not name itself without its `#flags` mark nor its members. Such a `#flags`
+  enum was reported as `ENUM` by `lang.rtti`, not `FLAGS_ENUM`, and `serialize` refused every
+  value of an enum of the library (`an enum value that is none of its members`). Both are
+  imported now. No rebuild needed.
+- **`serialize` writes a `#flags` value that combines members**: `Access.READ | Access.EXEC`
+  was refused with `an enum value that is none of its members`. It is written as the names of
+  its members and read back, in streams and in images.
+- **The `serialize` stream's format is version 1** (`serialize.FORMAT_VERSION`), before 1.0.0.
+  A stream an earlier build wrote (version 2) is refused with `format version 2, not 1`: write
+  it again. Programs that exchange streams, nodes included, are updated together.
+- **The listing of a program that reads a stream assembles again**: kqc holds every stream
+  in a `future` alone (type 18), and `koloq-dis` lists it so, but `kqa` refused `stream_next`
+  on such a handle (`KQA-E222`). `stream_next` and `stream_next_within` now read a `future`
+  alone too, the value untyped, read with a modifier as the result of `future_wait`; a
+  `future<T>` is still refused.
+- **An exported generic `typealias` is part of a library's API**: it had no entry in the API
+  index, so changing it went unseen by the frozen references. The index now lists it (`generic
+  typealias 1`) with the fingerprint of its text, and a unit that uses it records it with the
+  APIs it was compiled against. Rebuild a library that exports one for its index to list it.
 - **An array of a fixed size crosses to an actor of another node**, as a parameter or a result,
   alone or inside another array, as between two actors of one program: the call ended in
   `ArrivalRefusedException` (`the call was refused on the actor's node`), and a method
@@ -47,6 +72,11 @@ What the next published build brings, gathered here until it is cut.
   vanished at the next `LineReader.read_line`. It now stays for the next read, of
   `term.read_key`, `term.read_password` or the standard input. This is the VM's doing: it
   takes a VM of this build.
+- **Under Linux, a line typed ahead in raw mode ends for the standard input**: when lines
+  were pasted at a `shell.LineReader` prompt, a following `io.read_line` got the next line
+  without its end and waited for another Enter. Raw mode now keeps the terminal's
+  translation of Enter's carriage return into a newline, so `term.read_key` gives `"\n"` as
+  the `text` of `Enter`, where it gave `"\r"` (its `key` and `ch` are unchanged).
 - **A tuple crosses from one node to another**: a call to an actor of another node that returned
   a tuple -- alone, or in an array -- ended in `RemoteFailureException` (`the reply cannot be
   read`), and a call that gave one as an argument was refused on the actor's node. The node that

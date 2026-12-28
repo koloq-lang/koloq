@@ -129,6 +129,7 @@ static void kqvm_blocking_job_run(void* raw) {
     if (det) {
         kqvm_det_external_end();
     }
+    kqvm_background_work_add(-1); /* last: the end of the program may free everything from here */
 }
 
 /* A blocking call of root (or of an actor inside a nested call) under the deterministic mode: on a
@@ -297,7 +298,9 @@ int kqvm_cpu_blocking_start(kqvm_cpu_t* cpu, uint32_t native_id, int has_reply, 
     if (kqvm_det_on()) {
         kqvm_det_external_begin();
     }
+    kqvm_background_work_add(1);
     if (!pal_thread_create_detached(kqvm_blocking_job_run, job)) {
+        kqvm_background_work_add(-1);
         if (kqvm_det_on()) {
             kqvm_det_external_end();
         }

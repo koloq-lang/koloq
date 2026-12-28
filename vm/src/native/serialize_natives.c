@@ -61,7 +61,10 @@
 #define KQVM_NATIVE_ID_SERIALIZE_IMAGE_MERGE 0x160Fu
 #define KQVM_NATIVE_ID_SERIALIZE_IMAGE_REACHED 0x1610u
 
-#define KQVM_SERIALIZE_FORMAT_VERSION 2u
+#define KQVM_SERIALIZE_FORMAT_VERSION 1u
+/* In place of an enum member's index: a `#flags` value that is no member, written as the count
+ * of its members and their indices (doc/format/serialize.md, section 4). */
+#define KQVM_SERIALIZE_ENUM_SET 0xFFFFFFFFu
 #define KQVM_SERIALIZE_MAX_DEPTH 64
 /* An image is an actor's whole state: deeper, as far as the C stack allows. */
 #define IMG_MAX_DEPTH 1024
@@ -972,7 +975,27 @@ static void enc_ref(kqvm_encoder_t* enc, uint64_t ref, kqvm_type_id_t type_id, i
     }
 }
 
-/* The index of an enum's value among its members. */
+/* The members that name the `#flags` value `v`, in the declaration's order: each one whose bits
+ * are all in `v` and that adds a bit. Their count, their indices written when `out` is given, the
+ * bits they hold in `covered`. */
+static uint32_t enc_flags_members(const kqvm_type_desc_t* d, uint32_t v, kqvm_sbuf_t* out, uint32_t* covered) {
+    uint32_t n = 0;
+    *covered = 0;
+    for (uint32_t i = 0; i < d->enum_member_count; i++) {
+        uint32_t m = (uint32_t)d->enum_members[i].value;
+        if ((m & ~v) == 0 && (m & ~*covered) != 0) {
+            *covered |= m;
+            n++;
+            if (out != NULL) {
+                kqvm_sbuf_u32(out, i);
+            }
+        }
+    }
+    return n;
+}
+
+/* An enum's value: the index of the member that has it, else, for a `#flags` enum, the set of
+ * the members that name its bits. */
 static void enc_enum(kqvm_encoder_t* enc, const kqvm_type_desc_t* d, int32_t v) {
     for (uint32_t i = 0; i < d->enum_member_count; i++) {
         if (d->enum_members[i].value == v) {
@@ -980,7 +1003,23 @@ static void enc_enum(kqvm_encoder_t* enc, const kqvm_type_desc_t* d, int32_t v) 
             return;
         }
     }
-    enc_fail(enc, "an enum value that is none of its members");
+    if (!d->is_flags) {
+        enc_fail(enc, "an enum value that is none of its members");
+        return;
+    }
+    uint32_t covered = 0;
+    uint32_t n = enc_flags_members(d, (uint32_t)v, NULL, &covered);
+    if (covered != (uint32_t)v) {
+        const char* name = kqvm_rtti_string(enc->cpu->rtti, d->name_idx);
+        char why[256];
+        snprintf(why, sizeof why, "the value %d of the enum %s has bits (%d) that no member can name", (int)v,
+                 name != NULL ? name : "?", (int)((uint32_t)v & ~covered));
+        enc_fail(enc, why);
+        return;
+    }
+    kqvm_sbuf_u32(&enc->out, KQVM_SERIALIZE_ENUM_SET);
+    kqvm_sbuf_u32(&enc->out, n);
+    enc_flags_members(d, (uint32_t)v, &enc->out, &covered);
 }
 
 /* One of a map's entries' keys or values: a VM value with its tag (map_layout.h). */
@@ -4115,6 +4154,60 @@ static void imgd_function_value(kqvm_decoder_t* dec, uint64_t addr) {
     }
 }
 
+/* An enum's value: one member by its name, or the set of a `#flags` value, the OR of the values
+ * this program gives the members it names. Read and dropped when `addr` is 0. */
+static void dec_enum(kqvm_decoder_t* dec, const kqvm_sz_stype_t* st, kqvm_type_id_t local, uint64_t addr) {
+    kqvm_cpu_t* cpu = dec->cpu;
+    uint32_t index = kqvm_sread_u32(&dec->r);
+    int set = index == KQVM_SERIALIZE_ENUM_SET;
+    uint32_t n = set ? dec_count(dec, 4) : 1;
+    if (!dec_ok(dec)) {
+        return;
+    }
+    const kqvm_type_desc_t* d = addr != 0 ? kqvm_rtti_get_true(cpu->rtti, local) : NULL;
+    if (set && d != NULL && !d->is_flags) {
+        dec->where_type = st->name;
+        dec->where_field = NULL;
+        dec_fail(dec, "its type is not the same here: a set of members, and the enum is not #flags");
+        return;
+    }
+    int32_t v = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        if (set) {
+            index = kqvm_sread_u32(&dec->r);
+        }
+        if (!dec_ok(dec)) {
+            return;
+        }
+        if (addr == 0) {
+            continue;
+        }
+        if (index >= st->count || st->names[index] == NULL) {
+            dec_fail(dec, "a corrupt enum value");
+            return;
+        }
+        uint32_t i = 0;
+        for (; d != NULL && i < d->enum_member_count; i++) {
+            const char* own = kqvm_rtti_string(cpu->rtti, d->enum_members[i].name_idx);
+            if (own != NULL && strcmp(own, st->names[index]) == 0) {
+                break;
+            }
+        }
+        if (d == NULL || i == d->enum_member_count) {
+            dec->where_type = st->name;
+            dec->where_field = st->names[index];
+            dec_fail(dec, "this member is not known here");
+            return;
+        }
+        v |= d->enum_members[i].value;
+    }
+    if (addr != 0) {
+        kqvm_mem_global_lock(cpu->mem, addr);
+        memcpy(kqvm_mem_ptr(cpu->mem, addr), &v, 4);
+        kqvm_mem_global_unlock(cpu->mem, addr);
+    }
+}
+
 static void dec_value(kqvm_decoder_t* dec, uint32_t s, kqvm_type_id_t local, uint64_t addr, int depth) {
     if (!dec_ok(dec)) {
         return;
@@ -4221,31 +4314,9 @@ static void dec_value(kqvm_decoder_t* dec, uint32_t s, kqvm_type_id_t local, uin
             }
             return;
         }
-        case SZ_ENUM: {
-            uint32_t index = kqvm_sread_u32(&dec->r);
-            if (!dec_ok(dec) || addr == 0) {
-                return;
-            }
-            if (index >= st->count || st->names[index] == NULL) {
-                dec_fail(dec, "a corrupt enum value");
-                return;
-            }
-            const kqvm_type_desc_t* d = kqvm_rtti_get_true(cpu->rtti, local);
-            for (uint32_t i = 0; d != NULL && i < d->enum_member_count; i++) {
-                const char* own = kqvm_rtti_string(cpu->rtti, d->enum_members[i].name_idx);
-                if (own != NULL && strcmp(own, st->names[index]) == 0) {
-                    int32_t v = d->enum_members[i].value;
-                    kqvm_mem_global_lock(cpu->mem, addr);
-                    memcpy(kqvm_mem_ptr(cpu->mem, addr), &v, 4);
-                    kqvm_mem_global_unlock(cpu->mem, addr);
-                    return;
-                }
-            }
-            dec->where_type = st->name;
-            dec->where_field = st->names[index];
-            dec_fail(dec, "this member is not known here");
+        case SZ_ENUM:
+            dec_enum(dec, st, local, addr);
             return;
-        }
         case SZ_VARIANT: {
             uint32_t arm = kqvm_sread_u32(&dec->r);
             if (!dec_ok(dec)) {
