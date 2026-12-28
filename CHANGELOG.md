@@ -13,6 +13,12 @@ What the next published build brings, gathered here until it is cut.
   another node, or held as a value of such a map, ended the program at its first use with
   `KQVM-E304`. The VM now tags the map it reads from the link as it tags
   a program's own.
+- **An array of maps crosses a link as the value of a map**: a call to an actor of another
+  node that answered a `map<string, array<map<string, int32>>>` failed with
+  `RemoteFailureException: the reply cannot be read`, as did any map holding arrays of maps
+  read from a link. The VM looked for an array of the untyped map, which no program declares; it now
+  takes the program's array of maps, each map reading its entries' types from the link. The
+  frame is unchanged. No rebuild needed.
 - **A copy still out of heap after a compaction says `out of heap`**: a value copied whole
   (`var kept = f()` of an `array<array<uint8>>` that fills half the heap) that found no room
   after its compactions stopped with `KQVM-E304 fault at opcode 0xC6`. It now stops with

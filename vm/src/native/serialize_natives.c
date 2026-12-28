@@ -3940,6 +3940,21 @@ static kqvm_type_id_t dec_local_tuple(kqvm_decoder_t* dec, uint32_t t) {
     return st->tuple;
 }
 
+/* This program's first array of maps of any key and value types, 0 when it has none: an array
+ * declared `array<map<K, V>>` holds its program's `map#N`, never the untyped map a shape names,
+ * and each of its maps reads the types of its entries from the stream. */
+static kqvm_type_id_t dec_local_map_array(kqvm_decoder_t* dec) {
+    const kqvm_rtti_table_t* table = dec->cpu->rtti;
+    size_t committed = KQVM_RTTI_COMMITTED(table);
+    for (size_t idx = 0; idx < committed; idx++) {
+        const kqvm_type_desc_t* d = &table->entries[idx];
+        if (d->kind == KQVM_TDK_ARRAY && d->fixed_size == 0 && !d->retired && kqvm_sz_is_map(dec->cpu, d->element_type_id)) {
+            return (kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + idx);
+        }
+    }
+    return 0;
+}
+
 /* This program's type for a value the stream writes with shape `s` where nothing types it
  * statically (a map's key or value); 0 when it has none. */
 static kqvm_type_id_t dec_local_of_shape(kqvm_decoder_t* dec, uint32_t s, int depth) {
@@ -3953,7 +3968,10 @@ static kqvm_type_id_t dec_local_of_shape(kqvm_decoder_t* dec, uint32_t s, int de
     if (sh->code == SH_ARRAY && sh->fixed == 0 && depth < KQVM_SERIALIZE_MAX_DEPTH) {
         kqvm_type_id_t elem = dec_local_of_shape(dec, sh->elem, depth + 1);
         kqvm_type_id_t arr = 0;
-        return elem != 0 && kqvm_find_dynamic_array_type(dec->cpu->rtti, elem, &arr) ? arr : 0;
+        if (elem != 0 && kqvm_find_dynamic_array_type(dec->cpu->rtti, elem, &arr)) {
+            return arr;
+        }
+        return dec->shapes[sh->elem].code == SH_MAP ? dec_local_map_array(dec) : 0;
     }
     if (sh->code == SH_TYPE) {
         return dec->types[sh->index].kind == SZ_TUPLE ? dec_local_tuple(dec, sh->index)
