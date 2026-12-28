@@ -9,6 +9,11 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A copy still out of heap after a compaction says `out of heap`**: a value copied whole
+  (`var kept = f()` of an `array<array<uint8>>` that fills half the heap) that found no room
+  after its compactions stopped with `KQVM-E304 fault at opcode 0xC6`. It now stops with
+  `KQVM-E302 out of heap ... retry with a larger --heap-size`, as on its first attempt. No
+  rebuild needed.
 - **A link closed here says `closed by this node`, every time**: now and then, `close()`
   ended in `lost` with `the control lane failed` (status lost, not closed). The ACK of a frame
   read just before the CLOSE could still be written once the peer had closed in answer, and

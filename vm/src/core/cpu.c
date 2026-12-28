@@ -2187,14 +2187,19 @@ kqvm_status_t kqvm_vm_run(kqvm_vm_t* vm, uint64_t max_steps) {
  * (`var c = big` in a loop: the third compaction of the loop, each at the same `aown`, faulted -- 340 under a
  * small heap). */
 #define RETRY_OK() (vm->compact_retry_pc = NULL)
+/* The fault it ends with keeps `heap_exhausted` as the failure left it: set, the launcher names
+ * an out of heap (KQVM-E302), not a "fault at opcode" (E304); clear (a pure native that failed
+ * otherwise), the fault it is. A site whose failure is an out of heap the flag does not show (a
+ * copy under suspension: KQVM_ARRCOPY_HEAP) signals it first (kqvm_cpu_signal_heap_exhausted). */
 #define COMPACT_RETRY_OR_FAULT(words) do {                                                           \
     const uint32_t* retry_at_ = pc - (words);                                                        \
+    const uint8_t out_of_heap_ = cpu->heap_exhausted;                                                \
     if (cpu->gc_suspended || cpu->nested_call_depth > 0) FAULT();                                    \
     if (vm->compact_retry_pc == retry_at_) { if (++vm->compact_retry_count > 2) FAULT(); }           \
     else { vm->compact_retry_pc = retry_at_; vm->compact_retry_count = 1; }                          \
     SYNC();                                                                                          \
     cpu->heap_exhausted = 0; cpu->has_pending_yield = 0;                                             \
-    if (!kqvm_gc_compact(cpu, NULL, NULL)) FAULT();                                                   \
+    if (!kqvm_gc_compact(cpu, NULL, NULL)) { cpu->heap_exhausted = out_of_heap_; FAULT(); }           \
     base = vm->base; fn = vm->fn; mod = kqvm_vm_module_of(vm, fn);                                   \
     pc = retry_at_;                                                                                  \
     NEXT();                                                                                          \
@@ -3159,7 +3164,7 @@ L_AOWN: {
             st = kqvm_copy_arrays_in_value(cpu, (uint8_t*)(&RA + 1), (kqvm_type_id_t)RA.tag);
             cpu->gc_suspended--;
         }
-        if (st == KQVM_ARRCOPY_HEAP) COMPACT_RETRY_OR_FAULT(1);        /* the fields copied so far are copied again: a copy of a copy */
+        if (st == KQVM_ARRCOPY_HEAP) { kqvm_cpu_signal_heap_exhausted(cpu); COMPACT_RETRY_OR_FAULT(1); }   /* the fields copied so far are copied again: a copy of a copy */
         if (st == KQVM_ARRCOPY_TOO_DEEP) THROW_NAMED("koloq_clone_exception", AOWN_TOO_DEEP);
         if (st != KQVM_ARRCOPY_OK) FAULT();
     } else if (RA.v.u != 0 && kqvm_vm_may_hold_array(vm, RA.tag)) {
@@ -3182,7 +3187,7 @@ L_AOWN: {
                 st = kqvm_copy_arrays_in_elements(cpu, RA.v.u);
                 cpu->gc_suspended--;
             }
-            if (st == KQVM_ARRCOPY_HEAP) COMPACT_RETRY_OR_FAULT(1);    /* on the copy already in R[A]: its elements still shared, copied again */
+            if (st == KQVM_ARRCOPY_HEAP) { kqvm_cpu_signal_heap_exhausted(cpu); COMPACT_RETRY_OR_FAULT(1); }   /* on the copy already in R[A]: its elements still shared, copied again */
             if (st == KQVM_ARRCOPY_TOO_DEEP) THROW_NAMED("koloq_clone_exception", AOWN_TOO_DEEP);
             if (st != KQVM_ARRCOPY_OK) FAULT();
         }
