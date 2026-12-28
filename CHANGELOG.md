@@ -14,6 +14,11 @@ What the next published build brings, gathered here until it is cut.
   after its compactions stopped with `KQVM-E304 fault at opcode 0xC6`. It now stops with
   `KQVM-E302 out of heap ... retry with a larger --heap-size`, as on its first attempt. No
   rebuild needed.
+- **A receive no longer stops the program out of heap on a fragmented heap**: `recv`, `peek`
+  and `recv_from` of a socket, and the receives of TLS, stopped with `KQVM-E302` when no free
+  block held the bytes received, however much of the heap was free (102 KiB of 1 MiB live, the
+  largest free block 15 KiB for 16 KiB asked). The heap is compacted for them, as for a file
+  read. No rebuild needed.
 - **A link closed here says `closed by this node`, every time**: now and then, `close()`
   ended in `lost` with `the control lane failed` (status lost, not closed). The ACK of a frame
   read just before the CLOSE could still be written once the peer had closed in answer, and
