@@ -173,6 +173,11 @@ section defines what a program observes.
    are written), or zero when it has none. A renamed type or field is a new one. *(tested
    by `vm/serialize_writer_writes_the_first_version`,
    `vm/serialize_the_second_version_reads_the_first`)*
+   **A `#flags` value** (3.11 rule 6) that is no member is written as the set of the members
+   that name its bits, and read as the OR of the reader's members of those names; a reader
+   whose enum is not `#flags` refuses it. A value with a bit no member can name (a bit of no
+   member, or only of a member with bits the value lacks) is refused when it is written,
+   naming the value and those bits. *(tested by `serialize/flags`)*
    **A variant is read by its arms' shapes.** A field of a variant type, an element of an
    array of variants or a value of a map of variants is read when the reader declares a
    variant there too: the arm the value uses is looked for among the reader's arms by its

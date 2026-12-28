@@ -124,6 +124,7 @@ program that writes and the program that reads:
 | an enum's members are in another order | nothing: a member is read by its name |
 | a field's type changed | refused: `Account.balance: its type is not the same here` |
 | an enum member present in the stream was renamed or removed | refused: `Level.GOLD: this member is not known here` |
+| a `#flags` enum is no longer `#flags` | a value of one member is read; a combination is refused: its type is not the same here |
 | a class of the stream is missing | refused: `Circle: this class is not known here` |
 
 ```koloq no-check
@@ -139,6 +140,11 @@ class Account {
     var currency : string = "EUR"
 }
 ```
+
+A value of a `#flags` enum ([16.9](16-enums.md#169-flags-flags)) is written as the names of
+its members: `Access.READ | Access.EXEC` is read back as the reader's `READ | EXEC`. A value
+with a bit that no member can name (such as `~Access.READ`, whose bits go past the members) is
+refused by `serialize`.
 
 A field marked `transient` is neither written nor read: after reading, it holds the value
 its declaration gives it.
@@ -161,6 +167,8 @@ there is one:
 | `A: this class is not known here` | The stream holds an instance of class `A`, which the reading program lacks. |
 | `A.f: its type is not the same here` | The field `f` of `A` has another type in the reading program. |
 | `E.M: this member is not known here` | The stream holds the member `M` of the enum `E`, which the reading program's `E` lacks. |
+| `E: its type is not the same here: a set of members, and the enum is not #flags` | The stream holds a combination of `#flags` members, and the reading program's `E` is a plain enum. |
+| `the value 9 of the enum E has bits (8) that no member can name` | (`serialize`) A `#flags` value holds a bit that no set of its members gives. |
 | `A.f: a function cannot be serialized` | (`serialize`) The field `f` of `A` holds a function; the same for a pointer, a future, an actor. |
 | `` `A` is an exclusive class: it is not serialized (it holds `B` in `A.f`) `` | (`serialize`) The value holds an object of an exclusive class ([31.11](31-classes.md#3111-objects-never-copied-exclusive-class)): a file, a socket, a process belongs to this process. The part in parentheses says why `A` is exclusive, when it is so by what it holds. |
 | `a truncated or corrupt stream` | The values are cut short or malformed. |
