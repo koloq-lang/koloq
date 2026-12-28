@@ -9,6 +9,11 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A receive no longer stops the program out of heap on a fragmented heap**: `recv`, `peek`
+  and `recv_from` of a socket, and the receives of TLS, stopped with `KQVM-E302` when no free
+  block held the bytes received, however much of the heap was free (102 KiB of 1 MiB live, the
+  largest free block 15 KiB for 16 KiB asked). The heap is compacted for them, as for a file
+  read. No rebuild needed.
 - **A link closed here says `closed by this node`, every time**: now and then, `close()`
   ended in `lost` with `the control lane failed` (status lost, not closed). The ACK of a frame
   read just before the CLOSE could still be written once the peer had closed in answer, and
