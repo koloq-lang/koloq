@@ -9,6 +9,11 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A link closed here says `closed by this node`, every time**: now and then, `close()`
+  ended in `lost` with `the control lane failed` (status lost, not closed). The ACK of a frame
+  read just before the CLOSE could still be written once the peer had closed in answer, and
+  its failure was told as a loss. Once `close` has begun, a lane failing on either side of
+  the link (read or write) is the close this node asked for. No rebuild needed.
 - **A program that ends while a stopped actor's blocking call is still under way no longer
   crashes**: `lang.actor.stop` of an actor in `time.sleep`, or in a blocking read or accept,
   abandons the call, which goes on by itself. When it ended while the program did, it delivered

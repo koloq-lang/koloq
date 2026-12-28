@@ -5,7 +5,7 @@
  * node of the greater identity, refused for another node, a lane taken for the other, another
  * link named on the data lane, another version; a frame read and given out, a frame on the
  * wrong lane, CLOSE from the peer, a lane closed by the peer, `close` here (CLOSE written, both
- * connections shut), each loss told once; the data lane: frames given out whole and in the order
+ * connections shut), a write failing after this node's CLOSE still its close, each loss told once; the data lane: frames given out whole and in the order
  * of their numbers, in chunks, acknowledged, refused past the largest message, a number twice or a
  * chunk out of its rank losing the link; frames posted, numbered, written whole or in chunks with
  * the small ones between, kept to their ACK, a full queue refusing at once; a HEARTBEAT written on
@@ -20,6 +20,10 @@
 #include "kqvm/link.h"
 #include "kqvm/pal.h"
 #include "test_socketpair.h"
+
+#ifndef _WIN32
+#include <sys/socket.h>
+#endif
 
 static int failures = 0;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; printf("  FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -461,6 +465,51 @@ static void test_frames_and_losses(void) {
     CHECK(!kqvm_link_is_open(h), "lost unwatched");
 }
 
+#ifndef _WIN32
+/* The peer answering a CLOSE by shutting the reading side of its control end first: a write of
+ * the link fails there while its readers see no end yet -- the order in which an ACK written just
+ * after the CLOSE meets the peer's close (net.link's link_counts, now and then). */
+typedef struct {
+    pairs_t* p;
+    uint64_t h;
+    long first_len;
+    int sent;
+} half_closer_t;
+
+static void half_closer_run(void* raw) {
+    half_closer_t* c = (half_closer_t*)raw;
+    uint8_t first[64];
+    c->first_len = pal_socket_recv(c->p->control[1], first, sizeof first);
+    (void)shutdown(c->p->control[1], SHUT_RD);
+    kqvm_frame_buf_t f;
+    kqvm_frame_buf_init(&f);
+    kqvm_frame_write_ack(&f, 0);
+    c->sent = kqvm_link_send(c->h, f.data, f.len);
+    kqvm_frame_buf_free(&f);
+    pal_socket_shutdown(c->p->control[1]);
+    pal_socket_shutdown(c->p->data[1]);
+}
+
+static void test_write_after_close(void) {
+    printf("a write failing after this node's CLOSE: closed by this node\n");
+    pairs_t p;
+    uint64_t h = open_link(&p);
+    half_closer_t c = {&p, h, 0, -1};
+    pal_thread_t* t = pal_thread_create(half_closer_run, &c);
+    kqvm_link_close(h);
+    pal_thread_join(t);
+    CHECK(c.first_len == 5, "CLOSE read: %ld", c.first_len);
+    CHECK(c.sent == 0, "the write after the peer's close failed");
+    CHECK(wait_for(&g_lost_count, 1), "lost, told");
+    CHECK(g_lost_status == KQVM_LINK_CLOSED, "closed, status %d", g_lost_status);
+    char reason[KQVM_LINK_REASON_MAX];
+    CHECK(kqvm_link_reason(h, reason, sizeof reason) && strcmp(reason, "closed by this node") == 0, "why: %s", reason);
+    pal_sleep_ms(100);
+    CHECK(g_lost_count == 1, "told once: %d", g_lost_count);
+    pairs_close_peer(&p);
+}
+#endif
+
 /* Waits for the link's queue to hold `frames` frames, 5 s at most. */
 static int wait_queued(uint64_t h, size_t frames) {
     for (int i = 0; i < 250; i++) {
@@ -860,6 +909,9 @@ int main(void) {
     test_handshake();
     test_refusals();
     test_frames_and_losses();
+#ifndef _WIN32
+    test_write_after_close();
+#endif
     test_coming_in();
     test_going_out();
     test_interleaving();
