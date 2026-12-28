@@ -362,5 +362,7 @@ incr count
 puts "run_tty: $count case(s) passed"
 TCL
 
-# a fixed size and a plain terminal, whatever the caller's
-COLUMNS=80 LINES=24 TERM=xterm expect -f "$WORK/keys.exp" "$KOLOQ_STD_BIN/kqvm" "$WORK/editor.kqx"
+# a fixed size and a plain terminal, whatever the caller's; and the script read as the UTF-8 it
+# is: with no locale (a CI container), expect reads it in Latin-1 and its non-ASCII text differs
+COLUMNS=80 LINES=24 TERM=xterm expect -c 'encoding system utf-8; fconfigure stdout -encoding utf-8' \
+    -f "$WORK/keys.exp" "$KOLOQ_STD_BIN/kqvm" "$WORK/editor.kqx"

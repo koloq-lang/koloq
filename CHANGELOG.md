@@ -72,6 +72,11 @@ What the next published build brings, gathered here until it is cut.
   vanished at the next `LineReader.read_line`. It now stays for the next read, of
   `term.read_key`, `term.read_password` or the standard input. This is the VM's doing: it
   takes a VM of this build.
+- **Under Linux, a line typed ahead in raw mode ends for the standard input**: when lines
+  were pasted at a `shell.LineReader` prompt, a following `io.read_line` got the next line
+  without its end and waited for another Enter. Raw mode now keeps the terminal's
+  translation of Enter's carriage return into a newline, so `term.read_key` gives `"\n"` as
+  the `text` of `Enter`, where it gave `"\r"` (its `key` and `ch` are unchanged).
 - **A tuple crosses from one node to another**: a call to an actor of another node that returned
   a tuple -- alone, or in an array -- ended in `RemoteFailureException` (`the reply cannot be
   read`), and a call that gave one as an argument was refused on the actor's node. The node that
