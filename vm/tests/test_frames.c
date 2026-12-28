@@ -161,7 +161,7 @@ static void test_values(void) {
     /* in B: the same values */
     kqvm_val_t got[5];
     b.gc_suspended++;
-    int read = written && kqvm_frame_values_read(&b, 0, bytes, len, 5, got, why, sizeof why);
+    int read = written && kqvm_frame_values_read(&b, 0, bytes, len, 5, NULL, got, why, sizeof why);
     CHECK(read, "values read: %s", why);
     if (read) {
         CHECK(got[0].as.i64 == 7, "int64: %lld", (long long)got[0].as.i64);
@@ -187,8 +187,8 @@ static void test_values(void) {
         memcpy(bad, bytes, len);
         bad[4 + 16 + 4 + 2] ^= 0x5A;               /* inside the first record's bytes */
         b.gc_suspended++;
-        CHECK(!kqvm_frame_values_read(&b, 0, bad, len, 5, got, why, sizeof why), "a record changed is refused");
-        CHECK(!kqvm_frame_values_read(&b, 0, bytes, len - 1, 5, got, why, sizeof why), "cut short is refused");
+        CHECK(!kqvm_frame_values_read(&b, 0, bad, len, 5, NULL, got, why, sizeof why), "a record changed is refused");
+        CHECK(!kqvm_frame_values_read(&b, 0, bytes, len - 1, 5, NULL, got, why, sizeof why), "cut short is refused");
         b.gc_suspended--;
         free(bad);
     }
