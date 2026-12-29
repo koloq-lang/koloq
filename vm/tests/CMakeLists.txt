@@ -144,16 +144,26 @@ endif()
 # the call out of the assert, is the better long-term shape but is not what
 # makes this build correct today.
 # Under MSVC, NDEBUG is taken out of this directory's flags rather than undefined per
-# target: /UNDEBUG after the configuration's /DNDEBUG makes cl warn (D9025). The
-# variables are this directory's, so the cores and the tools keep their flags.
+# target: /UNDEBUG after the configuration's /DNDEBUG makes cl warn (D9025). Every
+# configuration's flags, for a multi-config generator builds any of them. The variables
+# are this directory's, so the cores and the tools keep their flags.
 if(MSVC)
-  string(TOUPPER "${CMAKE_BUILD_TYPE}" kqvm_build_type)
-  foreach(kqvm_flags CMAKE_C_FLAGS CMAKE_C_FLAGS_${kqvm_build_type})
+  set(kqvm_flags_variables CMAKE_C_FLAGS)
+  foreach(kqvm_config IN LISTS CMAKE_CONFIGURATION_TYPES CMAKE_BUILD_TYPE)
+    string(TOUPPER "${kqvm_config}" kqvm_config)
+    list(APPEND kqvm_flags_variables CMAKE_C_FLAGS_${kqvm_config})
+  endforeach()
+  foreach(kqvm_flags IN LISTS kqvm_flags_variables)
     string(REGEX REPLACE "(^| )[/-]DNDEBUG( |$)" " " ${kqvm_flags} "${${kqvm_flags}}")
   endforeach()
 else()
   get_property(kqvm_test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
   foreach(kqvm_test_target IN LISTS kqvm_test_targets)
+    # Only what compiles.
+    get_target_property(kqvm_test_target_type ${kqvm_test_target} TYPE)
+    if(kqvm_test_target_type STREQUAL "UTILITY")
+      continue()
+    endif()
     target_compile_options(${kqvm_test_target} PRIVATE -UNDEBUG)
   endforeach()
 endif()
