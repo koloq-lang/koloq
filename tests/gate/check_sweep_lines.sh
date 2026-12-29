@@ -88,8 +88,9 @@ expect "stopped" "$WORK/stopped.out" yes "rel: FAILED: the sweep gave no result"
 expect "empty" "$WORK/empty.out" yes "rel: FAILED: the sweep gave no result"
 expect "missing" "$WORK/none.out" yes "rel: FAILED: the sweep gave no result"
 
-# The verdict of run_checks.sh finds the failure in every case that must fail.
-FAILURES='KO|FAILED|ko=[1-9]|[1-9][0-9]* change\(s\)|DIFFERS|: [A-Z_]+ -> [A-Z_]+'
+# The verdict of run_checks.sh finds the failure in every case that must fail (its pattern,
+# KQ_GATE_FAILURES of tests/lib/sweep.sh).
+FAILURES="$KQ_GATE_FAILURES"
 for f in nul nobase nopass stopped empty none; do
     CASES=$((CASES + 1))
     if ! grep -a -E -q "$FAILURES" <<<"$(kq_sweep_lines "rel:" "$WORK/$f.out")"; then

@@ -292,7 +292,8 @@ elif [ "$SUITE" -eq 0 ]; then echo "native suite: PASSED"; else echo "native sui
 # The gate prints counts next to what is expected: a line that does not hold
 # its expected counts is what failed.
 # A sweep's changed case ("  <id>: PASS -> FAULT") is a failure line too: it names what moved.
-FAILURES='KO|FAILED|ko=[1-9]|[1-9][0-9]* change\(s\)|DIFFERS|: [A-Z_]+ -> [A-Z_]+'
+source "$HERE/lib/sweep.sh"
+FAILURES="$KQ_GATE_FAILURES"
 GATE=0
 if grep -a -E -q "$FAILURES" "$WORK/gate.out"; then
     echo "gate: FAILED"

@@ -102,7 +102,8 @@ fi
 echo "=== verdict ($((SECONDS - START)) s) ==="
 if [ "$SUITE_HERE" -eq 0 ]; then echo "native suite: not in this part"
 elif [ "$SUITE" -eq 0 ]; then echo "native suite: PASSED"; else echo "native suite: FAILED"; fi
-FAILURES='KO|FAILED|ko=[1-9]|[1-9][0-9]* change\(s\)|DIFFERS|: [A-Z_]+ -> [A-Z_]+'
+source "$HERE/lib/sweep.sh"
+FAILURES="$KQ_GATE_FAILURES"
 GATE=0
 if grep -a -E -q "$FAILURES" "$WORK/gate.out"; then
     echo "gate: FAILED"
