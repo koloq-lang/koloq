@@ -1,6 +1,6 @@
 /* Copyright (c) 2026 Koloq contributors
  * SPDX-License-Identifier: MIT OR Apache-2.0 */
-/* `process` (16 ids, `0x1001`-`0x1010`): launching and
+/* `process` (23 ids, `0x1001`-`0x1017`): launching and
  * communicating with subprocesses. Every OS interaction goes
  * through the PAL's child-process and descriptor families (pal.h):
  * fork/execvp/waitpid/kill/poll on POSIX, CreateProcessW and friends on
@@ -70,6 +70,14 @@
  *     SIGTERM happens to be 15 on
  *     both Linux and macOS, so `signalled_signal_number=15` in the real
  *     conformance program's own `.ref` is platform-stable.
+ *   - A child started on a pseudo-terminal (`proc_pty_start`, pal_pty_spawn) is an
+ *     entry of the same table, with its terminal (`pty`) and no pipe: wait, kill,
+ *     terminate, signal and pid are the natives of any child, and it leads its own
+ *     process group. Its terminal is read and written as BYTES (`array<uint8>`): a
+ *     chunk may end in the middle of an escape sequence or of a UTF-8 character,
+ *     which only the caller can put together again. `proc_pty_read`, `_ready`
+ *     (with a delay) and `_write` are blocking calls; a hang-up (`proc_pty_close`)
+ *     from the thread of another actor ends them (pal.h).
  */
 #include "kqvm/native.h"
 
@@ -98,6 +106,13 @@
 #define KQVM_NATIVE_ID_PROC_START_GROUP 0x100Eu
 #define KQVM_NATIVE_ID_PROC_TERMINATE 0x100Fu
 #define KQVM_NATIVE_ID_PROC_SIGNAL_OF 0x1010u
+#define KQVM_NATIVE_ID_PROC_PTY_START 0x1011u
+#define KQVM_NATIVE_ID_PROC_PTY_READ 0x1012u
+#define KQVM_NATIVE_ID_PROC_PTY_WRITE 0x1013u
+#define KQVM_NATIVE_ID_PROC_PTY_RESIZE 0x1014u
+#define KQVM_NATIVE_ID_PROC_PTY_READY 0x1015u
+#define KQVM_NATIVE_ID_PROC_PTY_CLOSE 0x1016u
+#define KQVM_NATIVE_ID_PROC_PTY_AVAILABLE 0x1017u
 
 #define KQVM_PROC_STDIO_INHERIT 0
 #define KQVM_PROC_STDIO_PIPE 1
@@ -107,6 +122,7 @@
 
 typedef struct {
     pal_process_t* proc;
+    pal_pty_t* pty; /* its pseudo-terminal (proc_pty_start), NULL for a child on pipes */
     int stdin_fd;  /* parent's write end, -1 if not piped */
     int stdout_fd; /* parent's read end, -1 if not piped */
     int stderr_fd; /* parent's read end, -1 if not piped */
@@ -118,7 +134,7 @@ typedef struct {
     size_t comm_stdout_len;
     uint8_t* comm_stderr;
     size_t comm_stderr_len;
-    uint32_t refs; /* the objects that own it: Child, ChildStdin, ChildStdout (gc.h) */
+    uint32_t refs; /* the objects that own it: Child, ChildStdin, ChildStdout, Pty, PtyReader (gc.h) */
 } kqvm_proc_child_t;
 
 static pal_mutex_t* g_kqvm_proc_mutex = NULL;
@@ -145,6 +161,7 @@ void kqvm_process_module_destroy(void) {
         pal_fd_close(c->stdin_fd);
         pal_fd_close(c->stdout_fd);
         pal_fd_close(c->stderr_fd);
+        pal_pty_free(c->pty);
         pal_process_free(c->proc);
         free(c->comm_stdout);
         free(c->comm_stderr);
@@ -211,6 +228,7 @@ static void kqvm_proc_release(uint64_t handle) {
         pal_fd_close(gone->stdin_fd);
         pal_fd_close(gone->stdout_fd);
         pal_fd_close(gone->stderr_fd);
+        pal_pty_free(gone->pty);   /* hangs the terminal up: its session gets SIGHUP */
         pal_process_free(gone->proc);
         free(gone->comm_stdout);
         free(gone->comm_stderr);
@@ -344,6 +362,9 @@ typedef struct {
     int32_t stderr_mode;
     int is_shell;
     int new_group;
+    int on_pty;    /* proc_pty_start: on a pseudo-terminal of pty_cols x pty_rows */
+    int32_t pty_cols;
+    int32_t pty_rows;
 } kqvm_proc_start_ctx_t;
 
 static void kqvm_proc_start_ctx_free(kqvm_proc_start_ctx_t* ctx) {
@@ -410,8 +431,10 @@ static kqvm_val_t kqvm_proc_start_work(kqvm_cpu_t* cpu, void* raw_ctx, int* out_
      */
     pal_flush_stdout();
 
-    int parent_fds[3];
-    pal_process_t* proc = pal_process_spawn(&spec, parent_fds);
+    int parent_fds[3] = {-1, -1, -1};
+    pal_pty_t* pty = NULL;
+    pal_process_t* proc = ctx->on_pty ? pal_pty_spawn(&spec, ctx->pty_cols, ctx->pty_rows, &pty)
+                                      : pal_process_spawn(&spec, parent_fds);
     int cause = errno; /* why the spawn failed: kqvm_cpu_blocking_start reads it after this work */
 
     if (envp != NULL) {
@@ -428,6 +451,7 @@ static kqvm_val_t kqvm_proc_start_work(kqvm_cpu_t* cpu, void* raw_ctx, int* out_
 
     kqvm_proc_child_t* c = (kqvm_proc_child_t*)malloc(sizeof(kqvm_proc_child_t));
     c->proc = proc;
+    c->pty = pty;
     c->stdin_fd = parent_fds[0];
     c->stdout_fd = parent_fds[1];
     c->stderr_fd = parent_fds[2];
@@ -497,6 +521,9 @@ static int kqvm_native_proc_start_common(kqvm_cpu_t* cpu, uint32_t native_id, in
     ctx->stderr_mode = (int32_t)stderr_v.as.i64;
     ctx->is_shell = (shell_v.as.i64 != 0);
     ctx->new_group = new_group;
+    ctx->on_pty = 0;
+    ctx->pty_cols = 0;
+    ctx->pty_rows = 0;
 
     free(args_joined);
     free(env_keys_joined);
@@ -1204,6 +1231,293 @@ static int kqvm_native_proc_pipe_ready(kqvm_cpu_t* cpu) {
     return kqvm_cpu_blocking_start(cpu, KQVM_NATIVE_ID_PROC_PIPE_READY, 1, delta, kqvm_proc_pipe_ready_work, ctx);
 }
 
+/* ---- Pseudo-terminal -------------------------------------------------------
+ * proc_pty_start(prog, args_joined, env_keys_joined, env_vals_joined, cwd,
+ *                is_shell, cols, rows) -> int64: proc_start's, the child's three
+ * standard streams being a new pseudo-terminal of `cols` x `rows` (pal_pty_spawn).
+ * Blocking, as proc_start is.
+ */
+static int kqvm_native_proc_pty_start(kqvm_cpu_t* cpu) {
+    if (kqvm_cpu_blocking_resume(cpu, KQVM_NATIVE_ID_PROC_PTY_START)) {
+        return 1;
+    }
+    kqvm_native_os_error_clear(cpu); /* the work's own cause comes with its result */
+    size_t d;
+    size_t off = 0;
+    char* prog = kqvm_proc_read_string_copy(cpu, off, &d);
+    off += d;
+    size_t args_len, keys_len, vals_len; /* the real lengths: the fields end with NULs */
+    char* args_joined = kqvm_proc_read_string_copy_len(cpu, off, &d, &args_len);
+    off += d;
+    char* env_keys_joined = kqvm_proc_read_string_copy_len(cpu, off, &d, &keys_len);
+    off += d;
+    char* env_vals_joined = kqvm_proc_read_string_copy_len(cpu, off, &d, &vals_len);
+    off += d;
+    char* cwd = kqvm_proc_read_string_copy(cpu, off, &d);
+    off += d;
+    kqvm_val_t shell_v = kqvm_native_read_stack(cpu, off, &d);
+    off += d;
+    kqvm_val_t cols_v = kqvm_native_read_stack(cpu, off, &d);
+    off += d;
+    kqvm_val_t rows_v = kqvm_native_read_stack(cpu, off, &d);
+    size_t delta = off + d;
+
+    kqvm_proc_start_ctx_t* ctx = (kqvm_proc_start_ctx_t*)malloc(sizeof(kqvm_proc_start_ctx_t));
+    ctx->prog = (prog != NULL) ? prog : (char*)calloc(1, 1);
+    ctx->args = kqvm_proc_split_fields(args_joined ? args_joined : "", args_len, &ctx->args_count);
+    ctx->env_keys = kqvm_proc_split_fields(env_keys_joined ? env_keys_joined : "", keys_len, &ctx->env_count);
+    {
+        int env_vals_count = 0;
+        ctx->env_vals = kqvm_proc_split_fields(env_vals_joined ? env_vals_joined : "", vals_len, &env_vals_count);
+    }
+    ctx->cwd = (cwd != NULL) ? cwd : (char*)calloc(1, 1);
+    ctx->stdin_mode = KQVM_PROC_STDIO_INHERIT;
+    ctx->stdout_mode = KQVM_PROC_STDIO_INHERIT;
+    ctx->stderr_mode = KQVM_PROC_STDIO_INHERIT;
+    ctx->is_shell = (shell_v.as.i64 != 0);
+    ctx->new_group = 0;
+    ctx->on_pty = 1;
+    ctx->pty_cols = (int32_t)cols_v.as.i64;
+    ctx->pty_rows = (int32_t)rows_v.as.i64;
+
+    free(args_joined);
+    free(env_keys_joined);
+    free(env_vals_joined);
+
+    return kqvm_cpu_blocking_start(cpu, KQVM_NATIVE_ID_PROC_PTY_START, 1, delta, kqvm_proc_start_work, ctx);
+}
+
+/* The terminal of `handle`, NULL for an unknown handle or a child on pipes. */
+static pal_pty_t* kqvm_proc_pty_of(int64_t handle) {
+    pal_mutex_lock(g_kqvm_proc_mutex);
+    kqvm_proc_child_t* c = kqvm_proc_table_get_locked(handle);
+    pal_pty_t* pty = (c != NULL) ? c->pty : NULL;
+    pal_mutex_unlock(g_kqvm_proc_mutex);
+    return pty;
+}
+
+/* What one proc_pty_read gives at most: `max` is the caller's, and a terminal never has
+ * more than a few kilobytes waiting. */
+#define KQVM_PROC_PTY_READ_MAX (1024 * 1024)
+
+typedef struct {
+    pal_pty_t* pty;
+    int32_t max_bytes;
+} kqvm_proc_pty_read_ctx_t;
+
+static kqvm_val_t kqvm_proc_pty_bytes(kqvm_cpu_t* cpu, const uint8_t* data, size_t len, int* out_faulted) {
+    kqvm_val_t result = kqvm_val_none(); /* read only once created; MSVC C4701 */
+    if (!kqvm_native_new_byte_array(cpu, data, len, &result)) {
+        *out_faulted = 1;
+        cpu->fault_opcode = KQVM_OP_CALLN;
+        cpu->status = KQVM_STATUS_FAULTED;
+        return kqvm_val_address(KQVM_TYPE_ADDRESS, 0);
+    }
+    return result;
+}
+
+static kqvm_val_t kqvm_proc_pty_read_work(kqvm_cpu_t* cpu, void* raw_ctx, int* out_faulted) {
+    kqvm_proc_pty_read_ctx_t* ctx = (kqvm_proc_pty_read_ctx_t*)raw_ctx;
+    pal_pty_t* pty = ctx->pty;
+    int32_t max_bytes = ctx->max_bytes > KQVM_PROC_PTY_READ_MAX ? KQVM_PROC_PTY_READ_MAX : ctx->max_bytes;
+    pal_free(ctx);
+    *out_faulted = 0;
+
+    uint8_t* buf = (uint8_t*)pal_alloc((size_t)max_bytes);
+    long got = pal_pty_read(pty, buf, (size_t)max_bytes);
+    kqvm_val_t result = kqvm_proc_pty_bytes(cpu, buf, got > 0 ? (size_t)got : 0, out_faulted);
+    pal_free(buf);
+    return result;
+}
+
+/* proc_pty_read(handle, max) -> array<uint8>: what the child wrote to its terminal, `max`
+ * bytes at most, waiting for a first byte; empty at the end of the terminal's output
+ * (pal_pty_read), once hung up, and for an unknown handle. Blocking.
+ */
+static int kqvm_native_proc_pty_read(kqvm_cpu_t* cpu) {
+    if (kqvm_cpu_blocking_resume(cpu, KQVM_NATIVE_ID_PROC_PTY_READ)) {
+        return 1;
+    }
+    size_t d0;
+    kqvm_val_t handle_v = kqvm_native_read_stack(cpu, 0, &d0);
+    size_t d1;
+    kqvm_val_t max_v = kqvm_native_read_stack(cpu, d0, &d1);
+    size_t delta = d0 + d1;
+
+    pal_pty_t* pty = kqvm_proc_pty_of(handle_v.as.i64);
+    if (pty == NULL || max_v.as.i64 <= 0) {
+        int faulted = 0;
+        kqvm_val_t empty = kqvm_proc_pty_bytes(cpu, NULL, 0, &faulted);
+        if (faulted) {
+            return 0;
+        }
+        kqvm_native_write_stack(cpu, delta, empty);
+        return 1;
+    }
+    kqvm_proc_pty_read_ctx_t* ctx = (kqvm_proc_pty_read_ctx_t*)pal_alloc(sizeof(kqvm_proc_pty_read_ctx_t));
+    ctx->pty = pty;
+    ctx->max_bytes = max_v.as.i64 > KQVM_PROC_PTY_READ_MAX ? KQVM_PROC_PTY_READ_MAX : (int32_t)max_v.as.i64;
+    return kqvm_cpu_blocking_start(cpu, KQVM_NATIVE_ID_PROC_PTY_READ, 1, delta, kqvm_proc_pty_read_work, ctx);
+}
+
+typedef struct {
+    pal_pty_t* pty;
+    uint8_t* data;
+    size_t len;
+} kqvm_proc_pty_write_ctx_t;
+
+static kqvm_val_t kqvm_proc_pty_write_work(kqvm_cpu_t* cpu, void* raw_ctx, int* out_faulted) {
+    (void)cpu;
+    kqvm_proc_pty_write_ctx_t* ctx = (kqvm_proc_pty_write_ctx_t*)raw_ctx;
+    *out_faulted = 0;
+    int ok = pal_pty_write_all(ctx->pty, ctx->data, ctx->len);
+    int cause = errno; /* why it failed: kqvm_cpu_blocking_start reads it after this work */
+    free(ctx->data);
+    pal_free(ctx);
+    errno = cause;
+    return kqvm_val_bool(ok);
+}
+
+/* proc_pty_write(handle, data: array<uint8>) -> bool: all of `data` written as the
+ * terminal's input, waiting for room (pal_pty_write_all); false when it could not all be
+ * written (the os error says why), and for an unknown handle. Blocking: the bytes are
+ * copied out of the heap first, as a socket's are.
+ */
+static int kqvm_native_proc_pty_write(kqvm_cpu_t* cpu) {
+    if (kqvm_cpu_blocking_resume(cpu, KQVM_NATIVE_ID_PROC_PTY_WRITE)) {
+        return 1;
+    }
+    kqvm_native_os_error_clear(cpu); /* the work's own cause comes with its result */
+    size_t d0;
+    kqvm_val_t handle_v = kqvm_native_read_stack(cpu, 0, &d0);
+    size_t d1;
+    kqvm_val_t arr_v = kqvm_native_read_stack(cpu, d0, &d1);
+    size_t delta = d0 + d1;
+
+    const uint8_t* data = NULL;
+    uint32_t len = 0;
+    if (arr_v.as.u64 != 0) {
+        kqvm_array_view_t view;
+        if (!kqvm_array_load(cpu, arr_v.as.u64, &view)) {
+            cpu->fault_opcode = KQVM_OP_CALLN;
+            cpu->status = KQVM_STATUS_FAULTED;
+            return 0;
+        }
+        data = kqvm_obj_at(cpu->mem, view.elements_off);
+        len = view.size;
+    }
+    pal_pty_t* pty = kqvm_proc_pty_of(handle_v.as.i64);
+    if (pty == NULL) {
+        kqvm_native_write_stack(cpu, delta, kqvm_val_bool(0));
+        return 1;
+    }
+    if (len == 0) {
+        kqvm_native_write_stack(cpu, delta, kqvm_val_bool(1));
+        return 1;
+    }
+    uint8_t* copy = (uint8_t*)malloc(len);
+    if (copy == NULL) {
+        kqvm_native_write_stack(cpu, delta, kqvm_val_bool(0));
+        return 1;
+    }
+    memcpy(copy, data, len);
+    kqvm_proc_pty_write_ctx_t* ctx = (kqvm_proc_pty_write_ctx_t*)pal_alloc(sizeof(kqvm_proc_pty_write_ctx_t));
+    ctx->pty = pty;
+    ctx->data = copy;
+    ctx->len = len;
+    return kqvm_cpu_blocking_start(cpu, KQVM_NATIVE_ID_PROC_PTY_WRITE, 1, delta, kqvm_proc_pty_write_work, ctx);
+}
+
+/* proc_pty_resize(handle, cols, rows) -> bool: the terminal's new size, which the child
+ * is told (pal_pty_resize); false when refused (the os error says why). */
+static int kqvm_native_proc_pty_resize(kqvm_cpu_t* cpu) {
+    size_t d0;
+    kqvm_val_t handle_v = kqvm_native_read_stack(cpu, 0, &d0);
+    size_t d1;
+    kqvm_val_t cols_v = kqvm_native_read_stack(cpu, d0, &d1);
+    size_t d2;
+    kqvm_val_t rows_v = kqvm_native_read_stack(cpu, d0 + d1, &d2);
+    size_t delta = d0 + d1 + d2;
+
+    pal_pty_t* pty = kqvm_proc_pty_of(handle_v.as.i64);
+    kqvm_native_os_error_begin(cpu);
+    int64_t cols = cols_v.as.i64;
+    int64_t rows = rows_v.as.i64;
+    int ok = 0;
+    if (pty != NULL && cols >= 1 && rows >= 1 && cols <= 32767 && rows <= 32767) {
+        ok = pal_pty_resize(pty, (int)cols, (int)rows);
+        if (!ok) {
+            kqvm_native_os_error_capture(cpu);
+        }
+    }
+    kqvm_native_write_stack(cpu, delta, kqvm_val_bool(ok));
+    return 1;
+}
+
+typedef struct {
+    pal_pty_t* pty;
+    int64_t timeout_ms;
+} kqvm_proc_pty_ready_ctx_t;
+
+static kqvm_val_t kqvm_proc_pty_ready_work(kqvm_cpu_t* cpu, void* raw_ctx, int* out_faulted) {
+    (void)cpu;
+    kqvm_proc_pty_ready_ctx_t* ctx = (kqvm_proc_pty_ready_ctx_t*)raw_ctx;
+    int ready = pal_pty_ready(ctx->pty, ctx->timeout_ms);
+    pal_free(ctx);
+    *out_faulted = 0;
+    return kqvm_val_bool(ready);
+}
+
+/* proc_pty_ready(handle, timeout_ms) -> bool: whether a proc_pty_read returns at once --
+ * bytes are waiting, or the output has ended -- after `timeout_ms` at most
+ * (pal_pty_ready). Blocking when it may wait; true for an unknown handle (its read
+ * returns at once).
+ */
+static int kqvm_native_proc_pty_ready(kqvm_cpu_t* cpu) {
+    if (kqvm_cpu_blocking_resume(cpu, KQVM_NATIVE_ID_PROC_PTY_READY)) {
+        return 1;
+    }
+    size_t d0;
+    kqvm_val_t handle_v = kqvm_native_read_stack(cpu, 0, &d0);
+    size_t d1;
+    kqvm_val_t timeout_v = kqvm_native_read_stack(cpu, d0, &d1);
+    size_t delta = d0 + d1;
+
+    pal_pty_t* pty = kqvm_proc_pty_of(handle_v.as.i64);
+    if (pty == NULL) {
+        kqvm_native_write_stack(cpu, delta, kqvm_val_bool(1));
+        return 1;
+    }
+    if (timeout_v.as.i64 <= 0) {
+        /* A poll that cannot wait: answered here, no blocking job. */
+        kqvm_native_write_stack(cpu, delta, kqvm_val_bool(pal_pty_ready(pty, 0)));
+        return 1;
+    }
+    kqvm_proc_pty_ready_ctx_t* ctx = (kqvm_proc_pty_ready_ctx_t*)pal_alloc(sizeof(kqvm_proc_pty_ready_ctx_t));
+    ctx->pty = pty;
+    ctx->timeout_ms = timeout_v.as.i64;
+    return kqvm_cpu_blocking_start(cpu, KQVM_NATIVE_ID_PROC_PTY_READY, 1, delta, kqvm_proc_pty_ready_work, ctx);
+}
+
+/* proc_pty_close(handle) -> void: hangs the terminal up (pal_pty_hangup). The entry and
+ * its child stay: wait, kill and terminate still answer. */
+static int kqvm_native_proc_pty_close(kqvm_cpu_t* cpu) {
+    size_t d0;
+    kqvm_val_t handle_v = kqvm_native_read_stack(cpu, 0, &d0);
+    (void)d0;
+    pal_pty_t* pty = kqvm_proc_pty_of(handle_v.as.i64);
+    if (pty != NULL) {
+        pal_pty_hangup(pty);
+    }
+    return 1;
+}
+
+/* proc_pty_available() -> bool: whether this system has pseudo-terminals. */
+static int kqvm_native_proc_pty_available(kqvm_cpu_t* cpu) {
+    kqvm_native_write_stack(cpu, 0, kqvm_val_bool(pal_pty_available()));
+    return 1;
+}
+
 int kqvm_native_dispatch_process(kqvm_cpu_t* cpu, uint32_t native_id) {
     switch (native_id) {
         case KQVM_NATIVE_ID_PROC_START: return kqvm_native_proc_start(cpu);
@@ -1222,6 +1536,13 @@ int kqvm_native_dispatch_process(kqvm_cpu_t* cpu, uint32_t native_id) {
         case KQVM_NATIVE_ID_PROC_START_GROUP: return kqvm_native_proc_start_group(cpu);
         case KQVM_NATIVE_ID_PROC_TERMINATE: return kqvm_native_proc_terminate(cpu);
         case KQVM_NATIVE_ID_PROC_SIGNAL_OF: return kqvm_native_proc_signal_of(cpu);
+        case KQVM_NATIVE_ID_PROC_PTY_START: return kqvm_native_proc_pty_start(cpu);
+        case KQVM_NATIVE_ID_PROC_PTY_READ: return kqvm_native_proc_pty_read(cpu);
+        case KQVM_NATIVE_ID_PROC_PTY_WRITE: return kqvm_native_proc_pty_write(cpu);
+        case KQVM_NATIVE_ID_PROC_PTY_RESIZE: return kqvm_native_proc_pty_resize(cpu);
+        case KQVM_NATIVE_ID_PROC_PTY_READY: return kqvm_native_proc_pty_ready(cpu);
+        case KQVM_NATIVE_ID_PROC_PTY_CLOSE: return kqvm_native_proc_pty_close(cpu);
+        case KQVM_NATIVE_ID_PROC_PTY_AVAILABLE: return kqvm_native_proc_pty_available(cpu);
         default:
             cpu->fault_opcode = KQVM_OP_CALLN;
             cpu->status = KQVM_STATUS_FAULTED;

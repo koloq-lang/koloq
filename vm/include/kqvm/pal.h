@@ -593,6 +593,54 @@ int pal_process_end_signal(const pal_process_t* p);
 /* Releases the record; does not stop the child. NULL is ignored. */
 void pal_process_free(pal_process_t* p);
 
+/* ---- Pseudo-terminals -----------------------------------------------------------
+ * For `process`: a child whose three standard streams are a terminal this process holds
+ * the other side of -- what a full-screen program needs to run. POSIX: posix_openpt, and
+ * the child leads a session of its own with the terminal as its controlling terminal
+ * (setsid, TIOCSCTTY), hence a process group of its own. Windows: a pseudo-console
+ * (CreatePseudoConsole, Windows 10 1809), looked up when first asked for.
+ *
+ * The terminal's output ends once the child has ended and what it wrote has been read:
+ * the same on every system, where the systems differ (Linux ends it when the last process
+ * holding the terminal closes it, macOS drops what is unread then, a pseudo-console never
+ * ends it by itself). What the child left running is cut off from then on.
+ *
+ * One thread may read (pal_pty_read, pal_pty_ready) while another writes, resizes or hangs
+ * up: a hang-up ends the calls under way within a few tens of milliseconds, and the system's
+ * handles are closed once the last of them has returned. */
+typedef struct pal_pty pal_pty_t;
+
+/* Whether this system has pseudo-terminals. */
+int pal_pty_available(void);
+
+/* Starts `spec`'s program on a new pseudo-terminal of `cols` x `rows`; spec->stdio and
+ * spec->new_group are not read. The child's record, and the terminal in *out_pty; NULL when
+ * it could not be started (errno / the system's last error says why). */
+pal_process_t* pal_pty_spawn(const pal_spawn_spec_t* spec, int cols, int rows, pal_pty_t** out_pty);
+
+/* Reads what the child wrote: waits for it, then the bytes read (> 0); 0 at the end of the
+ * terminal's output or once hung up. */
+long pal_pty_read(pal_pty_t* t, void* buf, size_t len);
+
+/* Whether pal_pty_read returns at once (bytes are waiting, or the output has ended), after
+ * waiting `timeout_ms` at most. */
+int pal_pty_ready(pal_pty_t* t, int64_t timeout_ms);
+
+/* Writes all of `data` as the terminal's input, waiting for room. 1, or 0 when it could not
+ * all be written: hung up, or the child ended without reading it (errno). */
+int pal_pty_write_all(pal_pty_t* t, const void* data, size_t len);
+
+/* Changes the terminal's size; the child is told (SIGWINCH on POSIX). 1/0. */
+int pal_pty_resize(pal_pty_t* t, int cols, int rows);
+
+/* Hangs the terminal up: its session gets SIGHUP on POSIX, the processes attached to the
+ * pseudo-console are ended on Windows. Reads then return 0, writes and resizes fail. */
+void pal_pty_hangup(pal_pty_t* t);
+
+/* Hangs up if not done, and releases the record. To be called before pal_process_free of
+ * its child, with no call under way. NULL is ignored. */
+void pal_pty_free(pal_pty_t* t);
+
 /* ---- Terminal ------------------------------------------------------------------
  * For `term`. On POSIX these are isatty, ioctl(TIOCGWINSZ), termios
  * and select. On Windows the console

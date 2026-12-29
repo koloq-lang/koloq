@@ -6,6 +6,7 @@ This demo illustrates how to spawn and communicate with OS-level subprocesses us
 2. **Synchronous Execution & Output Capture**: Running commands to completion with `.output()` and reading structured return codes (`Output.code`).
 3. **Stream Decoding**: Decoding standard output with `process.stdout_string()` and standard error with `process.stderr_string()`.
 4. **Exit Status Diagnostics**: Detecting non-zero status codes from failing subprocesses and handling error diagnostics.
+5. **A Program on a Pseudo-Terminal**: Starting a shell with `start_pty(cols, rows)`, giving the terminal's `PtyReader` to an actor by `mov` while the main types (`write_text`) and resizes (`resize`), and reading the exit code once the output ended.
 
 ## Structure
 - `src/main.kq`: Source program.
