@@ -636,9 +636,15 @@ static int g_pal_win32_stdout_line_flush = 0;
  * the end of the run (pal_console_close). */
 static int g_console_refused = 0;
 
+void pal_output_lost(int err) {
+    if (g_console_refused == 0 && (err == ENOSPC || err == EFBIG)) {
+        g_console_refused = err;
+    }
+}
+
 static void pal_console_check(FILE* f) {
-    if (ferror(f) && g_console_refused == 0 && (errno == ENOSPC || errno == EFBIG)) {
-        g_console_refused = errno;
+    if (ferror(f)) {
+        pal_output_lost(errno);
     }
 }
 

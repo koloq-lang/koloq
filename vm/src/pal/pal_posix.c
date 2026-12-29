@@ -586,8 +586,14 @@ static void pal_console_check(FILE* f) {
     if (errno == EPIPE) {
         signal(SIGPIPE, SIG_DFL);
         raise(SIGPIPE);
-    } else if (g_console_refused == 0 && (errno == ENOSPC || errno == EDQUOT || errno == EFBIG)) {
-        g_console_refused = errno;
+    } else {
+        pal_output_lost(errno);
+    }
+}
+
+void pal_output_lost(int err) {
+    if (g_console_refused == 0 && (err == ENOSPC || err == EDQUOT || err == EFBIG)) {
+        g_console_refused = err;
     }
 }
 

@@ -13,7 +13,7 @@ What the next published build brings, gathered here until it is cut.
   limit, `io.file`'s `write`, `flush`, `sync` and `close` raise `IOException` naming the
   cause (`close` and `write_file` returned as if the bytes were there). The VM ignores
   `SIGXFSZ`, so a write past `ulimit -f` fails with `EFBIG` instead of killing the program.
-  A program whose standard output could not be written ends with a message and the status 1.
+  A program whose standard output, or a file it never closed, could not be written ends with a message and the status 1.
   `log.FileSink` says once on standard error that lines are lost, and the program goes on.
 
 ## 1.0.0-rc.3+b38

@@ -258,6 +258,11 @@ void pal_flush_stdout(void);
  * gives 1 in place of 0; else `code`. */
 int pal_console_close(int code);
 
+/* A buffered write nobody is left to hear about failed with the errno `err` (a file never
+ * closed): pal_console_close counts it as a refused write of the output, under the same
+ * causes. */
+void pal_output_lost(int err);
+
 /* Reads an entire file into a newly pal_alloc'd buffer (caller frees it
  * with pal_free). Returns 1 on success (out_data and out_size are set),
  * 0 on failure (open/read error; both out-params left untouched). This is

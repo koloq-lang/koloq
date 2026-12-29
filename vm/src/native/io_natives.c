@@ -157,7 +157,10 @@ void kqvm_io_module_init(void) {
 void kqvm_io_module_destroy(void) {
     for (size_t i = 0; i < g_kqvm_io_file_slot_count; i++) {
         if (g_kqvm_io_file_slots[i] != NULL) {
-            fclose(g_kqvm_io_file_slots[i]);
+            pal_os_error_clear();
+            if (fclose(g_kqvm_io_file_slots[i]) != 0) {
+                pal_output_lost(pal_os_error_take().code);
+            }
         }
     }
     free(g_kqvm_io_file_slots);
@@ -266,11 +269,14 @@ static void kqvm_io_file_retain(uint64_t handle) {
 
 /* Caller must hold g_kqvm_io_file_mutex, `handle` an open one. Closed under the table lock, so
  * that kqvm_io_flush_outputs never flushes a stream being closed. */
-static void kqvm_io_file_close_locked(int64_t handle) {
+static void kqvm_io_file_close_locked(int64_t handle, int dropped) {
     pal_mutex_lock(g_kqvm_io_table_mutex);
     pal_os_error_clear();
     if (fclose(g_kqvm_io_file_slots[handle - 1]) != 0) {
         kqvm_io_file_failed_locked(handle);   /* what the handle buffered did not reach the file */
+        if (dropped) {
+            pal_output_lost(g_kqvm_io_file_error[handle - 1].code);   /* nobody is told but the end of the run */
+        }
     }
     g_kqvm_io_file_slots[handle - 1] = NULL;
     pal_mutex_unlock(g_kqvm_io_table_mutex);
@@ -285,7 +291,7 @@ static void kqvm_io_file_release(uint64_t handle) {
     pal_mutex_lock(g_kqvm_io_file_mutex);
     if (handle >= 1 && handle <= (uint64_t)g_kqvm_io_file_slot_count && g_kqvm_io_file_refs[handle - 1] > 0 &&
         --g_kqvm_io_file_refs[handle - 1] == 0 && g_kqvm_io_file_slots[handle - 1] != NULL) {
-        kqvm_io_file_close_locked((int64_t)handle);
+        kqvm_io_file_close_locked((int64_t)handle, 1);
     }
     pal_mutex_unlock(g_kqvm_io_file_mutex);
 }
@@ -655,7 +661,7 @@ static int kqvm_native_io_file_close(kqvm_cpu_t* cpu) {
     pal_mutex_lock(g_kqvm_io_file_mutex);
     int64_t handle = handle_v.as.i64;
     if (handle >= 1 && handle <= (int64_t)g_kqvm_io_file_slot_count && g_kqvm_io_file_slots[handle - 1] != NULL) {
-        kqvm_io_file_close_locked(handle);
+        kqvm_io_file_close_locked(handle, 0);
         kqvm_io_file_report_locked(cpu, handle);
     }
     pal_mutex_unlock(g_kqvm_io_file_mutex);
@@ -1751,7 +1757,10 @@ void kqvm_io_flush_outputs(void) {
     pal_mutex_lock(g_kqvm_io_table_mutex);
     for (size_t i = 0; i < g_kqvm_io_file_slot_count; i++) {
         if (g_kqvm_io_file_slots[i] != NULL && g_kqvm_io_file_last[i] == KQVM_IO_WRITE) {
-            fflush(g_kqvm_io_file_slots[i]);
+            pal_os_error_clear();
+            if (fflush(g_kqvm_io_file_slots[i]) != 0) {
+                pal_output_lost(pal_os_error_take().code);
+            }
         }
     }
     pal_mutex_unlock(g_kqvm_io_table_mutex);
