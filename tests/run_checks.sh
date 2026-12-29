@@ -190,8 +190,9 @@ VERSION_OK=1
 DEVENV_OK=1
 LICENSES_OK=1
 MARKS_OK=1
+RELEASE_OK=1
 # The checks of form -- the version constants, the development environment's script, every
-# file licensed, no new mark of history -- at N2 and N3 (and D): a commit cannot push past them,
+# file licensed, no new mark of history, the release script on a stand-in origin and gh -- at N2 and N3 (and D): a commit cannot push past them,
 # and N0 and N1 test what the code does.
 # A part of a split N3 makes them when its KQ_GATE_STEPS names `form`.
 FORM_HERE=1
@@ -203,6 +204,7 @@ if [ "$FORM_HERE" = 1 ] && { [ "$LEVEL" = n2 ] || { [ "$LEVEL" = n3 ] && [ -z "$
     bash tests/devenv/check_devenv.sh || DEVENV_OK=0
     bash tests/license/check_licenses.sh || LICENSES_OK=0
     bash tests/marks/check_marks.sh || MARKS_OK=0
+    bash tests/release/check_release.sh || RELEASE_OK=0
 fi
 # At N3 the gate runs side by side with the native suite: its steps read the C VM, the installed
 # tools and their own builds, never what the suite makes, and a whole N3 took the sum of the
@@ -308,6 +310,10 @@ if [ "$DEVENV_OK" -eq 0 ]; then
 fi
 if [ "$LICENSES_OK" -eq 0 ]; then
     echo "licenses: FAILED -- a file has neither the header nor a REUSE.toml path (tests/license/check_licenses.sh names it)"
+    GATE=1
+fi
+if [ "$RELEASE_OK" -eq 0 ]; then
+    echo "release: FAILED -- tests/release/check_release.sh names the case"
     GATE=1
 fi
 if [ "$MARKS_OK" -eq 0 ]; then

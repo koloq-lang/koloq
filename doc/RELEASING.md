@@ -1,10 +1,59 @@
 # Releasing Koloq
 
 How a build `b<N>` is published, from the commit that cuts it to the channels that carry it.
-Two tools do the work: `build/version.sh release` starts a release on the maintainer's
-machine, and the workflow `published` (`.github/workflows/published.yml`) does what follows
-the publication on GitHub. The version and the build number themselves are described in
-[BUILDING.md](BUILDING.md).
+**A build is published with one script, [`build/release.sh`](#the-script-buildreleasesh)**,
+run on the maintainer's machine. It runs `build/version.sh release`, pushes, starts the
+workflow `release`, publishes the draft it makes and reopens `main`; the workflow `published`
+(`.github/workflows/published.yml`) does what follows the publication on GitHub. The version
+and the build number themselves are described in [BUILDING.md](BUILDING.md).
+
+## The script: `build/release.sh`
+
+```sh
+build/release.sh [--dry-run] [--seed] <version>      # build/release.sh --seed 1.0.0-rc.3
+```
+
+It never waits for a run. Each call reads where the release is, does what can be done now,
+and stops, saying what it waits for. **Run it again with the same arguments** when that has
+ended, as many times as needed, until it says `DONE`.
+
+| exit | meaning |
+|---|---|
+| `0` | the release is finished (with `--dry-run`: the step it would do was printed) |
+| `3` | waiting: the message says for what; run it again after |
+| `1` | failed or refused: the message says why and what to do by hand |
+| `2` | usage |
+
+| option | |
+|---|---|
+| `--dry-run` | prints the state read and the next step; changes nothing, here or on GitHub |
+| `--seed` | once `published` has passed, moves `build/seed.txt` to this build (step 6) |
+
+**What it prints**: `release.sh: state: ...` (`VERSION`, `main` against `origin/main`, the tag
+here and on `origin`), then a line per step, and last `WAITING:`, `FAILED:` or `DONE:`.
+
+**Where it runs**: a clone on `main`, the tree clean, level with `origin/main`, able to build
+the toolchain -- the development environment activated (`KOLOQ_STD_BIN`, `KOLOQ_STD_LIB`,
+`KOLOQ_STD_DOC`; [BUILDING.md](BUILDING.md), section 2), checked before anything is cut --,
+with `gh` signed in with the right to push,
+run workflows and edit releases. Its commits and its tag are authored by
+`Koloq contributors <noreply@koloq.org>`. The first call runs `build/build.sh all`; the
+others take about a minute at most.
+
+**Where the state is**: in facts only, no file of its own -- `VERSION`, the commits and the
+tag here and on `origin`, the runs of the workflows, the release. The notes are kept in
+`target/release-b<N>/notes.md` (not tracked); edit them there before the publication if need
+be.
+
+**What it does by itself, once**: the `release` run is asked for only when none exists for the
+tag, after a green N3 under musl on arm64 on the cut commit; a run that failed **only**
+because macOS had no runner (a macOS job that ran no step) is rerun once
+(`gh run rerun <id> --failed`). Every other failure stops it, naming the jobs.
+
+**What it never does**: force, `reset --hard`, delete a tag or a release. A state it cannot
+read (a tag not pushed while `main` moved, for one) stops it with what to look at.
+
+The sections below are the steps it takes, and what to do by hand when it stops.
 
 ## Before the release
 
@@ -16,6 +65,8 @@ the publication on GitHub. The version and the build number themselves are descr
 - The secrets of the repository are set (see [The secrets](#the-secrets)).
 
 ## 1. Cut and build: `build/version.sh release`
+
+The script's first step:
 
 ```sh
 build/version.sh release 1.0.0-rc.3
@@ -33,10 +84,11 @@ It refuses to start unless:
 Then it runs `build/version.sh set-version <version>`, `build/version.sh cut` (a commit of
 the version files alone, and the tag `b<N>`) and `build/build.sh all`, and writes the
 release notes, from the build's section of `CHANGELOG.md`, into a file
-(`$TMPDIR/koloq-b<N>-notes.md`, or the path given as a second argument).
+(`target/release-b<N>/notes.md` from the script; by hand, `$TMPDIR/koloq-b<N>-notes.md` or the
+path given as a second argument).
 
-**It pushes nothing and starts nothing.** It ends by printing the steps below with their
-exact commands.
+**It pushes nothing and starts nothing**: `build/release.sh` does the steps below. If its build
+fails after the cut, fix it and run `build/release.sh` again: it builds again before it pushes.
 
 ## 2. Push the commit and the tag
 

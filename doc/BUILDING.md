@@ -400,8 +400,7 @@ archives, the packages and their `SHA256SUMS` replace the GitHub pre-release `ni
 previous `nightly` stays. It runs on main only. The tag `nightly` moves with each publication: a
 clone keeps the old one until it fetches it by force (`git fetch --tags --force`). **Promoting a
 nightly** to a build is done by a maintainer, from main at the commit of the notes' `main:`
-line: [RELEASING.md](RELEASING.md) gives the procedure, `build/version.sh release <version>`
-to start it.
+line: [RELEASING.md](RELEASING.md) gives the procedure, `build/release.sh <version>`.
 
 **Installing a published build**: `install/install.sh` (served as
 `https://koloq.org/install.sh`) installs the toolchain, or Koloq Runtime with `--runtime`, for
