@@ -158,7 +158,7 @@ void kqvm_io_module_destroy(void) {
     for (size_t i = 0; i < g_kqvm_io_file_slot_count; i++) {
         if (g_kqvm_io_file_slots[i] != NULL) {
             pal_os_error_clear();
-            if (fclose(g_kqvm_io_file_slots[i]) != 0) {
+            if (fclose(g_kqvm_io_file_slots[i]) != 0 && g_kqvm_io_file_error[i].kind == PAL_OSERR_NONE) {
                 pal_output_lost(pal_os_error_take().code);
             }
         }
@@ -271,10 +271,11 @@ static void kqvm_io_file_retain(uint64_t handle) {
  * that kqvm_io_flush_outputs never flushes a stream being closed. */
 static void kqvm_io_file_close_locked(int64_t handle, int dropped) {
     pal_mutex_lock(g_kqvm_io_table_mutex);
+    int told = g_kqvm_io_file_error[handle - 1].kind != PAL_OSERR_NONE;   /* an exception said it */
     pal_os_error_clear();
     if (fclose(g_kqvm_io_file_slots[handle - 1]) != 0) {
         kqvm_io_file_failed_locked(handle);   /* what the handle buffered did not reach the file */
-        if (dropped) {
+        if (dropped && !told) {
             pal_output_lost(g_kqvm_io_file_error[handle - 1].code);   /* nobody is told but the end of the run */
         }
     }
@@ -1758,7 +1759,7 @@ void kqvm_io_flush_outputs(void) {
     for (size_t i = 0; i < g_kqvm_io_file_slot_count; i++) {
         if (g_kqvm_io_file_slots[i] != NULL && g_kqvm_io_file_last[i] == KQVM_IO_WRITE) {
             pal_os_error_clear();
-            if (fflush(g_kqvm_io_file_slots[i]) != 0) {
+            if (fflush(g_kqvm_io_file_slots[i]) != 0 && g_kqvm_io_file_error[i].kind == PAL_OSERR_NONE) {
                 pal_output_lost(pal_os_error_take().code);
             }
         }
