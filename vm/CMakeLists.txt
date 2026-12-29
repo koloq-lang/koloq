@@ -20,7 +20,8 @@ if(MSVC)
   # fopen/strcpy/getenv "deprecated" in favour of the non-portable _s forms:
   # C99 code has no business following that advice.
   add_compile_definitions(_CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
-  set(KQVM_THIRD_PARTY_NO_WARNINGS /w)
+  # Not /w, which cl reports as overriding /W4 (D9025).
+  set(KQVM_THIRD_PARTY_NO_WARNINGS "/FI${CMAKE_CURRENT_SOURCE_DIR}/src/no_warnings_msvc.h")
   # MSVC stamps a time into every object and executable, so two builds of one
   # tree differ. /Brepro removes it -- what tools/check_release_seams_windows.sh
   # needs to compare two builds byte for byte. Off by default.

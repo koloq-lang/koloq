@@ -137,25 +137,26 @@ endif()
 # step with the Makefile (which passes no NDEBUG, and whose 56 binaries have
 # always been the ones actually run).
 #
-# Undefining it per target is the right layer: the fix has to survive whatever
+# Removing it for these targets alone is the right layer: the fix has to survive whatever
 # CMAKE_BUILD_TYPE the caller picks, and the VM's own sources contain no
 # assert() at all, so nothing about the code under test changes -- only the
 # tests keep their assertions. The alternative, rewriting 55 files to hoist
 # the call out of the assert, is the better long-term shape but is not what
 # makes this build correct today.
-get_property(kqvm_test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
-foreach(kqvm_test_target IN LISTS kqvm_test_targets)
-  # Only what compiles: the target that copies the ASan runtime compiles nothing.
-  get_target_property(kqvm_test_target_type ${kqvm_test_target} TYPE)
-  if(kqvm_test_target_type STREQUAL "UTILITY")
-    continue()
-  endif()
-  if(MSVC)
-    target_compile_options(${kqvm_test_target} PRIVATE /UNDEBUG)
-  else()
+# Under MSVC, NDEBUG is taken out of this directory's flags rather than undefined per
+# target: /UNDEBUG after the configuration's /DNDEBUG makes cl warn (D9025). The
+# variables are this directory's, so the cores and the tools keep their flags.
+if(MSVC)
+  string(TOUPPER "${CMAKE_BUILD_TYPE}" kqvm_build_type)
+  foreach(kqvm_flags CMAKE_C_FLAGS CMAKE_C_FLAGS_${kqvm_build_type})
+    string(REGEX REPLACE "(^| )[/-]DNDEBUG( |$)" " " ${kqvm_flags} "${${kqvm_flags}}")
+  endforeach()
+else()
+  get_property(kqvm_test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+  foreach(kqvm_test_target IN LISTS kqvm_test_targets)
     target_compile_options(${kqvm_test_target} PRIVATE -UNDEBUG)
-  endif()
-endforeach()
+  endforeach()
+endif()
 
 # The Makefile's `make test` and this file play the same C tests, checked both ways: each
 # bin/test_* the `test` target of vm/Makefile builds is a target here, and each target here
