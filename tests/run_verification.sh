@@ -358,6 +358,9 @@ fi
 # which must not read as "no failure reported" (a silent pass). The whole output is kept in
 # $WORK/sweep-<name>.out, read as bytes.
 source "$HERE/lib/sweep.sh"
+# The reading itself, checked on this machine's sed, tr and grep before it reads the sweeps:
+# BSD sed (macOS) read an expression of GNU sed as nothing, and every sweep "gave no result".
+bash "$HERE/gate/check_sweep_lines.sh"
 run_sweep() {
     local label="$1"
     shift

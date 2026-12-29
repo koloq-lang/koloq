@@ -26,9 +26,14 @@ KQ_GATE_FAILURES='KO|FAILED|ko=[1-9]|[1-9][0-9]* change\(s\)|DIFFERS|: [A-Z_]+ -
 # UTF-8, and the gate must read whatever a sweep prints, a koloq-sweep of today or a broken one.
 # A NUL is shown as \0 and a CR at the end of a line dropped; a NUL anywhere is told, with the
 # lines that hold it, as the start of a diagnosis.
+# Only what every sed and tr read (macOS's BSD sed, busybox, Git Bash's GNU sed): BSD sed knows
+# neither \x00 nor \r: under macOS, sed 's/\x00/' left the gate nothing to read. tr turns a NUL
+# into SOH, then sed replaces that byte and the CR, both given as themselves.
 kq_sweep_lines() {
-    local label="$1" file="$2" text shown nuls
-    text="$(LC_ALL=C sed -e 's/\x00/\\0/g' -e 's/\r$//' "$file" 2>/dev/null)"
+    local label="$1" file="$2" text shown nuls soh cr
+    soh="$(printf '\001')"
+    cr="$(printf '\r')"
+    text="$(LC_ALL=C tr '\000' '\001' 2>/dev/null < "$file" | LC_ALL=C sed -e "s/$soh/\\\\0/g" -e "s/$cr\$//")"
     shown="$(printf '%s\n' "$text" | LC_ALL=C grep -a -E "^Total: |^  PASS: [0-9]+$|vs baseline|^  [^ ]+: [A-Z_a-z]+ -> " | LC_ALL=C cut -c1-240)"
     if [ -z "$shown" ]; then
         echo "$label FAILED: the sweep gave no result (koloq-sweep stopped, or its output is unreadable)"

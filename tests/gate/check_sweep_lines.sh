@@ -57,7 +57,7 @@ expect "no change" "$WORK/clean.out" yes "rel: Total: 3" "rel:   PASS: 3" "rel: 
 expect "no change" "$WORK/clean.out" no "FAILED" "note:"
 
 # The same with CRLF line ends: the same lines.
-sed 's/$/\r/' "$WORK/clean.out" > "$WORK/crlf.out"
+sed "s/\$/$(printf '\r')/" "$WORK/clean.out" > "$WORK/crlf.out"
 expect "CRLF" "$WORK/crlf.out" yes "rel: === vs baseline vm/bench/sweep_baseline.json: 0 change(s) ==="
 expect "CRLF" "$WORK/crlf.out" no "FAILED"
 
