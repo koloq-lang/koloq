@@ -15,6 +15,22 @@ What the next published build brings, gathered here until it is cut.
   `SIGXFSZ`, so a write past `ulimit -f` fails with `EFBIG` instead of killing the program.
   A program whose standard output, or a file it never closed, could not be written ends with a message and the status 1.
   `log.FileSink` says once on standard error that lines are lost, and the program goes on.
+- **A program on a pseudo-terminal** (`process`): `Command.start_pty(cols, rows)` starts a
+  program whose standard input, output and error are a terminal this program holds the other
+  side of, which a full-screen program needs (it reads the terminal's size, switches it to raw
+  mode, draws with escape sequences); pipes gave it none of that. The `Pty` it returns writes
+  what is typed (`write`, `write_text`; byte 3 is Ctrl-C), changes the size (`resize`, which the
+  program is told), and stops the program with its process group (`terminate`, `kill`,
+  `close` to hang up). `Pty.output()` gives the reading side as an object of its own, a
+  `PtyReader`: `read` gives the terminal's bytes as an `array<uint8>` and waits without holding
+  a thread of the VM, so an actor given the reader by `mov` reads while the one that keeps the
+  `Pty` writes. The end of the output is an empty read, once the program has ended and what it
+  wrote has been read: the same under Linux, macOS and Windows. `process.pty_available()` tells
+  whether the system has one (under Windows, from Windows 10 1809: the pseudo-console).
+  `TERM` is left to the caller. Guide 74.5, the `process` demo.
+
+  The VM has seven natives more (`proc_pty_start` to `proc_pty_available`, `0x1011`-`0x1017`):
+  a program that uses them does not load on an earlier VM.
 
 ## 1.0.0-rc.3+b38
 

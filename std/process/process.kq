@@ -53,6 +53,14 @@ Deviations from the spec's literal draft:
   re-adds it. Not explicitly specified by the spec, but the only order-
   independent reading of "builder, chainable" consistent with its examples.
 
+- **Pseudo-terminals** (`Command.start_pty`, `Pty`, `PtyReader`). A full-screen program
+  needs a terminal, not pipes: `start_pty` gives the child one, whose other side this
+  program holds. `PROC_PTY_*` (`0x1011`-`0x1017`) carry it; the child is an entry of the
+  same table as any other, so `wait`, `kill`, `terminate`, `signal` and `pid` are the
+  natives of `Child`. The terminal is read and written as bytes (`array<uint8>`), never
+  as text: a chunk may end inside an escape sequence or a UTF-8 character. Reading is a
+  separate exclusive object (`PtyReader`) so that one actor reads while another writes.
+
 No new compiler bug found implementing this module.
 @since 1.0
 #/
@@ -104,6 +112,20 @@ fn __proc_start_group(prog : string, args_joined : string, env_keys_joined : str
 fn __proc_terminate(handle : int64, grace_ms : int64) -> bool
 #native(function="proc_signal_of", id=0x1010)
 fn __proc_signal_of(handle : int64) -> int32
+#native(function="proc_pty_start", id=0x1011)
+fn __proc_pty_start(prog : string, args_joined : string, env_keys_joined : string, env_vals_joined : string, cwd : string, is_shell : bool, cols : int32, rows : int32) -> int64
+#native(function="proc_pty_read", id=0x1012)
+fn __proc_pty_read(handle : int64, max : int32) -> array<uint8>
+#native(function="proc_pty_write", id=0x1013)
+fn __proc_pty_write(handle : int64, data : array<uint8>) -> bool
+#native(function="proc_pty_resize", id=0x1014)
+fn __proc_pty_resize(handle : int64, cols : int32, rows : int32) -> bool
+#native(function="proc_pty_ready", id=0x1015)
+fn __proc_pty_ready(handle : int64, timeout_ms : int64) -> bool
+#native(function="proc_pty_close", id=0x1016)
+fn __proc_pty_close(handle : int64)
+#native(function="proc_pty_available", id=0x1017)
+fn __proc_pty_available() -> bool
 
 // A Child and its pipes own the child's entry: the collector frees it (its pipes closed, the
 // process left running) when the last of them dies (finaliser kind 4).
@@ -113,6 +135,12 @@ fn __own_child(owner : Child, kind : int32, handle : int64)
 fn __own_child_stdin(owner : ChildStdin, kind : int32, handle : int64)
 #native(function="root_native_own", id=0x0527)
 fn __own_child_stdout(owner : ChildStdout, kind : int32, handle : int64)
+// A Pty and its PtyReader own their child's entry the same way; when the last of them dies
+// the terminal is hung up (its session gets SIGHUP) and the entry freed.
+#native(function="root_native_own", id=0x0527)
+fn __own_pty(owner : Pty, kind : int32, handle : int64)
+#native(function="root_native_own", id=0x0527)
+fn __own_pty_reader(owner : PtyReader, kind : int32, handle : int64)
 
 /#
 Subprocess error: program not found, launch/exec failure, broken pipe,
@@ -486,6 +514,286 @@ export exclusive class Child {
 }
 
 // ---------------------------------------------------------------------------
+// Pseudo-terminal.
+// ---------------------------------------------------------------------------
+
+// The exception of a call that needs no cause from the system.
+fn __proc_refused(message : string) -> ProcessException {
+    var e : ProcessException = ProcessException()
+    e.message = message
+    return e
+}
+
+/#
+Whether this system can start a program on a pseudo-terminal: `true` under Linux and
+macOS, and under Windows from Windows 10 version 1809 (the pseudo-console).
+@returns `true` when `Command.start_pty` can work here.
+@since 1.0
+#/
+export fn pty_available() -> bool {
+    return __proc_pty_available()
+}
+
+/#
+The reading side of a pseudo-terminal: what the program started by `Command.start_pty`
+writes to its terminal. Given once by `Pty.output()`. An exclusive class: never copied,
+given to an actor by `mov` — the actor that holds it reads, while the one that holds
+the `Pty` writes, resizes and stops.
+@since 1.0
+#/
+export exclusive class PtyReader {
+    var _live : bool
+    var _handle : int64
+    var _closed : bool
+
+    /# Wraps the terminal of an already-started native child handle. #/
+    fn init(handle : int64) {
+        self._handle = handle
+        __own_pty_reader(self, 4, handle)
+        self._live = true
+        self._closed = false
+    }
+
+    /#
+    Reads what the program wrote to its terminal: waits for a first byte, then gives the
+    bytes that are there, `max` at most. The bytes are the program's own (escape sequences
+    included), and a chunk may end inside a sequence or a UTF-8 character: the next read
+    gives the rest. An empty array is the end of the output: the program has ended and
+    everything it wrote has been read, or the terminal was closed (`Pty.close()`). The wait
+    blocks no thread of the VM: the other actors run meanwhile.
+    @param max  The most bytes to give (1 MiB at most a call).
+    @returns    The bytes read; empty at the end of the output.
+    @throws ProcessException  If this reader was given away by `mov`.
+    #/
+    fn read(max : int32) -> array<uint8> {
+        self._check_live()
+        if self._closed {
+            return []
+        }
+        return __proc_pty_read(self._handle, max)
+    }
+
+    /#
+    Whether `read` returns at once instead of waiting: bytes are waiting, or the output has
+    ended. Waits up to `timeout` for either; a zero timeout only looks. For a loop that
+    must not wait (one that also draws a screen); an actor that only reads calls `read`.
+    @param timeout  Maximum wait.
+    @returns        `true` when a read would not wait.
+    @throws ProcessException  If this reader was given away by `mov`.
+    #/
+    fn ready(timeout : time.Duration) -> bool {
+        self._check_live()
+        if self._closed {
+            return true
+        }
+        return __proc_pty_ready(self._handle, timeout.as_millis())
+    }
+
+    /# Stops reading: every later `read` gives an empty array. The terminal itself stays open (see `Pty.close()`). #/
+    fn close() var {
+        self._check_live()
+        self._closed = true
+    }
+
+    // A reader emptied by `mov` (given to an actor) reads nothing here.
+    fn _check_live() {
+        if not self._live {
+            throw __proc_refused("this `PtyReader` was given away by `mov`: it holds no terminal")
+        }
+    }
+}
+
+/#
+A program running on a pseudo-terminal, started by `Command.start_pty()`: the program sees
+a real terminal (its size, raw mode, Ctrl-C), and this object holds the other side — what
+is written here is what the program reads as typed, and `output()` gives what it displays.
+The program leads its own process group: `kill()` and `terminate()` reach what it started.
+The terminal is hung up (see `close()`) once neither this object nor its reader is held any
+more, and when this program ends. An exclusive class: never copied, given to an actor by `mov`.
+@since 1.0
+#/
+export exclusive class Pty {
+    var _live : bool
+    var _handle : int64
+    var _cols : int32
+    var _rows : int32
+    var _reader_given : bool
+    var _closed : bool
+
+    /# Wraps an already-started native child handle and the size its terminal was opened with. #/
+    fn init(handle : int64, cols : int32, rows : int32) {
+        self._handle = handle
+        __own_pty(self, 4, handle)
+        self._live = true
+        self._cols = cols
+        self._rows = rows
+        self._reader_given = false
+        self._closed = false
+    }
+
+    /#
+    The reading side of the terminal, given once: a second call throws. Keep it to read in
+    the same actor (`PtyReader.ready` then `read`), or give it to another by `mov` so that
+    reading never holds up the writing.
+    @returns The reader of what the program writes to its terminal.
+    @throws ProcessException  If the reader was already given, or this `Pty` given away by `mov`.
+    #/
+    fn output() var -> PtyReader {
+        self._check_live()
+        if self._reader_given {
+            throw __proc_refused("the terminal's output was already given by `output()`")
+        }
+        self._reader_given = true
+        return PtyReader(self._handle)
+    }
+
+    /#
+    Writes bytes to the terminal, as if typed: the program reads them as its input (byte 3
+    is Ctrl-C, which interrupts it unless it reads its keys itself). Everything is written,
+    waiting for room when the program is slow to read, or the call throws: there is never a
+    rest for the caller to write again.
+    @param data  The bytes to write.
+    @returns     The number of bytes written, always `data.len()`.
+    @throws ProcessException  If the terminal was closed, or the program ended without reading them.
+    #/
+    fn write(data : array<uint8>) -> int32 {
+        self._check_open()
+        if not __proc_pty_write(self._handle, data) {
+            throw __proc_failed("cannot write to the terminal")
+        }
+        return data.len()
+    }
+
+    /#
+    `write` of a text, encoded as UTF-8.
+    @param value  The text to write.
+    @returns      The number of bytes written.
+    @throws ProcessException  As `write`.
+    #/
+    fn write_text(value : string) -> int32 {
+        return self.write(value.encode_utf8())
+    }
+
+    /#
+    Changes the size of the terminal; the program is told (SIGWINCH under POSIX) and reads
+    the new size as it would of a window.
+    @param cols  The number of columns, 1 to 32767.
+    @param rows  The number of rows, 1 to 32767.
+    @throws ProcessException  If a size is out of range, the terminal was closed, or the system refuses.
+    #/
+    fn resize(cols : int32, rows : int32) var {
+        self._check_open()
+        _check_pty_size(cols, rows)
+        if not __proc_pty_resize(self._handle, cols, rows) {
+            throw __proc_failed("cannot resize the terminal")
+        }
+        self._cols = cols
+        self._rows = rows
+    }
+
+    /# @returns The terminal's number of columns, as given to `start_pty` or to the last `resize`. #/
+    fn cols() -> int32 {
+        self._check_live()
+        return self._cols
+    }
+
+    /# @returns The terminal's number of rows, as given to `start_pty` or to the last `resize`. #/
+    fn rows() -> int32 {
+        self._check_live()
+        return self._rows
+    }
+
+    /# @returns The program's OS process identifier (PID). #/
+    fn pid() -> int32 {
+        self._check_live()
+        return __proc_pid(self._handle)
+    }
+
+    /# Waits for the program to end (without blocking a thread of the VM). @returns Its exit status. #/
+    fn wait() -> ExitStatus {
+        self._check_live()
+        var code : int32 = __proc_wait(self._handle)
+        return _make_exit_status(code, __proc_signal_of(self._handle))
+    }
+
+    /# Waits for the end with a maximum delay. @param timeout Maximum wait. @returns `true` if the program ended within `timeout` (status then readable via `wait`), `false` if still running. #/
+    fn wait_timeout(timeout : time.Duration) -> bool {
+        self._check_live()
+        return __proc_try_wait(self._handle, timeout.as_millis())
+    }
+
+    /#
+    Stops the program and what it started in two steps, as `Child.terminate`: SIGTERM to its
+    process group, then SIGKILL to the group if some process of it still runs after `grace`;
+    and waits for the program. Under Windows the program and what it started end at once
+    unless it is a Koloq VM, which gets its SIGTERM.
+    @param grace  How long the group has to end after SIGTERM.
+    @returns      The program's exit status (`signal()` 15 when SIGTERM ended it, 9 when SIGKILL did).
+    @throws ProcessException  If the SIGTERM cannot be sent.
+    #/
+    fn terminate(grace : time.Duration) -> ExitStatus {
+        self._check_live()
+        if not __proc_terminate(self._handle, grace.as_millis()) {
+            throw __proc_failed("cannot terminate the process")
+        }
+        var code : int32 = __proc_wait(self._handle)
+        return _make_exit_status(code, __proc_signal_of(self._handle))
+    }
+
+    /# Forcibly ends the program and what it started (SIGKILL to its process group). @throws ProcessException If it cannot be killed. #/
+    fn kill() {
+        self._check_live()
+        if not __proc_kill(self._handle) {
+            throw __proc_failed("cannot kill the process")
+        }
+    }
+
+    /# Sends a signal to the program alone, as `Child.signal`. To interrupt it as a key would, write byte 3 (Ctrl-C) instead: under Windows SIGINT cannot reach a program on a pseudo-terminal. @param sig The signal. @throws ProcessException If sending fails. #/
+    fn signal(sig : enum os.signal.Signal) {
+        self._check_live()
+        var sig_val : int32 = cast<int32>(sig)
+        if not __proc_signal(self._handle, sig_val) {
+            throw __proc_failed("cannot send the signal to the process")
+        }
+    }
+
+    /#
+    Hangs the terminal up, as closing its window would: under POSIX the program's session
+    gets SIGHUP, under Windows the programs attached to the pseudo-console are ended. A
+    read under way then gives the end; `write` and `resize` throw. `wait`, `kill` and
+    `terminate` still answer. Closing twice does nothing more.
+    #/
+    fn close() var {
+        self._check_live()
+        if not self._closed {
+            self._closed = true
+            __proc_pty_close(self._handle)
+        }
+    }
+
+    // A Pty emptied by `mov` (given to an actor) holds no terminal here.
+    fn _check_live() {
+        if not self._live {
+            throw __proc_refused("this `Pty` was given away by `mov`: it holds no terminal")
+        }
+    }
+
+    fn _check_open() {
+        self._check_live()
+        if self._closed {
+            throw __proc_refused("the terminal was closed")
+        }
+    }
+}
+
+// A terminal's size, as every system takes it.
+fn _check_pty_size(cols : int32, rows : int32) {
+    if cols < 1 or cols > 32767 or rows < 1 or rows > 32767 {
+        throw __proc_refused("a terminal has 1 to 32767 columns and rows: {cols} x {rows} given")
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Command.
 // ---------------------------------------------------------------------------
 
@@ -712,6 +1020,35 @@ export class Command {
         var stdout_piped : bool = self._stdout_mode == Stdio.PIPE
         var stderr_piped : bool = self._stderr_mode == Stdio.PIPE
         return Child(handle, stdin_piped, stdout_piped, stderr_piped)
+    }
+
+    /#
+    Launches the process on a new pseudo-terminal of `cols` x `rows` and returns
+    immediately: the program's standard input, output and error are that terminal, which
+    it sees as a real one — what a full-screen program needs. `arg`, `env`, `env_clear`,
+    `env_remove` and `current_dir` apply as for `start()`; `stdin`, `stdout`, `stderr`,
+    `input` and `new_group` are not read (the three streams are the terminal, and the
+    program always leads its own process group). `TERM` is not set: give the child the
+    name of what the caller displays (`.env("TERM", "xterm-256color")`).
+    @param cols  The terminal's number of columns, 1 to 32767.
+    @param rows  The terminal's number of rows, 1 to 32767.
+    @returns     The running program and its terminal.
+    @throws ProcessException  If a size is out of range, this system has no pseudo-terminal (`pty_available()`), the program is not found, or launching fails.
+    #/
+    fn start_pty(cols : int32, rows : int32) var -> Pty {
+        _check_pty_size(cols, rows)
+        if not __proc_pty_available() {
+            throw __proc_refused("this system has no pseudo-terminal")
+        }
+        var env_keys : array<string> = []
+        var env_vals : array<string> = []
+        self._resolve_env(env_keys, env_vals)
+
+        var handle : int64 = __proc_pty_start(self._program, _fields(self._args), _fields(env_keys), _fields(env_vals), self._cwd, self._is_shell, cols, rows)
+        if handle < 0 {
+            throw __proc_failed("cannot start '" + self._program + "' on a pseudo-terminal")
+        }
+        return Pty(handle, cols, rows)
     }
 
     /# Launches the process and waits for it to terminate (stdin/stdout/stderr inherited by default). @returns The child's exit status. @throws ProcessException If launching or waiting fails. #/
