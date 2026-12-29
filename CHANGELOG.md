@@ -9,6 +9,15 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`sys` reads the machine's load and network traffic**: `sys.load_average()` gives the load
+  over 1, 5 and 15 minutes (Linux, macOS; it throws `SysException` on Windows, which has
+  none); `sys.cpu_times()` and `sys.cpu_usage(before, after)` give the CPU busy share between
+  two readings on every system; `sys.net_counters_all()`, `net_interfaces()`,
+  `net_counters(name)` and `net_total()` give each interface's bytes and packets received
+  and sent, in one reading of the system's table, and their sum without the loopbacks. Three
+  natives, `0x041C`–`0x041E`, which raise `SysException` with the system's reason. Guide
+  chapter 100.
+
 ## 1.0.0-rc.3+b38
 
 The third release candidate, the one the Koloq Actor Mesh (KAM) builds on at its tier 0: a
