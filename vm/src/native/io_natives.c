@@ -1745,7 +1745,7 @@ int kqvm_native_dispatch_io(kqvm_cpu_t* cpu, uint32_t native_id) {
 #endif /* KQVM_ENABLE_IO */
 
 void kqvm_io_flush_outputs(void) {
-    fflush(stdout);
+    pal_flush_stdout();
     fflush(stderr);
 #if KQVM_ENABLE_IO
     if (g_kqvm_io_table_mutex == NULL) {

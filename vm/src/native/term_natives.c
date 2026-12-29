@@ -545,7 +545,7 @@ static kqvm_val_t kqvm_term_read_raw_work(kqvm_cpu_t* cpu, void* raw_ctx, int* o
         pal_mutex_unlock(g_kqvm_term_input_mutex);
 
         if (!flushed) {
-            fflush(stdout);
+            pal_flush_stdout();
             flushed = 1;
         }
         long got = pal_term_read(chunk, want, wait_ms);

@@ -642,18 +642,26 @@ void pal_output_lost(int err) {
     }
 }
 
-static void pal_console_check(FILE* f) {
-    if (ferror(f)) {
-        pal_output_lost(errno);
+/* `len` bytes on stdout, emptied at once when `flush`; with `data` NULL, the buffer emptied.
+ * `errno` is read only when this call failed: the error flag is cleared first, under the
+ * stream's lock, so that it says the same. */
+static void pal_console_write(const void* data, size_t len, int flush) {
+    _lock_file(stdout);
+    clearerr(stdout);
+    errno = 0;
+    int failed = data != NULL && fwrite(data, 1, len, stdout) != len;
+    if (flush && fflush(stdout) != 0) {
+        failed = 1;
+    }
+    int err = failed || ferror(stdout) ? errno : 0;
+    _unlock_file(stdout);
+    if (err != 0) {
+        pal_output_lost(err);
     }
 }
 
 void pal_print(const char* str) {
-    fputs(str, stdout);
-    if (g_pal_win32_stdout_line_flush && strchr(str, '\n') != NULL) {
-        fflush(stdout);
-    }
-    pal_console_check(stdout);
+    pal_console_write(str, strlen(str), g_pal_win32_stdout_line_flush && strchr(str, '\n') != NULL);
 }
 
 void pal_print_err(const char* str) {
@@ -662,11 +670,7 @@ void pal_print_err(const char* str) {
 
 void pal_write_stdout(const uint8_t* data, size_t len) {
     if (len > 0) {
-        fwrite(data, 1, len, stdout);
-        if (g_pal_win32_stdout_line_flush && memchr(data, '\n', len) != NULL) {
-            fflush(stdout);
-        }
-        pal_console_check(stdout);
+        pal_console_write(data, len, g_pal_win32_stdout_line_flush && memchr(data, '\n', len) != NULL);
     }
 }
 
@@ -677,15 +681,11 @@ void pal_write_stderr(const uint8_t* data, size_t len) {
 }
 
 void pal_flush_stdout(void) {
-    fflush(stdout);
-    pal_console_check(stdout);
+    pal_console_write(NULL, 0, 1);
 }
 
 int pal_console_close(int code) {
-    errno = 0;
-    if (fflush(stdout) != 0) {
-        pal_console_check(stdout);
-    }
+    pal_flush_stdout();
     if (g_console_refused == 0) {
         return code;
     }

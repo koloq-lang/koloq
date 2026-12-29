@@ -579,15 +579,21 @@ static void pal_runtime_undo_in_child(void) {
  * (pal_console_close). */
 static int g_console_refused = 0;   /* the errno of the first such write, 0 for none */
 
-static void pal_console_check(FILE* f) {
-    if (!ferror(f)) {
-        return;
-    }
-    if (errno == EPIPE) {
+/* `len` bytes on `f`, or `f`'s buffer emptied when `data` is NULL. `errno` is read only when
+ * this call failed: the error flag is cleared first, under the stream's lock, so that it says
+ * the same -- glibc's fwrite answers a full count when only the flush of its buffer failed. */
+static void pal_console_write(FILE* f, const void* data, size_t len) {
+    flockfile(f);
+    clearerr(f);
+    errno = 0;
+    int short_of = data != NULL ? fwrite(data, 1, len, f) != len : fflush(f) != 0;
+    int err = short_of || ferror(f) ? errno : 0;
+    funlockfile(f);
+    if (err == EPIPE) {
         signal(SIGPIPE, SIG_DFL);
         raise(SIGPIPE);
-    } else {
-        pal_output_lost(errno);
+    } else if (err != 0) {
+        pal_output_lost(err);
     }
 }
 
@@ -598,10 +604,7 @@ void pal_output_lost(int err) {
 }
 
 int pal_console_close(int code) {
-    errno = 0;
-    if (fflush(stdout) != 0) {
-        pal_console_check(stdout);
-    }
+    pal_flush_stdout();
     if (g_console_refused == 0) {
         return code;
     }
@@ -611,32 +614,27 @@ int pal_console_close(int code) {
 }
 
 void pal_print(const char* str) {
-    fputs(str, stdout);
-    pal_console_check(stdout);
+    pal_console_write(stdout, str, strlen(str));
 }
 
 void pal_print_err(const char* str) {
-    fputs(str, stderr);
-    pal_console_check(stderr);
+    pal_console_write(stderr, str, strlen(str));
 }
 
 void pal_write_stdout(const uint8_t* data, size_t len) {
     if (len > 0) {
-        fwrite(data, 1, len, stdout);
-        pal_console_check(stdout);
+        pal_console_write(stdout, data, len);
     }
 }
 
 void pal_write_stderr(const uint8_t* data, size_t len) {
     if (len > 0) {
-        fwrite(data, 1, len, stderr);
-        pal_console_check(stderr);
+        pal_console_write(stderr, data, len);
     }
 }
 
 void pal_flush_stdout(void) {
-    fflush(stdout);
-    pal_console_check(stdout);
+    pal_console_write(stdout, NULL, 0);
 }
 
 int pal_path_exists(const char* path) {
