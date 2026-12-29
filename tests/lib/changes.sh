@@ -120,6 +120,9 @@ kq_change_areas() {
             # The development environment's script and its check: run_checks.sh runs
             # tests/devenv/check_devenv.sh at every level, and nothing else runs devenv.sh.
             build/devenv.sh|tests/devenv/*) echo none ;;
+            # The release script and its check: run_checks.sh runs
+            # tests/release/check_release.sh with the checks of form.
+            build/release.sh|tests/release/*) echo none ;;
             # The licensing files and their check: tests/license at every level.
             tests/license/*|REUSE.toml|LICENSE-MIT|LICENSE-APACHE|AUTHORS|THIRD_PARTY_LICENSES) echo none ;;
             # The check of the marks of history: tests/marks at every level.
