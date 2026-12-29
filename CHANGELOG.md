@@ -9,6 +9,23 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+## 1.0.0-rc.3+b38
+
+The third release candidate, the one the Koloq Actor Mesh (KAM) builds on at its tier 0: a
+program knows the names its package declares on the bus (`lang.vm.bus_names()`, the
+`bus_data` record), `koloq add bus-actor` publishes an actor class without an editor, `koloq
+build` refuses a `factory` the package does not export, a node lost is told to whoever watches
+its actors (`net.link.declare_lost`, the `[membership]` keys of `runtime.toml`), and VS Code
+has its step in the tutorial and its appendix in the guide. Same format revision as b37 (f9),
+the ABI `1+f9;1.0.0-rc.3`: what b37 built runs on b38, what b38 builds does not run on b37.
+**The links are not compatible**: nodes of b38 and of b35 to b37 no longer understand each
+other; update every node of a mesh together.
+
+- **Koloq in VS Code, in the tutorial and in the guide**: the tutorial's step 14, *Working in
+  VS Code*, walks a small project, `tally`, from its creation to its profile without leaving
+  the editor; Appendix O of the guide, *Koloq in VS Code*, is the reference of the extension
+  `koloq.koloq-vscode`: each part, the command it runs, the setting that changes it, and how
+  to point it at the toolchain (`koloq.cliPath`). *Where to go next* becomes step 15.
 - **A map that crosses a link can be used**: a `map<K,V>` returned by a call to an actor of
   another node, or held as a value of such a map, ended the program at its first use with
   `KQVM-E304`. The VM now tags the map it reads from the link as it tags
