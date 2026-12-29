@@ -9,6 +9,13 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A write the system refuses is said**: on a full disk, past a quota or past the file size
+  limit, `io.file`'s `write`, `flush`, `sync` and `close` raise `IOException` naming the
+  cause (`close` and `write_file` returned as if the bytes were there). The VM ignores
+  `SIGXFSZ`, so a write past `ulimit -f` fails with `EFBIG` instead of killing the program.
+  A program whose standard output could not be written ends with a message and the status 1.
+  `log.FileSink` says once on standard error that lines are lost, and the program goes on.
+
 ## 1.0.0-rc.3+b38
 
 The third release candidate, the one the Koloq Actor Mesh (KAM) builds on at its tier 0: a

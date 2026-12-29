@@ -632,11 +632,22 @@ void pal_console_init(void) {
  * pal_print and pal_write_stdout. */
 static int g_pal_win32_stdout_line_flush = 0;
 
+/* The errno of the first write of the output refused for want of room, 0 for none: kept for
+ * the end of the run (pal_console_close). */
+static int g_console_refused = 0;
+
+static void pal_console_check(FILE* f) {
+    if (ferror(f) && g_console_refused == 0 && (errno == ENOSPC || errno == EFBIG)) {
+        g_console_refused = errno;
+    }
+}
+
 void pal_print(const char* str) {
     fputs(str, stdout);
     if (g_pal_win32_stdout_line_flush && strchr(str, '\n') != NULL) {
         fflush(stdout);
     }
+    pal_console_check(stdout);
 }
 
 void pal_print_err(const char* str) {
@@ -649,6 +660,7 @@ void pal_write_stdout(const uint8_t* data, size_t len) {
         if (g_pal_win32_stdout_line_flush && memchr(data, '\n', len) != NULL) {
             fflush(stdout);
         }
+        pal_console_check(stdout);
     }
 }
 
@@ -660,6 +672,20 @@ void pal_write_stderr(const uint8_t* data, size_t len) {
 
 void pal_flush_stdout(void) {
     fflush(stdout);
+    pal_console_check(stdout);
+}
+
+int pal_console_close(int code) {
+    errno = 0;
+    if (fflush(stdout) != 0) {
+        pal_console_check(stdout);
+    }
+    if (g_console_refused == 0) {
+        return code;
+    }
+    fprintf(stderr, "kqvm: cannot write the program's output: %s\n", strerror(g_console_refused));
+    fflush(stderr);
+    return code != 0 ? code : 1;
 }
 
 static FILE* pal_win32_fopen(const wchar_t* wpath, const wchar_t* wmode); /* below, with pal_fopen */

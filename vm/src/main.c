@@ -975,7 +975,7 @@ static int kqvm_run(int argc, char** argv) {
 #endif
             kqvm_gc_report();
             kqvm_io_flush_outputs();
-            pal_process_exit_now(cpu.halt_code);
+            pal_process_exit_now(pal_console_close(cpu.halt_code));
         }
         if (status == KQVM_STATUS_HALTED) {
             exit_code = cpu.halt_code;
@@ -1049,7 +1049,7 @@ static int kqvm_run(int argc, char** argv) {
 #endif
         kqvm_gc_report();
         kqvm_io_flush_outputs();
-        pal_process_exit_now(exit_code);
+        pal_process_exit_now(pal_console_close(exit_code));
     }
     kqvm_scheduler_destroy(&sched);
     kqvm_signal_manager_destroy();
@@ -1076,7 +1076,7 @@ static int kqvm_run(int argc, char** argv) {
     kqvm_frozen_region_destroy(&frozen_region);
     kqvm_program_destroy(&program);
     kqvm_modules_destroy();
-    return exit_code;
+    return pal_console_close(exit_code);
 }
 
 static int kqvm_main(int argc, char** argv) {

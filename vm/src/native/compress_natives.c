@@ -366,7 +366,9 @@ static int kqvm_native_compress_write_file(kqvm_cpu_t* cpu) {
         FILE* f = pal_fopen(path, "wb");
         if (f != NULL) {
             ok = (len == 0) || (fwrite(data, 1, len, f) == len);
-            fclose(f);
+            if (fclose(f) != 0) {
+                ok = 0;   /* the bytes did not reach the file (a full disk shows here) */
+            }
         }
     }
     kqvm_native_write_stack(cpu, delta, kqvm_val_bool(ok));

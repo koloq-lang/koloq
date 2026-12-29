@@ -132,6 +132,10 @@ static pal_mutex_t* g_kqvm_io_redirect_mutex = NULL;   /* the saved descriptors 
 static FILE** g_kqvm_io_file_slots = NULL;
 static uint32_t* g_kqvm_io_file_refs = NULL;   /* per slot: the File objects that own it (gc.h) */
 static uint8_t* g_kqvm_io_file_last = NULL;    /* per slot: its last transfer, KQVM_IO_READ or KQVM_IO_WRITE */
+/* per slot: why the first write the system refused failed (PAL_OSERR_NONE: none did). The C
+ * library drops the buffer of a failed flush, so a later one succeeds: the failure is kept, for
+ * `flush` and `close` to say it again. */
+static pal_os_error_t* g_kqvm_io_file_error = NULL;
 #define KQVM_IO_READ 1u
 #define KQVM_IO_WRITE 2u
 static size_t g_kqvm_io_file_slot_count = 0;
@@ -162,6 +166,8 @@ void kqvm_io_module_destroy(void) {
     g_kqvm_io_file_refs = NULL;
     free(g_kqvm_io_file_last);
     g_kqvm_io_file_last = NULL;
+    free(g_kqvm_io_file_error);
+    g_kqvm_io_file_error = NULL;
     g_kqvm_io_file_slot_count = 0;
     g_kqvm_io_file_slot_cap = 0;
     pal_mutex_destroy(g_kqvm_io_file_mutex);
@@ -183,15 +189,37 @@ static int64_t kqvm_io_file_open_locked(FILE* fh) {
         g_kqvm_io_file_slots = (FILE**)realloc(g_kqvm_io_file_slots, new_cap * sizeof(FILE*));
         g_kqvm_io_file_refs = (uint32_t*)realloc(g_kqvm_io_file_refs, new_cap * sizeof(uint32_t));
         g_kqvm_io_file_last = (uint8_t*)realloc(g_kqvm_io_file_last, new_cap * sizeof(uint8_t));
+        g_kqvm_io_file_error = (pal_os_error_t*)realloc(g_kqvm_io_file_error, new_cap * sizeof(pal_os_error_t));
         g_kqvm_io_file_slot_cap = new_cap;
     }
     g_kqvm_io_file_slots[g_kqvm_io_file_slot_count] = fh;
     g_kqvm_io_file_refs[g_kqvm_io_file_slot_count] = 0;
     g_kqvm_io_file_last[g_kqvm_io_file_slot_count] = 0;
+    memset(&g_kqvm_io_file_error[g_kqvm_io_file_slot_count], 0, sizeof(pal_os_error_t));
     g_kqvm_io_file_slot_count++;
     int64_t handle = (int64_t)g_kqvm_io_file_slot_count;
     pal_mutex_unlock(g_kqvm_io_table_mutex);
     return handle;
+}
+
+/* Caller must hold g_kqvm_io_file_mutex. A write on the open handle `handle` just failed: the
+ * system's cause, kept when it is the first one. */
+static void kqvm_io_file_failed_locked(int64_t handle) {
+    pal_os_error_t err = pal_os_error_take();
+    if (err.kind == PAL_OSERR_NONE) {
+        err.kind = PAL_OSERR_EIO;   /* a failure the C library gave no cause for */
+    }
+    if (g_kqvm_io_file_error[handle - 1].kind == PAL_OSERR_NONE) {
+        g_kqvm_io_file_error[handle - 1] = err;
+    }
+}
+
+/* Caller must hold g_kqvm_io_file_mutex. What `os_error` answers next: why a write on `handle`
+ * failed, nothing when all of them went through. */
+static void kqvm_io_file_report_locked(kqvm_cpu_t* cpu, int64_t handle) {
+    pal_os_error_t err = g_kqvm_io_file_error[handle - 1];
+    cpu->os_error_kind = err.kind;
+    cpu->os_error_code = err.code;
 }
 
 /* Caller must hold g_kqvm_io_file_mutex. Before a transfer `op` on the open handle `handle`
@@ -200,7 +228,10 @@ static int64_t kqvm_io_file_open_locked(FILE* fh) {
 static void kqvm_io_file_turn_locked(int64_t handle, FILE* fh, uint8_t op) {
     uint8_t* last = &g_kqvm_io_file_last[handle - 1];
     if (*last == KQVM_IO_WRITE && op == KQVM_IO_READ) {
-        fflush(fh);
+        pal_os_error_clear();
+        if (fflush(fh) != 0) {
+            kqvm_io_file_failed_locked(handle);
+        }
     } else if (*last == KQVM_IO_READ && op == KQVM_IO_WRITE) {
         fseek(fh, 0, SEEK_CUR);
     }
@@ -237,7 +268,10 @@ static void kqvm_io_file_retain(uint64_t handle) {
  * that kqvm_io_flush_outputs never flushes a stream being closed. */
 static void kqvm_io_file_close_locked(int64_t handle) {
     pal_mutex_lock(g_kqvm_io_table_mutex);
-    fclose(g_kqvm_io_file_slots[handle - 1]);
+    pal_os_error_clear();
+    if (fclose(g_kqvm_io_file_slots[handle - 1]) != 0) {
+        kqvm_io_file_failed_locked(handle);   /* what the handle buffered did not reach the file */
+    }
     g_kqvm_io_file_slots[handle - 1] = NULL;
     pal_mutex_unlock(g_kqvm_io_table_mutex);
 }
@@ -378,15 +412,23 @@ static int kqvm_native_io_file_write(kqvm_cpu_t* cpu) {
     }
     uint32_t len;
     const uint8_t* bytes = kqvm_string_bytes(cpu->mem, data_v.as.u64, &len);
-    size_t written = 0;
+    int32_t result = 0;
+    kqvm_native_os_error_begin(cpu);
     pal_mutex_lock(g_kqvm_io_file_mutex);
     FILE* fh = kqvm_io_file_get_locked(handle_v.as.i64);
     if (fh != NULL && bytes != NULL && len > 0) {
         kqvm_io_file_turn_locked(handle_v.as.i64, fh, KQVM_IO_WRITE);
-        written = fwrite(bytes, 1, len, fh);
+        pal_os_error_clear();
+        size_t written = fwrite(bytes, 1, len, fh);
+        result = (int32_t)written;
+        if (written != len) {
+            kqvm_io_file_failed_locked(handle_v.as.i64);
+            kqvm_io_file_report_locked(cpu, handle_v.as.i64);
+            result = -1;
+        }
     }
     pal_mutex_unlock(g_kqvm_io_file_mutex);
-    kqvm_native_write_stack(cpu, delta, kqvm_val_i64(KQVM_TYPE_INT32, (int32_t)written));
+    kqvm_native_write_stack(cpu, delta, kqvm_val_i64(KQVM_TYPE_INT32, result));
     return 1;
 }
 
@@ -421,12 +463,19 @@ static int kqvm_native_io_file_write_bytes(kqvm_cpu_t* cpu) {
         len = view.size;
     }
     int32_t result = -1;
+    kqvm_native_os_error_begin(cpu);
     pal_mutex_lock(g_kqvm_io_file_mutex);
     FILE* fh = kqvm_io_file_get_locked(handle_v.as.i64);
     if (fh != NULL) {
         kqvm_io_file_turn_locked(handle_v.as.i64, fh, KQVM_IO_WRITE);
+        pal_os_error_clear();
         size_t written = len > 0 ? fwrite(data, 1, len, fh) : 0;
-        result = written == len ? (int32_t)written : -1;
+        result = (int32_t)written;
+        if (written != len) {
+            kqvm_io_file_failed_locked(handle_v.as.i64);
+            kqvm_io_file_report_locked(cpu, handle_v.as.i64);
+            result = -1;
+        }
     }
     pal_mutex_unlock(g_kqvm_io_file_mutex);
     kqvm_native_write_stack(cpu, delta, kqvm_val_i64(KQVM_TYPE_INT32, result));
@@ -514,11 +563,17 @@ static int kqvm_native_io_file_write_at(kqvm_cpu_t* cpu) {
         len = view.size;
     }
     int ok = 0;
+    kqvm_native_os_error_begin(cpu);
     pal_mutex_lock(g_kqvm_io_file_mutex);
     FILE* fh = kqvm_io_file_get_locked(handle_v.as.i64);
     if (fh != NULL && offset_v.as.i64 >= 0) {
-        fflush(fh);                              /* what this handle buffered goes first */
-        ok = len == 0 || pal_file_write_at(fh, (uint64_t)offset_v.as.i64, data, len);
+        pal_os_error_clear();
+        ok = fflush(fh) == 0 &&                  /* what this handle buffered goes first */
+             (len == 0 || pal_file_write_at(fh, (uint64_t)offset_v.as.i64, data, len));
+        if (!ok) {
+            kqvm_io_file_failed_locked(handle_v.as.i64);
+            kqvm_io_file_report_locked(cpu, handle_v.as.i64);
+        }
     }
     pal_mutex_unlock(g_kqvm_io_file_mutex);
     kqvm_val_t v;
@@ -534,10 +589,16 @@ static int kqvm_native_io_file_sync(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t handle_v = kqvm_native_read_stack(cpu, 0, &d0);
     int ok = 0;
+    kqvm_native_os_error_begin(cpu);
     pal_mutex_lock(g_kqvm_io_file_mutex);
     FILE* fh = kqvm_io_file_get_locked(handle_v.as.i64);
     if (fh != NULL) {
-        ok = fflush(fh) == 0 && pal_file_sync(fh);
+        pal_os_error_clear();
+        if (fflush(fh) != 0 || !pal_file_sync(fh)) {
+            kqvm_io_file_failed_locked(handle_v.as.i64);
+        }
+        kqvm_io_file_report_locked(cpu, handle_v.as.i64);
+        ok = cpu->os_error_kind == PAL_OSERR_NONE;
     }
     pal_mutex_unlock(g_kqvm_io_file_mutex);
     kqvm_val_t v;
@@ -573,10 +634,15 @@ static int kqvm_native_io_dir_sync(kqvm_cpu_t* cpu) {
 static int kqvm_native_io_file_flush(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t handle_v = kqvm_native_read_stack(cpu, 0, &d0);
+    kqvm_native_os_error_begin(cpu);
     pal_mutex_lock(g_kqvm_io_file_mutex);
     FILE* fh = kqvm_io_file_get_locked(handle_v.as.i64);
     if (fh != NULL) {
-        fflush(fh);
+        pal_os_error_clear();
+        if (fflush(fh) != 0) {
+            kqvm_io_file_failed_locked(handle_v.as.i64);
+        }
+        kqvm_io_file_report_locked(cpu, handle_v.as.i64);
     }
     pal_mutex_unlock(g_kqvm_io_file_mutex);
     return 1;
@@ -585,10 +651,12 @@ static int kqvm_native_io_file_flush(kqvm_cpu_t* cpu) {
 static int kqvm_native_io_file_close(kqvm_cpu_t* cpu) {
     size_t d0;
     kqvm_val_t handle_v = kqvm_native_read_stack(cpu, 0, &d0);
+    kqvm_native_os_error_begin(cpu);
     pal_mutex_lock(g_kqvm_io_file_mutex);
     int64_t handle = handle_v.as.i64;
     if (handle >= 1 && handle <= (int64_t)g_kqvm_io_file_slot_count && g_kqvm_io_file_slots[handle - 1] != NULL) {
         kqvm_io_file_close_locked(handle);
+        kqvm_io_file_report_locked(cpu, handle);
     }
     pal_mutex_unlock(g_kqvm_io_file_mutex);
     return 1;

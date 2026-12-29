@@ -553,6 +553,7 @@ char** pal_main_args(int* argc, char** argv) {
 
 void pal_runtime_init(void) {
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGXFSZ, SIG_IGN);   /* a write past the file size limit fails with EFBIG, an exception */
 #if defined(__linux__)
     (void)prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0); /* advice: the VM runs without it */
 #endif
@@ -562,6 +563,7 @@ void pal_runtime_init(void) {
  * survive exec, and the program did not ask for them. */
 static void pal_runtime_undo_in_child(void) {
     signal(SIGPIPE, SIG_DFL);
+    signal(SIGXFSZ, SIG_DFL);
 #if defined(__linux__)
     (void)prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0);
 #endif
@@ -572,12 +574,34 @@ static void pal_runtime_undo_in_child(void) {
  * console must not inherit that: a program whose output goes to a pipe the
  * reader closed (`kqvm prog | head -1`) would see every write fail in silence
  * and never end. When a write to stdout or stderr fails with EPIPE, the VM
- * ends as the signal would have ended it, status 141, with no message. */
+ * ends as the signal would have ended it, status 141, with no message. A write refused for
+ * want of room (a full disk, a quota, a size limit) is kept for the end of the run
+ * (pal_console_close). */
+static int g_console_refused = 0;   /* the errno of the first such write, 0 for none */
+
 static void pal_console_check(FILE* f) {
-    if (ferror(f) && errno == EPIPE) {
+    if (!ferror(f)) {
+        return;
+    }
+    if (errno == EPIPE) {
         signal(SIGPIPE, SIG_DFL);
         raise(SIGPIPE);
+    } else if (g_console_refused == 0 && (errno == ENOSPC || errno == EDQUOT || errno == EFBIG)) {
+        g_console_refused = errno;
     }
+}
+
+int pal_console_close(int code) {
+    errno = 0;
+    if (fflush(stdout) != 0) {
+        pal_console_check(stdout);
+    }
+    if (g_console_refused == 0) {
+        return code;
+    }
+    fprintf(stderr, "kqvm: cannot write the program's output: %s\n", strerror(g_console_refused));
+    fflush(stderr);
+    return code != 0 ? code : 1;
 }
 
 void pal_print(const char* str) {

@@ -253,6 +253,10 @@ void pal_write_stderr(const uint8_t* data, size_t len);
  * none of which ever needed a separate flush) -- no stderr counterpart.
  */
 void pal_flush_stdout(void);
+/* The end of a run that would exit with `code`: standard output flushed. When a write of the
+ * output was refused for want of room (ENOSPC, EDQUOT, EFBIG), says so on standard error and
+ * gives 1 in place of 0; else `code`. */
+int pal_console_close(int code);
 
 /* Reads an entire file into a newly pal_alloc'd buffer (caller frees it
  * with pal_free). Returns 1 on success (out_data and out_size are set),

@@ -227,7 +227,7 @@ static int kqvm_native_os_exit(kqvm_cpu_t* cpu) {
 #endif
         kqvm_gc_report();
         kqvm_io_flush_outputs();
-        pal_process_exit_now((int)(int32_t)code_v.as.i64);
+        pal_process_exit_now(pal_console_close((int)(int32_t)code_v.as.i64));
     }
     /* From the root: the halt below ends the run, and main ends the process at once
      * (exit_requested) -- an orderly end would wait for every running message and join

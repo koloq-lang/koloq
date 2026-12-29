@@ -226,12 +226,16 @@ sequenceDiagram
     or pipe then fails with `EPIPE`, which the natives raise as an exception; the default
     action would kill the VM, its output still in the buffer. A program that installs its
     own handler (module `signal`) keeps it.
+  - **POSIX: `SIGXFSZ` ignored**: a write past the file size limit fails with `EFBIG`, raised
+    as an exception like a full disk. At the end of a run, `pal_console_close` turns a
+    refused write of the standard output (`ENOSPC`, `EDQUOT`, `EFBIG`) into a message and
+    the status 1.
   - **Linux: transparent huge pages refused** for the process
     (`prctl(PR_SET_THP_DISABLE)`). glibc's malloc would serve each thread's arena in
     2 MB pages, with no measured speed gain.
   - Both are **undone in a child process** before its `exec` (`pal_process_spawn`): they
     survive `exec`, and the launched program did not ask for them. CPython does the same
-    for `SIGPIPE`.
+    for `SIGPIPE` and `SIGXFSZ`.
 - **The root's globals are a view, not a copy.** `root_globals` designates the first
   `heap_base` bytes of the root's arena. Each created actor receives this same view: its
   reads and writes of globals land in the root's buffer, under the same lock
