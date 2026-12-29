@@ -202,6 +202,37 @@ size_t pal_tz_windows_key(char* buf, size_t buf_cap);
 int64_t pal_sys_user_id(void);
 int64_t pal_sys_process_id(void);
 
+/* The machine's load and network counters. Unlike the functions above, each
+ * says why it failed: it returns 1 on success, 0 with a NUL-terminated message
+ * in `err` (`err_cap` bytes, the system's own reason where there is one), and
+ * the `sys` natives raise that message as a `SysException`. */
+
+/* The load average over 1, 5 and 15 minutes into out[0..2]. Linux reads
+ * /proc/loadavg, macOS getloadavg(); Windows has no load average and fails. */
+int pal_sys_load_average(double out[3], char* err, size_t err_cap);
+
+/* The CPU time spent since boot, summed over every CPU, in milliseconds:
+ * out[0] user (nice included), out[1] system (interrupts included), out[2]
+ * idle (I/O wait included). */
+int pal_sys_cpu_times(int64_t out[3], char* err, size_t err_cap);
+
+/* One network interface's counters, cumulated since boot or since the
+ * interface came up. `name` is UTF-8, NUL-terminated. */
+typedef struct pal_net_counters {
+    char name[256];
+    int loopback;
+    int64_t bytes_received;
+    int64_t bytes_sent;
+    int64_t packets_received;
+    int64_t packets_sent;
+} pal_net_counters_t;
+
+/* Every interface in one reading: *out is an array of *out_count rows that the
+ * caller frees with pal_free (NULL when there is none). Linux reads
+ * /proc/net/dev, macOS sysctl NET_RT_IFLIST2 (64-bit counters), Windows
+ * GetIfTable2 (filter interfaces left out). */
+int pal_sys_net_counters(pal_net_counters_t** out, uint32_t* out_count, char* err, size_t err_cap);
+
 /* ---- Console & I/O --------------------------------------------------------
  */
 /* Puts stdin/stdout/stderr in the mode the VM expects: bytes in, bytes out,
