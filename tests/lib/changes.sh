@@ -123,6 +123,8 @@ kq_change_areas() {
             # The release script and its check: run_checks.sh runs
             # tests/release/check_release.sh with the checks of form.
             build/release.sh|tests/release/*) echo none ;;
+            # How the gate reads a sweep's output, its check: run with the checks of form.
+            tests/gate/*) echo none ;;
             # The licensing files and their check: tests/license at every level.
             tests/license/*|REUSE.toml|LICENSE-MIT|LICENSE-APACHE|AUTHORS|THIRD_PARTY_LICENSES) echo none ;;
             # The check of the marks of history: tests/marks at every level.
