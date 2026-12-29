@@ -149,10 +149,12 @@ endif()
 # are this directory's, so the cores and the tools keep their flags.
 if(MSVC)
   set(kqvm_flags_variables CMAKE_C_FLAGS)
-  foreach(kqvm_config IN LISTS CMAKE_CONFIGURATION_TYPES CMAKE_BUILD_TYPE)
+  foreach(kqvm_config IN ITEMS Debug Release RelWithDebInfo MinSizeRel
+          ${CMAKE_CONFIGURATION_TYPES} ${CMAKE_BUILD_TYPE})
     string(TOUPPER "${kqvm_config}" kqvm_config)
     list(APPEND kqvm_flags_variables CMAKE_C_FLAGS_${kqvm_config})
   endforeach()
+  list(REMOVE_DUPLICATES kqvm_flags_variables)
   foreach(kqvm_flags IN LISTS kqvm_flags_variables)
     string(REGEX REPLACE "(^| )[/-]DNDEBUG( |$)" " " ${kqvm_flags} "${${kqvm_flags}}")
   endforeach()
