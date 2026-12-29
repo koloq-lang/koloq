@@ -4,8 +4,8 @@
 Module `sys` — system metrics and identity.
 
 Answers the "what am I running on / as whom" questions: logical CPU count,
-physical and available RAM, per-filesystem disk usage, and the current user,
-host and process identity. Backed by VM natives over the operating system's
+physical and available RAM, per-filesystem disk usage, the machine's load and
+network counters, and the current user, host and process identity. Backed by VM natives over the operating system's
 own calls — no third-party dependency.
 
 Where `os` exposes the process environment and platform name, `sys` exposes the
@@ -15,14 +15,16 @@ machine's resources. Explicit import: `import sys`.
 module sys
 
 // The exception type comes from root (base.kqs); the metrics themselves are
-// runtime natives in the SYS_* family (0x0410-0x041F).
+// runtime natives in the SYS_* family (0x0410-0x041E).
 #require(library="base.kqs")
 import root
+import stdext
 
 // ---------------------------------------------------------------------------
-// Raw native bindings (not exported). They never raise: an unknown value is
-// reported as -1 / "", and the wrappers below raise `SysException` for the
-// genuine "not available on this platform" cases.
+// Raw native bindings (not exported). The first twelve never raise: an unknown
+// value is reported as -1 / "", and the wrappers below raise `SysException` for
+// the genuine "not available on this platform" cases. The last three (load,
+// CPU times, network) raise `SysException` themselves, with the system's reason.
 // ---------------------------------------------------------------------------
 #native(function="sys_cpu_count", id=0x0410)
 fn __sys_cpu_count() -> int32
@@ -48,6 +50,12 @@ fn __sys_hostname() -> string
 fn __sys_process_id() -> int64
 #native(function="sys_page_size", id=0x041B)
 fn __sys_page_size() -> int64
+#native(function="sys_load_average", id=0x041C)
+fn __sys_load_average() -> array<float64>
+#native(function="sys_cpu_times", id=0x041D)
+fn __sys_cpu_times() -> array<int64>
+#native(function="sys_net_counters_all", id=0x041E)
+fn __sys_net_counters_all() -> array<struct NetCounters>
 
 // ---------------------------------------------------------------------------
 // Types
@@ -76,6 +84,56 @@ export struct DiskUsage {
     total : int64,
     used  : int64,
     free  : int64
+}
+
+/#
+The load average: the mean number of tasks running or ready to run, over the
+last 1, 5 and 15 minutes.
+@field one      Over the last minute.
+@field five     Over the last 5 minutes.
+@field fifteen  Over the last 15 minutes.
+@since 1.0
+#/
+export struct LoadAverage {
+    one     : float64,
+    five    : float64,
+    fifteen : float64
+}
+
+/#
+The CPU time the machine has spent since it booted, summed over every logical
+CPU, in milliseconds. Two readings give the CPU usage between them
+(`cpu_usage`).
+@field user    Running user code (nice included).
+@field system  Running the kernel (interrupts included).
+@field idle    Idle (waiting for I/O included).
+@since 1.0
+#/
+export struct CpuTimes {
+    user   : int64,
+    system : int64,
+    idle   : int64
+}
+
+/#
+The traffic of a network interface since the machine booted or the interface
+came up. The counters only grow, except when an interface is recreated; a rate
+is the difference of two readings.
+@field name              The interface's name (`eth0`, `en0`, `Ethernet`); `""` for `net_total()`.
+@field loopback          Whether it is a loopback interface.
+@field bytes_received    Bytes received.
+@field bytes_sent        Bytes sent.
+@field packets_received  Packets received.
+@field packets_sent      Packets sent.
+@since 1.0
+#/
+export struct NetCounters {
+    name             : string,
+    loopback         : bool,
+    bytes_received   : int64,
+    bytes_sent       : int64,
+    packets_received : int64,
+    packets_sent     : int64
 }
 
 // ---------------------------------------------------------------------------
@@ -137,6 +195,123 @@ export fn page_size() -> int64 {
         throw SysException()
     }
     return size
+}
+
+// ---------------------------------------------------------------------------
+// Load
+// ---------------------------------------------------------------------------
+
+/#
+The load average over 1, 5 and 15 minutes: `/proc/loadavg` on Linux,
+`getloadavg()` on macOS. Windows has none: there, `cpu_times()` and `cpu_usage()`
+tell how busy the machine is.
+@returns  The three averages.
+@throws SysException  On Windows, or when the system cannot be read (the message says why).
+@since 1.0
+#/
+export fn load_average() -> struct LoadAverage {
+    var load : array<float64> = __sys_load_average()
+    return { one: load[0], five: load[1], fifteen: load[2] }
+}
+
+/#
+The CPU time spent since boot, summed over every CPU, in milliseconds:
+`/proc/stat` on Linux, the host's CPU load on macOS, `GetSystemTimes` on Windows.
+@returns  The user, system and idle times.
+@throws SysException  When the system cannot be read (the message says why).
+@since 1.0
+#/
+export fn cpu_times() -> struct CpuTimes {
+    var times : array<int64> = __sys_cpu_times()
+    return { user: times[0], system: times[1], idle: times[2] }
+}
+
+/#
+The share of CPU time spent busy (user and system) between two readings of
+`cpu_times()`, from `0.0` (idle) to `1.0` (every CPU busy all the time).
+@param before  The earlier reading.
+@param after   The later reading.
+@returns       The busy share; `0.0` when no time passed between them, or when a
+               counter went back (a wrap).
+@since 1.0
+#/
+export fn cpu_usage(before : struct CpuTimes, after : struct CpuTimes) -> float64 {
+    var busy : int64 = (after.user - before.user) + (after.system - before.system)
+    var idle : int64 = after.idle - before.idle
+    if busy < 0 or idle < 0 or busy + idle <= 0 {
+        return 0.0
+    }
+    return cast<float64>(busy) / cast<float64>(busy + idle)
+}
+
+// ---------------------------------------------------------------------------
+// Network
+// ---------------------------------------------------------------------------
+
+/#
+The counters of every network interface, in one reading of the system's table:
+`/proc/net/dev` on Linux, the interface list of `sysctl` on macOS (64-bit
+counters), `GetIfTable2` on Windows (named by their alias, filter interfaces left
+out).
+@returns  One entry per interface, loopback included; empty when there is none.
+@throws SysException  When the system cannot be read (the message says why).
+@since 1.0
+#/
+export fn net_counters_all() -> array<struct NetCounters> {
+    return __sys_net_counters_all()
+}
+
+/#
+The names of the network interfaces, in the order of `net_counters_all()`.
+@returns  The names.
+@throws SysException  When the system cannot be read (the message says why).
+@since 1.0
+#/
+export fn net_interfaces() -> array<string> {
+    var names : array<string> = []
+    for var c in __sys_net_counters_all() {
+        names.append(c.name)
+    }
+    return names
+}
+
+/#
+The counters of one network interface.
+@param name  The interface's name, as `net_interfaces()` gives it.
+@returns     Its counters.
+@throws SysException  When there is no interface of that name, or when the system cannot be read.
+@since 1.0
+#/
+export fn net_counters(name : string) -> struct NetCounters {
+    for var c in __sys_net_counters_all() {
+        if c.name == name {
+            return c
+        }
+    }
+    var e : SysException = SysException()
+    e.message = "no network interface named '" + name + "'"
+    throw e
+}
+
+/#
+The traffic of the machine: the sum of every interface but the loopbacks, in
+one reading. Its `name` is `""` and `loopback` is `false`.
+@returns  The summed counters.
+@throws SysException  When the system cannot be read (the message says why).
+@since 1.0
+#/
+export fn net_total() -> struct NetCounters {
+    var total : struct NetCounters = { name: "", loopback: false, bytes_received: cast<int64>(0),
+        bytes_sent: cast<int64>(0), packets_received: cast<int64>(0), packets_sent: cast<int64>(0) }
+    for var c in __sys_net_counters_all() {
+        if not c.loopback {
+            total.bytes_received = total.bytes_received + c.bytes_received
+            total.bytes_sent = total.bytes_sent + c.bytes_sent
+            total.packets_received = total.packets_received + c.packets_received
+            total.packets_sent = total.packets_sent + c.packets_sent
+        }
+    }
+    return total
 }
 
 // ---------------------------------------------------------------------------
