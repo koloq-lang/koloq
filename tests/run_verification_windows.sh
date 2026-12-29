@@ -63,11 +63,11 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/nxverify.XXXXXX")"
 # beside the repository, not under the temporary directory (toolchain/kqtc/check/run.kq).
 SWEEP_BUILD="$(mktemp -d "$(dirname "$REPO")/.nb.XXXXXX")"
 # KOLOQ_SWEEP_RESULTS=<absolute dir>: keep each sweep's koloq-sweep results there (rel.json,
-# gc.json, asan.json, compact.json): the raw results a signing
-# dossier attaches beside the counts of the run.
+# gc.json, asan.json, compact.json) and its whole output (sweep-*.out): the raw results a
+# signing dossier attaches beside the counts of the run.
 keep_sweeps() {
     [ -n "${KOLOQ_SWEEP_RESULTS:-}" ] || return 0
-    mkdir -p "$KOLOQ_SWEEP_RESULTS" && cp "$WORK"/*.json "$KOLOQ_SWEEP_RESULTS"/ 2>/dev/null || true
+    mkdir -p "$KOLOQ_SWEEP_RESULTS" && cp "$WORK"/*.json "$WORK"/sweep-*.out "$KOLOQ_SWEEP_RESULTS"/ 2>/dev/null || true
 }
 trap 'keep_sweeps; rm -rf "$WORK" "$SWEEP_BUILD"' EXIT
 
@@ -121,17 +121,24 @@ KQSWEEP="$KOLOQ_STD_BIN/koloq-sweep"
 if [ ! -x "$KQSWEEP.exe" ]; then
     echo "   FAILED: no koloq-sweep in KOLOQ_STD_BIN ($KQSWEEP): build/build.sh all"
 fi
-# Each sweep gives a line against its baseline. None at all is a sweep that stopped: it
-# compared nothing, which must not read as "no failure reported" (a silent pass).
+# Each sweep gives its counts and a line against its baseline (tests/lib/sweep.sh): one
+# missing is a sweep that stopped or an output the gate could not read -- it compared nothing,
+# which must not read as "no failure reported" (a silent pass). The whole output is kept in
+# $WORK/sweep-<name>.out, read as bytes.
+source "$HERE/lib/sweep.sh"
 run_sweep() {
     local label="$1"
     shift
-    local lines
-    lines="$("$@" 2>&1 | grep -E "^Total: |vs baseline|^  [^ ]+: [A-Z_a-z]+ -> " | cut -c1-240)"
-    if [ -z "$lines" ]; then
-        echo "$label FAILED: the sweep gave no result (koloq-sweep stopped)"
-    else
-        echo "$lines" | sed "s/^/$label /"
+    local raw="$WORK/sweep-$(echo "$label" | tr -dc 'a-z').out"
+    "$@" > "$raw" 2>&1
+    local shown
+    shown="$(kq_sweep_lines "$label" "$raw")"
+    echo "$shown"
+    # A sweep the gate could not read whole: its output kept where the CI takes the artifact of a
+    # failed part from (run_checks-*.log under TMPDIR).
+    if grep -a -q -E "FAILED|note: " <<<"$shown"; then
+        local kept="${TMPDIR:-/tmp}/run_checks-$(basename "$raw" .out)-$(date +%Y%m%d-%H%M%S).log"
+        cp "$raw" "$kept" && echo "$label   whole output kept: $kept"
     fi
 }
 run_sweep "release: " "$KQSWEEP" --build-dir "$SWEEP_BUILD" --vm "$BUILD/kqvm.exe" -o "$WORK/rel.json"
