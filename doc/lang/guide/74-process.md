@@ -306,7 +306,8 @@ what it started, with the two steps of [`Child.terminate`](#process-groups). `cl
 hangs the terminal up, as closing a window does: under POSIX the session gets `SIGHUP`,
 under Windows the programs attached to the pseudo-console are ended; a read under way
 gives the end, `write` and `resize` then throw, and `wait` still answers. A `Pty` and its
-reader that are no longer held hang up the same way.
+reader that are no longer held hang up the same way, and so does the end of this program:
+unlike a `Child` on pipes, a program on a terminal does not outlive the one that holds it.
 
 ```koloq
 var shell : process.Pty = process.Command.create("sh").arg("-c").arg("sleep 30 & wait").start_pty(80, 24)
