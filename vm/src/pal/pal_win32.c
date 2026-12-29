@@ -3032,7 +3032,7 @@ int pal_pty_available(void) {
 
 /* pal_process_spawn, and pal_pty_spawn's with `hpc` not NULL: the pseudo-console the child
  * is attached to, which gives it its three standard streams (spec->stdio is then not read). */
-static pal_process_t* pal_win32_spawn(const pal_spawn_spec_t* spec, int parent_fds[3], void* hpc) {
+static pal_process_t* pal_win32_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3], void* hpc) {
     HANDLE child[3] = {NULL, NULL, NULL};
     HANDLE parent[3] = {NULL, NULL, NULL};
     pal_process_t* proc = NULL;
@@ -3296,7 +3296,7 @@ done:
 }
 
 pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]) {
-    return pal_win32_spawn(spec, parent_fds, NULL);
+    return pal_win32_process_spawn(spec, parent_fds, NULL);
 }
 
 /* The child has ended with `code`: keep the code and close its handle. The VM
@@ -3715,7 +3715,7 @@ pal_process_t* pal_pty_spawn(const pal_spawn_spec_t* spec, int cols, int rows, p
     out_wr = NULL;
 
     int parent_fds[3];
-    proc = pal_win32_spawn(spec, parent_fds, hpc);
+    proc = pal_win32_process_spawn(spec, parent_fds, hpc);
     if (proc == NULL) {
         cause = GetLastError();
         goto fail;
