@@ -155,12 +155,20 @@ echo "                                 (expected: 0 change(s) on all four)"
 # A measure, not a check: how long each pty_unread case runs alone on the release VM once the
 # sweeps are over. In the sweeps a PASS says only that it ended within the limit (30 s in the
 # release sweep, the one that also builds every case; 120 s in the others).
-for kqx in "$SWEEP_BUILD"/*pty_unread*/*.kqx; do
-    [ -f "$kqx" ] || continue
-    t0=$(date +%s%3N)
+# Each case by its name, wherever the sweep built it: a pattern on the build's directories
+# found the first one alone under Windows.
+for name in pty_unread pty_unread_timeout pty_unread_unasked pty_unread_terminate; do
+    kqx="$(find "$SWEEP_BUILD" -name "$name.kqx" -print 2>/dev/null | head -1)"
+    if [ -z "$kqx" ]; then
+        echo "   pty_unread alone: $name not found in the sweep's build"
+        continue
+    fi
+    # The uptime (centiseconds), not the clock, which may be set back meanwhile.
+    read -r t0 _ </proc/uptime
     timeout 120 "$BUILD/kqvm.exe" "$kqx" </dev/null >/dev/null 2>&1
     rc=$?
-    echo "   pty_unread alone: $(basename "$kqx" .kqx) $(( $(date +%s%3N) - t0 )) ms (exit $rc)"
+    read -r t1 _ </proc/uptime
+    echo "   pty_unread alone: $name $(( (10#${t1/./} - 10#${t0/./}) * 10 )) ms (exit $rc)"
 done
 
 # The release-seams check (it builds in directories of its own) runs in the background from
