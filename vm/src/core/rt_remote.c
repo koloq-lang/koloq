@@ -1848,7 +1848,6 @@ int kqvm_remote_post(kqvm_cpu_t* cpu, uint64_t proxy, uint64_t link, const char*
     pal_mutex_lock(g_mutex);
     uint64_t sequence = seq_next_locked(identified ? sender : 0, url);
     int marked = g_marked != 0;   /* no reference is marked as held: nothing more is looked at */
-    int url_held = marked && hold_of_locked(url) != NULL;
     pal_mutex_unlock(g_mutex);
     const char* node = kqvm_link_node();
     m.frame = 0;   /* the link numbers it */
@@ -1933,12 +1932,13 @@ int kqvm_remote_post(kqvm_cpu_t* cpu, uint64_t proxy, uint64_t link, const char*
         kqvm_frame_buf_free(&b);
         result = refuse(cpu, KQVM_REFUSAL_TOO_LARGE, url, proxy);
     } else {
-        /* the call waiting is known before its MESSAGE can be answered; a call without a reply is
-         * kept too when its reference is marked as held, for the NOT-HERE that may answer it, or
-         * when its identity is held, to be held with the others */
+        /* the call waiting is known before its MESSAGE can be answered; while a reference is
+         * marked as held, a call without a reply is kept too, whatever its reference, for the
+         * NOT-HERE that may answer it once its identity is held: it is held with the others, at
+         * its place, where it would be lost (until its frame is acknowledged: quiet_purge_locked) */
         uint64_t holder = marked ? holder_of(cpu->actor_registry, proxy) : 0;
         kqvm_remote_call_t* c = NULL;
-        if (correlation != 0 || holder != 0 || url_held) {
+        if (correlation != 0 || marked) {
             c = (kqvm_remote_call_t*)calloc(1, sizeof *c);
             char* target = strdup(url);
             if (c == NULL || target == NULL) {
@@ -2477,8 +2477,9 @@ static void on_refusal(uint64_t link, const uint8_t* body, size_t len) {
     pal_mutex_unlock(g_mutex);
     if (c == NULL) return;
     if (c->correlation == 0) {
-        /* a call without a reply, kept for a NOT-HERE: refused, dropped and counted */
-        (void)kqvm_actor_proxy_count_dropped(g_reg, c->proxy);
+        /* a call without a reply, kept for a NOT-HERE: refused, dropped -- and counted when its
+         * reference is marked, as it was before any was kept */
+        if (kqvm_actor_proxy_holder(g_reg, c->proxy) != 0) (void)kqvm_actor_proxy_count_dropped(g_reg, c->proxy);
         call_free(c);
         return;
     }
@@ -2524,10 +2525,23 @@ static void on_not_here(uint64_t link, const uint8_t* body, size_t len) {
     if (c == NULL) return;
     char detail[KQVM_LINK_NODE_MAX + 1];
     snprintf(detail, sizeof detail, "%.*s", (int)node.len, node.bytes);
+    uint64_t holder = c->bytes != NULL ? holder_of(g_reg, c->proxy) : 0;
+    if (c->correlation == 0 && holder == 0) {
+        /* a call without a reply through a reference nobody marked, kept only to join the calls
+         * held for its identity: lost as before when none is */
+        pal_mutex_lock(g_mutex);
+        int url_held = c->bytes != NULL && hold_of_locked(c->target) != NULL;
+        pal_mutex_unlock(g_mutex);
+        if (!url_held) {
+            call_free(c);
+            return;
+        }
+    }
     /* the node that has the actor, when it is named and a link to it is open: the proxy goes there,
      * and the MESSAGE goes again, at most a few times -- its caller sees only a delay (3.5 r. 17) */
     uint64_t to = detail[0] != '\0' ? kqvm_link_to(detail) : 0;
-    if (to != 0 && to != link && c->bytes != NULL && c->redirects < KQVM_REMOTE_REDIRECTS_MAX) {
+    if (to != 0 && to != link && c->bytes != NULL && c->redirects < KQVM_REMOTE_REDIRECTS_MAX &&
+        (c->correlation != 0 || holder != 0)) {
         uint8_t* again = (uint8_t*)malloc(c->len);
         if (again != NULL) {
             memcpy(again, c->bytes, c->len);
@@ -2552,7 +2566,6 @@ static void on_not_here(uint64_t link, const uint8_t* body, size_t len) {
     }
     /* no node to follow: held for the holder of its reference, when it has one, at its place among
      * the calls written -- the ones answered so after it come behind it */
-    uint64_t holder = c->bytes != NULL ? holder_of(g_reg, c->proxy) : 0;
     kqvm_remote_hold_t* joined = NULL;
     if (holder == 0 && c->bytes != NULL) {
         /* through a reference nobody marked, to an identity held: held with the others */
@@ -2595,7 +2608,8 @@ static void on_not_here(uint64_t link, const uint8_t* body, size_t len) {
         }
     }
     if (c->correlation == 0) {
-        (void)kqvm_actor_proxy_count_dropped(g_reg, c->proxy);
+        /* dropped, and counted when its reference is marked: one nobody marked was never counted */
+        if (kqvm_actor_proxy_holder(g_reg, c->proxy) != 0) (void)kqvm_actor_proxy_count_dropped(g_reg, c->proxy);
         call_free(c);
         return;
     }

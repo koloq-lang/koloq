@@ -114,8 +114,9 @@ raises `ActorUnreachableException`. A node names the node it was told the actor 
 **A call held.** A reference a runtime marked (`net.link.Holder`, guide chapter 141.4) keeps its
 `MESSAGE` where the call would raise `ActorUnreachableException` with nothing of it handled: no
 link is open to the node, or a `NOT-HERE` names no node this one is linked to -- a call without a
-reply too, whose `MESSAGE` a marked reference keeps until the peer acknowledged its frame, the
-`NOT-HERE` that answers it being read before that `ACK`. No frame says it: the `MESSAGE` stays on
+reply too, whose `MESSAGE` the caller's node keeps while any reference is marked, until the peer
+acknowledged its frame, the `NOT-HERE` that answers it being read before that `ACK`: one sent
+through a reference nobody marked joins the calls held for its identity when there are some. No frame says it: the `MESSAGE` stays on
 the caller's node. `net.link.deliver` writes it again as it was -- its call id, its sequence, its
 caller, its chain -- but for its target epoch, the one given, and its delay, less by the time it
 was held (1 ms at least for a call that had one), then sends it as a new frame of the link given.
