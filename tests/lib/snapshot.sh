@@ -35,7 +35,7 @@ kq_snapshot_exec() {
         exit 1
     fi
     mkdir -p "$snap/tree" "$snap/env"
-    # A copy that lives inside the tree (TMPDIR=<tree>/.tmp, a TeamHub bot's) must not be
+    # A copy that lives inside the tree (TMPDIR=<tree>/.tmp) must not be
     # copied into itself: rsync failed with "send_files failed". `.tmp` is never part of the
     # tree checked, and neither is the directory that receives the copy.
     local snap_abs repo_abs inside=()

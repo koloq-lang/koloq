@@ -2,11 +2,11 @@
 # Copyright (c) 2026 Koloq contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #########################################################################################
-# kq_snapshot_exec when the directory of the copy is inside the tree (T538)
+# kq_snapshot_exec when the directory of the copy is inside the tree
 #
 #   tests/lib/check_snapshot.sh
 #
-# On a made-up repo: the copy in <repo>/.tmp (a TeamHub bot's TMPDIR) and in <repo>/other
+# On a made-up repo: the copy in <repo>/.tmp (a TMPDIR in the tree) and in <repo>/other
 # must succeed and not copy itself; the copy in a directory outside the tree is unchanged.
 #########################################################################################
 set -uo pipefail
