@@ -91,9 +91,9 @@ sent, and raises `ActorDeadlockException` naming the cycle. In that name, an act
 identity shows by its class, or as an actor of another node; its process name never shows. A
 local `await` whose target is in a chain come from another node is refused the same way.
 
-**The sender.** A sender with an identity writes its URL and its epoch, and its messages to a
-proxy keep a sequence of their own. The senders without identity write none, and share their
-node's sequence to that proxy.
+**The sender.** A sender with an identity writes its URL and its epoch, and its messages to an
+actor's identity keep a sequence of their own, whatever reference and epoch they go by. The
+senders without identity write none, and share their node's sequence to that identity.
 
 **The chain's names and the deadline's origin.** After its arguments, a `MESSAGE` writes the name
 each key of its chain shows by -- its URL, or its class for an actor without identity -- and the
