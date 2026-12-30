@@ -139,7 +139,8 @@ enum {
     KQVM_REFUSAL_TOO_LARGE = 4,   /* a message larger than a link carries: MessageTooLargeException */
     KQVM_REFUSAL_NO_IDENTITY = 5, /* an argument holds a reference to an actor without identity: NoIdentityException */
     KQVM_REFUSAL_DEADLOCK = 6,    /* an await would close a cycle of waits across nodes: ActorDeadlockException */
-    KQVM_REFUSAL_ISOLATED = 7     /* `nvmdbg --isolated`: a message to another process intercepted, CapabilityException */
+    KQVM_REFUSAL_ISOLATED = 7,    /* `nvmdbg --isolated`: a message to another process intercepted, CapabilityException */
+    KQVM_REFUSAL_HELD_FULL = 8    /* a proxy whose calls are held, those of its node at their bound: LinkSaturatedException */
 };
 /* A RemoteActorException of `type_name` (root) on `cpu`'s heap, with its message, `target` and
  * `detail`; an ActorException with the message for a program whose base library has no such

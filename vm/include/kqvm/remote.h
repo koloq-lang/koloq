@@ -111,6 +111,46 @@ void kqvm_remote_note_expired(void);
  * did not leave the node or was answered already. */
 void kqvm_remote_abandon(uint64_t correlation);
 
+/* ---- The calls held (net.link's Holder) -----------------------------------------------------
+
+   A reference marked as held (kqvm_remote_hold) keeps the calls a reference refuses: one that
+   cannot leave -- no link open to its node -- and one its node answers NOT-HERE with no node to
+   follow. Their MESSAGEs are kept as written, by proxy, in the order they were written, those
+   without a reply too; the bytes kept for one node are bounded as a link's queue is
+   (kqvm_link_queue_limit): past it the send is refused, KQVM_REFUSAL_HELD_FULL. The first call
+   held for a proxy tells its holder, once, by a notice; from then on every call through the
+   proxy is held behind the others, until kqvm_remote_deliver sends them or kqvm_remote_fail
+   fails them. A call held waits as one that left: its delay or its cancellation takes its
+   message back (kqvm_remote_abandon). A call that left when its link is lost is not held: it
+   may have been handled. */
+
+/* The reference `reference` marked as held, for the actor running on `cpu`, which is told of the
+ * calls held through it: its method `__on_held(notice : int64)` posted, once per proxy held. The
+ * first holder of a reference stays. 1; also for an actor of this node, which is always reached
+ * and has nothing to mark. 0 for nil, a proxy forgotten, an actor without `__on_held`, or out of
+ * memory. Called on the holder's own thread. */
+int kqvm_remote_hold(struct kqvm_cpu* cpu, uint64_t reference);
+
+/* What the notice `id` says: the identity held (`node` 0) or the node its reference went to
+ * (`node` 1, "" for none) into `out`. 0 for a notice unknown. */
+int kqvm_remote_notice_text(uint64_t id, int node, char* out, size_t cap);
+/* The epoch of the identity the notice `id` names, and the notice freed: read last. 0 for a
+ * notice unknown. */
+uint64_t kqvm_remote_notice_take(uint64_t id);
+
+/* The calls held for the identity `url` sent by `link`, in order, for the actor at `epoch` -- their
+ * MESSAGEs written again with it, their delay less by the time they were held --, and the
+ * references held go by `link`, at `epoch`, from then on. How many are still held: 0 when all
+ * left (or none was held), more when the link's queue filled or the link was lost meanwhile --
+ * the identity stays held, and a later call sends the rest. -1, and nothing done, when `link` is
+ * not open. */
+int64_t kqvm_remote_deliver(const char* url, uint64_t link, uint64_t epoch);
+
+/* The calls held for the identity `url` failed, and its references held no more: each call that
+ * waits raises the unreachable class of its reference, nothing of it handled (`stale` 0), or
+ * StaleReferenceException (`stale` 1); one without a reply is dropped and counted. How many. */
+int64_t kqvm_remote_fail(const char* url, int stale);
+
 /* The wait chain of the message `actor` begins (3.5 r. 20), as it came from another node (NULL for
  * none): copied, and the one before freed. */
 void kqvm_remote_set_chain(kqvm_actor_t* actor, const char* chain);

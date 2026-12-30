@@ -956,6 +956,8 @@ typedef struct kqvm_actor_proxy {
     char* unreachable_class;             /* the class a call raises when the actor cannot be reached, by
                                           * its mangled name (malloc'd): the first one a library gave
                                           * (net.link.remote_raising); NULL, ActorUnreachableException */
+    uint64_t holder;                     /* the actor told when a call through it is held instead of
+                                          * refused (net.link's Holder.hold); 0: its calls are not held */
     struct kqvm_actor_proxy* next;
 } kqvm_actor_proxy_t;
 
@@ -1358,6 +1360,14 @@ int kqvm_actor_proxy_set_unreachable_class(kqvm_actor_registry_t* reg, uint64_t 
 /* Whether the proxy `id` has a class of its own for an unreachable actor; then its mangled name
  * copied into `name` (`cap` bytes). */
 int kqvm_actor_proxy_unreachable_class(kqvm_actor_registry_t* reg, uint64_t id, char* name, size_t cap);
+/* The actor told when a call through the proxy `id` is held (remote.h): kept when the proxy has
+ * none yet, ignored when it has one (the first holder given stays). 0 when `id` names no proxy. */
+int kqvm_actor_proxy_set_holder(kqvm_actor_registry_t* reg, uint64_t id, uint64_t holder);
+/* The actor told when a call through the proxy `id` is held; 0 when its calls are not held. */
+uint64_t kqvm_actor_proxy_holder(kqvm_actor_registry_t* reg, uint64_t id);
+/* The proxy `id` goes by `link` and names its actor at `epoch` from now on: where its held calls
+ * were delivered (net.link.deliver). 0 when `id` names no proxy. */
+int kqvm_actor_proxy_repoint(kqvm_actor_registry_t* reg, uint64_t id, uint64_t link, uint64_t epoch);
 /* Whether the node of the proxy `id`'s actor was declared lost; then the `detail` of its `gone`
  * copied into `detail` (`cap` bytes) when it is not NULL. */
 int kqvm_actor_proxy_lost_detail(kqvm_actor_registry_t* reg, uint64_t id, char* detail, size_t cap);

@@ -1,6 +1,6 @@
 /* Copyright (c) 2026 Koloq contributors
  * SPDX-License-Identifier: MIT OR Apache-2.0 */
-/* `net.link` (16 ids, 0x1D01-0x1D10): a link to another node given its two connections
+/* `net.link` (21 ids, 0x1D01-0x1D15): a link to another node given its two connections
  * (link.h); an actor of this node bound to its identity, and a reference to an actor by its
  * identity (remote.h). `adopt` takes the connections out of `net.socket`'s or `net.tls`'s table
  * -- they are the link's from then on, refused or not -- and makes the handshake on a background
@@ -42,6 +42,11 @@
 #define KQVM_NATIVE_ID_LINK_PARTICIPATE 0x1D0Eu
 #define KQVM_NATIVE_ID_LINK_IDENTITY 0x1D0Fu
 #define KQVM_NATIVE_ID_LINK_REMOTE_RAISING 0x1D10u
+#define KQVM_NATIVE_ID_LINK_HOLD 0x1D11u
+#define KQVM_NATIVE_ID_LINK_HELD_TEXT 0x1D12u
+#define KQVM_NATIVE_ID_LINK_HELD_EPOCH 0x1D13u
+#define KQVM_NATIVE_ID_LINK_DELIVER 0x1D14u
+#define KQVM_NATIVE_ID_LINK_FAIL 0x1D15u
 
 static void kqvm_link_read_text(kqvm_cpu_t* cpu, uint64_t str_addr, char* out, size_t cap) {
     uint32_t len = 0;
@@ -448,6 +453,90 @@ static int kqvm_native_link_identity(kqvm_cpu_t* cpu) {
     return 1;
 }
 
+/* link_hold(reference : root.Actor) -> int32: the reference marked as held for the actor that calls
+ * (a `Holder`, told by its `__on_held`); 0 marked, or an actor of this node, which has nothing to
+ * mark; 1 not a node; 2 the reference is nil or forgotten, or out of memory. */
+static int kqvm_native_link_hold(kqvm_cpu_t* cpu) {
+    size_t d0;
+    kqvm_val_t ref_v = kqvm_native_read_stack(cpu, 0, &d0);
+    int64_t result = 0;
+    if (!kqvm_link_in_node(cpu)) {
+        result = 1;
+    } else if (!kqvm_remote_hold(cpu, ref_v.as.u64)) {
+        result = 2;
+    }
+    kqvm_native_write_stack(cpu, d0, kqvm_val_i64(KQVM_TYPE_INT32, result));
+    return 1;
+}
+
+/* link_held_text(notice : int64, what : int32) -> string: what the notice of an identity held
+ * says -- its URL (`what` 0) or the node its reference went to (1); "" for a notice unknown. */
+static int kqvm_native_link_held_text(kqvm_cpu_t* cpu) {
+    size_t d0, d1;
+    kqvm_val_t id_v = kqvm_native_read_stack(cpu, 0, &d0);
+    kqvm_val_t what_v = kqvm_native_read_stack(cpu, d0, &d1);
+    char text[KQVM_REMOTE_URL_MAX];
+    (void)kqvm_remote_notice_text(id_v.as.u64, what_v.as.i64 != 0, text, sizeof text);
+    kqvm_link_write_text(cpu, d0 + d1, text);
+    return 1;
+}
+
+/* link_held_epoch(notice : int64) -> uint64: the epoch of the identity the notice names, and the
+ * notice given back: read after its texts. 0 for a notice unknown. */
+static int kqvm_native_link_held_epoch(kqvm_cpu_t* cpu) {
+    size_t d0;
+    kqvm_val_t id_v = kqvm_native_read_stack(cpu, 0, &d0);
+    kqvm_native_write_stack(cpu, d0, kqvm_val_u64(KQVM_TYPE_UINT64, kqvm_remote_notice_take(id_v.as.u64)));
+    return 1;
+}
+
+/* link_deliver(url : string, h : int64, epoch : uint64) -> int64: the calls held for `url` sent by
+ * the link `h` for the actor at `epoch`, and its references held going there from then on; how
+ * many are still held (0: all left). -1 not a node; -2 the link is not open; -3 the identity
+ * empty or too long. */
+static int kqvm_native_link_deliver(kqvm_cpu_t* cpu) {
+    size_t d0, d1, d2;
+    kqvm_val_t url_v = kqvm_native_read_stack(cpu, 0, &d0);
+    kqvm_val_t h = kqvm_native_read_stack(cpu, d0, &d1);
+    kqvm_val_t epoch_v = kqvm_native_read_stack(cpu, d0 + d1, &d2);
+    char url[KQVM_REMOTE_URL_MAX];
+    int64_t result = 0;
+    if (!kqvm_link_in_node(cpu)) {
+        result = -1;
+    } else if (!kqvm_link_read_url(cpu, url_v.as.u64, url)) {
+        result = -3;
+    } else {
+        kqvm_remote_start(cpu);
+        result = kqvm_remote_deliver(url, h.as.u64, epoch_v.as.u64);
+        if (result < 0) result = -2;
+    }
+    kqvm_native_write_stack(cpu, d0 + d1 + d2, kqvm_val_i64(KQVM_TYPE_INT64, result));
+    return 1;
+}
+
+/* link_fail(url : string, reason : int32) -> int64: the calls held for `url` failed -- as
+ * unreachable (`reason` 1) or as a stale reference (2) --, and its references held no more; how
+ * many. -1 not a node; -3 the identity empty or too long; -4 a reason that is neither. */
+static int kqvm_native_link_fail(kqvm_cpu_t* cpu) {
+    size_t d0, d1;
+    kqvm_val_t url_v = kqvm_native_read_stack(cpu, 0, &d0);
+    kqvm_val_t reason_v = kqvm_native_read_stack(cpu, d0, &d1);
+    char url[KQVM_REMOTE_URL_MAX];
+    int64_t result = 0;
+    if (!kqvm_link_in_node(cpu)) {
+        result = -1;
+    } else if (!kqvm_link_read_url(cpu, url_v.as.u64, url)) {
+        result = -3;
+    } else if (reason_v.as.i64 != 1 && reason_v.as.i64 != 2) {
+        result = -4;
+    } else {
+        kqvm_remote_start(cpu);
+        result = kqvm_remote_fail(url, reason_v.as.i64 == 2);
+    }
+    kqvm_native_write_stack(cpu, d0 + d1, kqvm_val_i64(KQVM_TYPE_INT64, result));
+    return 1;
+}
+
 int kqvm_native_dispatch_link(kqvm_cpu_t* cpu, uint32_t native_id) {
     switch (native_id) {
         case KQVM_NATIVE_ID_LINK_ADOPT: return kqvm_native_link_adopt(cpu);
@@ -466,6 +555,11 @@ int kqvm_native_dispatch_link(kqvm_cpu_t* cpu, uint32_t native_id) {
         case KQVM_NATIVE_ID_LINK_PARTICIPATE: return kqvm_native_link_participate(cpu);
         case KQVM_NATIVE_ID_LINK_IDENTITY: return kqvm_native_link_identity(cpu);
         case KQVM_NATIVE_ID_LINK_REMOTE_RAISING: return kqvm_native_link_remote_raising(cpu);
+        case KQVM_NATIVE_ID_LINK_HOLD: return kqvm_native_link_hold(cpu);
+        case KQVM_NATIVE_ID_LINK_HELD_TEXT: return kqvm_native_link_held_text(cpu);
+        case KQVM_NATIVE_ID_LINK_HELD_EPOCH: return kqvm_native_link_held_epoch(cpu);
+        case KQVM_NATIVE_ID_LINK_DELIVER: return kqvm_native_link_deliver(cpu);
+        case KQVM_NATIVE_ID_LINK_FAIL: return kqvm_native_link_fail(cpu);
         default: break;
     }
     cpu->fault_opcode = KQVM_OP_CALLN;

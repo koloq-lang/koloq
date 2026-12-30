@@ -935,6 +935,11 @@ int kqvm_actor_throw_uncrossable(kqvm_cpu_t* cpu, uint8_t opcode) {
                                       "the link to the actor's node is saturated: nothing was sent",
                                       cpu->crossing_refused, "");
     }
+    if (refusal == KQVM_REFUSAL_HELD_FULL) {
+        return kqvm_actor_throw_remote(cpu, opcode, "root_LinkSaturatedException",
+                                      "the calls held for the actor's node are at their bound: nothing was sent",
+                                      cpu->crossing_refused, "");
+    }
     if (refusal == KQVM_REFUSAL_TOO_LARGE) {
         return kqvm_actor_throw_remote(cpu, opcode, "root_MessageTooLargeException",
                                       "the message is larger than a link carries: nothing was sent",
@@ -963,7 +968,8 @@ int kqvm_actor_throw_uncrossable(kqvm_cpu_t* cpu, uint8_t opcode) {
  * when it has one (remote.h), or by the one open now to the same node when that link was lost; with
  * no link to its node nothing leaves -- a call without a reply is
  * dropped and counted (as one that finds a full mailbox), one that waits for its reply is
- * refused, ActorUnreachableException --; a proxy forgotten is stale. Any other id: no such actor. */
+ * refused, ActorUnreachableException; unless its reference is marked as held, whose call is kept
+ * instead --; a proxy forgotten is stale. Any other id: no such actor. */
 static int kqvm_vm_proxy_post(kqvm_cpu_t* cpu, uint64_t target_id, uint64_t method, const kqvm_slot_t* args,
                              uint32_t argc, kqvm_actor_msg_kind_t kind, uint64_t* out_correlation) {
     if ((target_id & KQVM_ACTOR_REMOTE_BIT) == 0) {
@@ -997,7 +1003,9 @@ static int kqvm_vm_proxy_post(kqvm_cpu_t* cpu, uint64_t target_id, uint64_t meth
             link = to;
         }
     }
-    if (link != 0 && kqvm_link_is_open(link)) {
+    /* with no link to its node, a reference marked as held still writes its call: it is kept for
+     * its holder (remote.h) */
+    if ((link != 0 && kqvm_link_is_open(link)) || kqvm_actor_proxy_holder(cpu->actor_registry, target_id) != 0) {
         kqvm_val_t vals[KQVM_MAX_ACTOR_MSG_ARGS];
         uint32_t n = kqvm_vm_args_to_vals(cpu, args, argc, vals);
         return kqvm_remote_post(cpu, target_id, link, url, epoch, contract, method, vals, n, kind, out_correlation);
