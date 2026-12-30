@@ -192,6 +192,7 @@ LICENSES_OK=1
 MARKS_OK=1
 RELEASE_OK=1
 SWEEPLINES_OK=1
+SNAPSHOT_OK=1
 # The checks of form -- the version constants, the development environment's script, every
 # file licensed, no new mark of history, the release script on a stand-in origin and gh, how the
 # gate reads a sweep's output -- at N2 and N3 (and D): a commit cannot push past them,
@@ -208,6 +209,7 @@ if [ "$FORM_HERE" = 1 ] && { [ "$LEVEL" = n2 ] || { [ "$LEVEL" = n3 ] && [ -z "$
     bash tests/marks/check_marks.sh || MARKS_OK=0
     bash tests/release/check_release.sh || RELEASE_OK=0
     bash tests/gate/check_sweep_lines.sh || SWEEPLINES_OK=0
+    bash tests/lib/check_snapshot.sh || SNAPSHOT_OK=0
 fi
 # At N3 the gate runs side by side with the native suite: its steps read the C VM, the installed
 # tools and their own builds, never what the suite makes, and a whole N3 took the sum of the
@@ -322,6 +324,10 @@ if [ "$RELEASE_OK" -eq 0 ]; then
 fi
 if [ "$SWEEPLINES_OK" -eq 0 ]; then
     echo "sweep lines: FAILED -- tests/gate/check_sweep_lines.sh names the case"
+    GATE=1
+fi
+if [ "$SNAPSHOT_OK" -eq 0 ]; then
+    echo "snapshot: FAILED -- tests/lib/check_snapshot.sh names the case"
     GATE=1
 fi
 if [ "$MARKS_OK" -eq 0 ]; then
