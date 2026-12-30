@@ -938,6 +938,18 @@ static int hold_add_locked(uint64_t proxy, const char* url, uint64_t epoch, uint
     return 1;
 }
 
+/* The actor told of the calls held through `proxy`, while it lives; 0 when the reference is not
+ * marked, or its holder stopped: nobody would say what becomes of a call held. */
+static uint64_t holder_of(kqvm_actor_registry_t* reg, uint64_t proxy) {
+    uint64_t holder = kqvm_actor_proxy_holder(reg, proxy);
+    kqvm_actor_t* actor = holder != 0 ? kqvm_actor_lookup(reg, holder) : NULL;
+    if (actor == NULL) return 0;
+    pal_mutex_lock(actor->mailbox_mutex);
+    int alive = !actor->heap_released;
+    pal_mutex_unlock(actor->mailbox_mutex);
+    return alive ? holder : 0;
+}
+
 /* The notice `notice` sent to `holder`: its `__on_held` posted to its mailbox, as a link's loss is
  * told (rt_link.c). A holder gone is told nothing, and the notice is dropped. */
 static void hold_tell(uint64_t holder, uint64_t notice) {
@@ -1788,7 +1800,7 @@ int kqvm_remote_post(kqvm_cpu_t* cpu, uint64_t proxy, uint64_t link, const char*
     } else {
         /* the call waiting is known before its MESSAGE can be answered; a call without a reply is
          * kept too when its reference is marked as held, for the NOT-HERE that may answer it */
-        uint64_t holder = marked ? kqvm_actor_proxy_holder(cpu->actor_registry, proxy) : 0;
+        uint64_t holder = marked ? holder_of(cpu->actor_registry, proxy) : 0;
         kqvm_remote_call_t* c = NULL;
         if (correlation != 0 || holder != 0) {
             c = (kqvm_remote_call_t*)calloc(1, sizeof *c);
@@ -2379,7 +2391,7 @@ static void on_not_here(uint64_t link, const uint8_t* body, size_t len) {
     }
     /* no node to follow: held for the holder of its reference, when it has one, at its place among
      * the calls written -- the ones answered so after it come behind it */
-    uint64_t holder = c->bytes != NULL ? kqvm_actor_proxy_holder(g_reg, c->proxy) : 0;
+    uint64_t holder = c->bytes != NULL ? holder_of(g_reg, c->proxy) : 0;
     if (holder != 0) {
         uint64_t epoch = 0, notice = 0;
         char url[8];

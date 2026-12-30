@@ -111,6 +111,15 @@ link and the `MESSAGE` is sent again, at most four times for one call; without s
 raises `ActorUnreachableException`. A node names the node it was told the actor moved to
 (`net.link.moved`), and sends the node empty when it was told nothing (guide chapter 141.3).
 
+**A call held.** A reference a runtime marked (`net.link.Holder`, guide chapter 141.4) keeps its
+`MESSAGE` where the call would raise `ActorUnreachableException` with nothing of it handled: no
+link is open to the node, or a `NOT-HERE` names no node this one is linked to -- a call without a
+reply too, whose `MESSAGE` a marked reference keeps until the peer acknowledged its frame, the
+`NOT-HERE` that answers it being read before that `ACK`. No frame says it: the `MESSAGE` stays on
+the caller's node. `net.link.deliver` writes it again as it was -- its call id, its sequence, its
+caller, its chain -- but for its target epoch, the one given, and its delay, less by the time it
+was held (1 ms at least for a call that had one), then sends it as a new frame of the link given.
+
 **A frozen value without room.** The node that reads a `MESSAGE` freezes its frozen values again
 (image.md), within its frozen region and the share of it that the values come from other nodes may
 hold while they live (`kqvm --frozen-remote-share`). When one finds no room, the `MESSAGE` is refused

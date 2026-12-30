@@ -122,7 +122,8 @@ void kqvm_remote_abandon(uint64_t correlation);
    proxy is held behind the others, until kqvm_remote_deliver sends them or kqvm_remote_fail
    fails them. A call held waits as one that left: its delay or its cancellation takes its
    message back (kqvm_remote_abandon). A call that left when its link is lost is not held: it
-   may have been handled. */
+   may have been handled. Nor is a call whose reference's holder stopped: it is refused as
+   through a reference nobody marked. */
 
 /* The reference `reference` marked as held, for the actor running on `cpu`, which is told of the
  * calls held through it: its method `__on_held(notice : int64)` posted, once per proxy held. The
