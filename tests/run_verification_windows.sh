@@ -110,12 +110,7 @@ fi
 echo "C tests ok=$(( ${total:-0} - failed )) ko=$failed            (expected: ok=41 ko=0 -- the 39 of make test CMake builds + the trampoline test + kqvm-confine's)"
 step_time "C tests"
 
-# The release-seams check (it builds in directories of its own) runs in the background
-# while the sweeps run here, and is reported in its place.
 GATE_START=$SECONDS
-bash vm/tools/check_release_seams_windows.sh > "$WORK/seams.out" 2>&1 &
-SEAMS_PID=$!
-
 echo "=== 2. sweeps x4 (release / gcstress / asan / compactstress) ==="
 KQSWEEP="$KOLOQ_STD_BIN/koloq-sweep"
 if [ ! -x "$KQSWEEP.exe" ]; then
@@ -157,6 +152,12 @@ run_sweep "compact: " "$KQSWEEP" --build-dir "$SWEEP_BUILD" --vm "$BUILD/kqvm_co
     -o "$WORK/compact.json"
 step_time "sweep compactstress"
 echo "                                 (expected: 0 change(s) on all four)"
+
+# The release-seams check (it builds in directories of its own) runs in the background from
+# here, and is reported in its place. Not beside the sweeps: a build on every core made the
+# cases with time limits of their own fail on a 4-core runner.
+bash vm/tools/check_release_seams_windows.sh > "$WORK/seams.out" 2>&1 &
+SEAMS_PID=$!
 
 echo "=== 3. DAP conformance (kqvm-dbg against its frozen sessions) ==="
 # kqvm-dbg was built in step 1, and a failed build stopped the gate there.
