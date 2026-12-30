@@ -1361,13 +1361,17 @@ int kqvm_actor_proxy_set_unreachable_class(kqvm_actor_registry_t* reg, uint64_t 
  * copied into `name` (`cap` bytes). */
 int kqvm_actor_proxy_unreachable_class(kqvm_actor_registry_t* reg, uint64_t id, char* name, size_t cap);
 /* The actor told when a call through the proxy `id` is held (remote.h): kept when the proxy has
- * none yet, ignored when it has one (the first holder given stays). 0 when `id` names no proxy. */
-int kqvm_actor_proxy_set_holder(kqvm_actor_registry_t* reg, uint64_t id, uint64_t holder);
+ * none yet, or when the one it has is `stopped` (a holder that tells nobody any more); ignored
+ * otherwise (the first holder given stays while it lives). 0 when `id` names no proxy. */
+int kqvm_actor_proxy_set_holder(kqvm_actor_registry_t* reg, uint64_t id, uint64_t holder, uint64_t stopped);
 /* The actor told when a call through the proxy `id` is held; 0 when its calls are not held. */
 uint64_t kqvm_actor_proxy_holder(kqvm_actor_registry_t* reg, uint64_t id);
 /* The proxy `id` goes by `link` and names its actor at `epoch` from now on: where its held calls
  * were delivered (net.link.deliver). 0 when `id` names no proxy. */
 int kqvm_actor_proxy_repoint(kqvm_actor_registry_t* reg, uint64_t id, uint64_t link, uint64_t epoch);
+/* Where the proxy `id` goes now: its link and the epoch it names its actor at. 0 when `id` names no
+ * proxy. */
+int kqvm_actor_proxy_place(kqvm_actor_registry_t* reg, uint64_t id, uint64_t* link, uint64_t* epoch);
 /* Whether the node of the proxy `id`'s actor was declared lost; then the `detail` of its `gone`
  * copied into `detail` (`cap` bytes) when it is not NULL. */
 int kqvm_actor_proxy_lost_detail(kqvm_actor_registry_t* reg, uint64_t id, char* detail, size_t cap);

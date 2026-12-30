@@ -614,7 +614,8 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    fails them (`ActorUnreachableException`, or `StaleReferenceException`). The bytes held for one
    node are bounded as a link's queue is: past the bound the call raises
    `LinkSaturatedException`, whatever its form. A call that left when its link is lost is not
-   held. *(tested by `modules/net.link/held_calls`)*
+   held. The calls held for a holder that stops raise `ActorUnreachableException`, nothing of
+   them handled, and another holder may mark its references. *(tested by `modules/net.link/held_calls`)*
 
 ## 11.9 Actor references
 

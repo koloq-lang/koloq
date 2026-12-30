@@ -19,8 +19,9 @@ What the next published build brings, gathered here until it is cut.
   sends the calls to the actor's new place and makes the reference go there, and
   `net.link.fail(url, reason)` fails them as unreachable or as a stale reference. The bytes held
   for one node are bounded as a link's queue is (8 MiB): past it the call throws
-  `LinkSaturatedException`. A call that left when its link is lost still throws at once, and the
-  frames do not change. Guide 141.4.
+  `LinkSaturatedException`. The calls held for a holder that stops throw
+  `ActorUnreachableException`. A call that left when its link is lost still throws at once, and
+  the frames do not change. Guide 141.4.
 
   The VM has five natives more (`link_hold` to `link_fail`, `0x1D11`-`0x1D15`): a program that
   uses them does not load on an earlier VM.

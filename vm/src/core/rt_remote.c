@@ -62,6 +62,7 @@ typedef struct kqvm_remote_call {
     char call_id[KQVM_CALL_ID_HEX + 1];   /* its call id, which its CANCEL names */
     uint64_t order;              /* its rank among the calls written here: the order the held ones keep */
     uint64_t written_ns;         /* when its MESSAGE was written: what its delay is counted from */
+    uint64_t epoch;              /* the epoch its MESSAGE names its actor at */
     struct kqvm_remote_call* next;
 } kqvm_remote_call_t;
 
@@ -71,6 +72,7 @@ typedef struct kqvm_remote_call {
  * until kqvm_remote_deliver or kqvm_remote_fail, every call through the proxy joins them. */
 typedef struct kqvm_remote_hold {
     uint64_t proxy;
+    uint64_t holder;             /* the actor told of it, which says what becomes of its calls */
     char* url;
     char* node;                  /* the node the proxy went to ("" for none) */
     kqvm_remote_call_t* calls;   /* by `order` */
@@ -81,6 +83,7 @@ typedef struct kqvm_remote_hold {
 /* What a holder is told once per identity held, kept until it read it (kqvm_remote_notice_take). */
 typedef struct kqvm_remote_notice {
     uint64_t id;
+    uint64_t holder;             /* the actor it is for */
     char* url;
     uint64_t epoch;
     char* node;
@@ -879,12 +882,16 @@ static kqvm_remote_notice_t* notice_take_locked(uint64_t id) {
     return NULL;
 }
 
+#define KQVM_HOLD_KEPT 1
+#define KQVM_HOLD_FULL 0        /* the calls held for the node are at their bound */
+#define KQVM_HOLD_FAILED (-1)   /* out of memory */
+
 /* Under g_mutex: the call `c` (its MESSAGE kept in `c->bytes`) held for `proxy`, the reference to
- * `url` at `epoch` that went by `link`, at its place by `order`. The first call held for a proxy
- * makes a notice for its holder, its id in *notice (0 for none): hold_tell sends it once the mutex
- * is given back. 0, and nothing kept, when the calls held for the proxy's node would pass the bound
- * of a link's queue, or out of memory. */
-static int hold_add_locked(uint64_t proxy, const char* url, uint64_t epoch, uint64_t link, kqvm_remote_call_t* c,
+ * `url` that went by `link`, for `holder`, at its place by `order`. The first call held for a proxy
+ * makes a notice for its holder -- the epoch the reference names now in it --, its id in *notice
+ * (0 for none): hold_tell sends it once the mutex is given back. KQVM_HOLD_FULL, and nothing kept,
+ * when the calls held for the proxy's node would pass the bound of a link's queue. */
+static int hold_add_locked(uint64_t proxy, uint64_t holder, const char* url, uint64_t link, kqvm_remote_call_t* c,
                            uint64_t* notice) {
     *notice = 0;
     kqvm_remote_hold_t* h = hold_of_locked(proxy);
@@ -898,8 +905,10 @@ static int hold_add_locked(uint64_t proxy, const char* url, uint64_t epoch, uint
     for (kqvm_remote_hold_t* o = g_holds; o != NULL; o = o->next) {
         if (strcmp(o->node, node) == 0) held += o->bytes;
     }
-    if (c->len > kqvm_link_queue_limit() || held > kqvm_link_queue_limit() - c->len) return 0;
+    if (c->len > kqvm_link_queue_limit() || held > kqvm_link_queue_limit() - c->len) return KQVM_HOLD_FULL;
     if (h == NULL) {
+        uint64_t at_link = 0, epoch = 0;
+        (void)kqvm_actor_proxy_place(g_reg, proxy, &at_link, &epoch);
         h = (kqvm_remote_hold_t*)calloc(1, sizeof *h);
         kqvm_remote_notice_t* n = (kqvm_remote_notice_t*)calloc(1, sizeof *n);
         if (h != NULL) {
@@ -917,12 +926,14 @@ static int hold_add_locked(uint64_t proxy, const char* url, uint64_t epoch, uint
                 free(h);
             }
             notice_free(n);
-            return 0;
+            return KQVM_HOLD_FAILED;
         }
         h->proxy = proxy;
+        h->holder = holder;
         h->next = g_holds;
         g_holds = h;
         n->id = ++g_next_notice;
+        n->holder = holder;
         n->epoch = epoch;
         n->next = g_notices;
         g_notices = n;
@@ -935,7 +946,63 @@ static int hold_add_locked(uint64_t proxy, const char* url, uint64_t epoch, uint
     c->link = 0;
     c->frame = 0;
     h->bytes += c->len;
-    return 1;
+    return KQVM_HOLD_KEPT;
+}
+
+/* What a call held raises when nobody says where its actor is. */
+#define KQVM_HOLD_NOBODY "the actor cannot be reached: the call was held, and its holder cannot say where the actor is"
+
+/* A call that was held fails, nothing of it handled: one that waits raises the unreachable class of
+ * its reference with `message` (StaleReferenceException for NULL), one without a reply is dropped
+ * and counted. */
+static void held_call_fail(kqvm_remote_call_t* c, const char* message, const char* node) {
+    if (c->correlation == 0) {
+        (void)kqvm_actor_proxy_count_dropped(g_reg, c->proxy);   /* nobody waits: dropped and counted */
+        call_free(c);
+    } else if (message == NULL) {
+        call_fail(c, "root_StaleReferenceException", "the reference names no actor any more", "");
+    } else {
+        call_fail_unreachable(c, message, node, KQVM_UNREACHABLE_NOT_SENT);
+    }
+}
+
+/* The holds `gone`, taken out of the table, failed and freed: each of their calls as held_call_fail
+ * fails it. How many calls. */
+static int64_t holds_fail(kqvm_remote_hold_t* gone, const char* message) {
+    int64_t failed = 0;
+    while (gone != NULL) {
+        kqvm_remote_hold_t* h = gone;
+        gone = h->next;
+        while (h->calls != NULL) {
+            kqvm_remote_call_t* c = h->calls;
+            h->calls = c->next;
+            failed++;
+            held_call_fail(c, message, h->node);
+        }
+        free(h->url);
+        free(h->node);
+        free(h);
+    }
+    return failed;
+}
+
+/* The calls held for `holder` -- through `proxy` only, when it is not 0 -- fail: nobody would say
+ * what becomes of them. */
+static void holds_orphaned(uint64_t holder, uint64_t proxy) {
+    kqvm_remote_hold_t* gone = NULL;
+    pal_mutex_lock(g_mutex);
+    for (kqvm_remote_hold_t** at = &g_holds; *at != NULL;) {
+        kqvm_remote_hold_t* h = *at;
+        if (h->holder == holder && (proxy == 0 || h->proxy == proxy)) {
+            *at = h->next;
+            h->next = gone;
+            gone = h;
+        } else {
+            at = &h->next;
+        }
+    }
+    pal_mutex_unlock(g_mutex);
+    (void)holds_fail(gone, KQVM_HOLD_NOBODY);
 }
 
 /* The actor told of the calls held through `proxy`, while it lives; 0 when the reference is not
@@ -950,9 +1017,11 @@ static uint64_t holder_of(kqvm_actor_registry_t* reg, uint64_t proxy) {
     return alive ? holder : 0;
 }
 
-/* The notice `notice` sent to `holder`: its `__on_held` posted to its mailbox, as a link's loss is
- * told (rt_link.c). A holder gone is told nothing, and the notice is dropped. */
-static void hold_tell(uint64_t holder, uint64_t notice) {
+/* The notice `notice`, of the first call held through `proxy`, sent to `holder`: its `__on_held`
+ * posted to its mailbox, as a link's loss is told (rt_link.c). When it cannot be -- the holder
+ * stopped meanwhile, or its mailbox took nothing -- nobody knows of the calls held through the
+ * proxy: they fail, and the notice is dropped. */
+static void hold_tell(uint64_t holder, uint64_t notice, uint64_t proxy) {
     if (notice == 0) return;
     uint64_t target = 0;
     pal_mutex_lock(g_mutex);
@@ -974,7 +1043,41 @@ static void hold_tell(uint64_t holder, uint64_t notice) {
         kqvm_remote_notice_t* n = notice_take_locked(notice);
         pal_mutex_unlock(g_mutex);
         notice_free(n);
+        holds_orphaned(holder, proxy);
     }
+}
+
+void kqvm_remote_holder_gone(uint64_t actor) {
+    if (g_mutex == NULL || actor == 0) return;
+    kqvm_remote_holder_t* was = NULL;
+    kqvm_remote_notice_t* unread = NULL;
+    pal_mutex_lock(g_mutex);
+    for (kqvm_remote_holder_t** at = &g_holders; *at != NULL; at = &(*at)->next) {
+        if ((*at)->actor == actor) {
+            was = *at;
+            *at = was->next;
+            break;
+        }
+    }
+    for (kqvm_remote_notice_t** at = &g_notices; was != NULL && *at != NULL;) {
+        kqvm_remote_notice_t* n = *at;
+        if (n->holder == actor) {
+            *at = n->next;
+            n->next = unread;
+            unread = n;
+        } else {
+            at = &n->next;
+        }
+    }
+    pal_mutex_unlock(g_mutex);
+    if (was == NULL) return;   /* it held nothing */
+    free(was);
+    while (unread != NULL) {
+        kqvm_remote_notice_t* n = unread;
+        unread = n->next;
+        notice_free(n);
+    }
+    holds_orphaned(actor, 0);
 }
 
 int kqvm_remote_hold(kqvm_cpu_t* cpu, uint64_t reference) {
@@ -1000,7 +1103,10 @@ int kqvm_remote_hold(kqvm_cpu_t* cpu, uint64_t reference) {
         g_holders = w;
         pal_mutex_unlock(g_mutex);
     }
-    if (!kqvm_actor_proxy_set_holder(reg, reference, cpu->actor_id)) return 0;
+    /* a holder that stopped gives its place: it tells nobody any more */
+    uint64_t has = kqvm_actor_proxy_holder(reg, reference);
+    uint64_t stopped = has != 0 && has != cpu->actor_id && holder_of(reg, reference) == 0 ? has : 0;
+    if (!kqvm_actor_proxy_set_holder(reg, reference, cpu->actor_id, stopped)) return 0;
     pal_mutex_lock(g_mutex);
     g_marked++;
     pal_mutex_unlock(g_mutex);
@@ -1059,6 +1165,7 @@ static int call_readdress(kqvm_remote_call_t* c, uint64_t epoch) {
     c->bytes = b.data;
     c->len = b.len;
     c->written_ns = now;
+    c->epoch = epoch;
     return 1;
 }
 
@@ -1089,9 +1196,20 @@ int64_t kqvm_remote_deliver(const char* url, uint64_t link, uint64_t epoch) {
         size_t before = c->len;
         uint8_t* again = call_readdress(c, epoch) ? (uint8_t*)malloc(c->len) : NULL;
         h->bytes += c->len - before;
+        if (again == NULL) {
+            /* it cannot be written for its new place: it fails alone, and the ones behind it go on */
+            h->calls = c->next;
+            h->bytes -= c->len;
+            char node[KQVM_LINK_NODE_MAX + 1];
+            snprintf(node, sizeof node, "%s", h->node);
+            pal_mutex_unlock(g_mutex);
+            held_call_fail(c, "the actor cannot be reached: the call was held, and could not be written for its new place",
+                           node);
+            continue;
+        }
         uint64_t number = 0;
-        if (again != NULL) memcpy(again, c->bytes, c->len);
-        if (again == NULL || kqvm_link_post(link, again, c->len, &number) != KQVM_LINK_POST_QUEUED) {
+        memcpy(again, c->bytes, c->len);
+        if (kqvm_link_post(link, again, c->len, &number) != KQVM_LINK_POST_QUEUED) {
             /* the link's queue is full, or the link is lost: what is left stays held, in order */
             int64_t left = 0;
             for (kqvm_remote_hold_t* o = g_holds; o != NULL; o = o->next) {
@@ -1127,29 +1245,7 @@ int64_t kqvm_remote_fail(const char* url, int stale) {
         }
     }
     pal_mutex_unlock(g_mutex);
-    int64_t failed = 0;
-    while (gone != NULL) {
-        kqvm_remote_hold_t* h = gone;
-        gone = h->next;
-        while (h->calls != NULL) {
-            kqvm_remote_call_t* c = h->calls;
-            h->calls = c->next;
-            failed++;
-            if (c->correlation == 0) {
-                (void)kqvm_actor_proxy_count_dropped(g_reg, c->proxy);   /* nobody waits: dropped and counted */
-                call_free(c);
-            } else if (stale) {
-                call_fail(c, "root_StaleReferenceException", "the reference names no actor any more", "");
-            } else {
-                call_fail_unreachable(c, "the actor cannot be reached: the call was held, and nothing of it was handled",
-                                      h->node, KQVM_UNREACHABLE_NOT_SENT);
-            }
-        }
-        free(h->url);
-        free(h->node);
-        free(h);
-    }
-    return failed;
+    return holds_fail(gone, stale ? NULL : "the actor cannot be reached: the call was held, and nothing of it was handled");
 }
 
 static void remote_on_lost(uint64_t link, int status, void* arg) {
@@ -1827,18 +1923,39 @@ int kqvm_remote_post(kqvm_cpu_t* cpu, uint64_t proxy, uint64_t link, const char*
             c->result = f != NULL ? f->element_type_id : 0;
             memcpy(c->call_id, call_id, sizeof c->call_id);
             c->written_ns = kqvm_clock_monotonic_ns();
+            c->epoch = epoch;
         }
         /* Known and numbered before any answer is looked up: once the frame is queued, its REPLY may
          * free the call, and its REFUSAL names it by the number. The link never calls back here. */
         int posted = KQVM_LINK_POST_NOT_OPEN;
         int held = 0, held_full = 0;
-        uint64_t notice = 0;
+        uint64_t notice = 0, place_epoch = epoch;
         pal_mutex_lock(g_mutex);
         if (c != NULL) c->order = ++g_order;
         if (marked) quiet_purge_locked();
+        int unwritten = 0;
         if (holder != 0 && hold_of_locked(proxy) != NULL) {
             /* its identity is held: this call joins the others, behind them, whatever link is open */
             kqvm_frame_buf_free(&b);
+        } else if (holder != 0 && kqvm_actor_proxy_place(cpu->actor_registry, proxy, &link, &place_epoch) &&
+                   place_epoch != epoch) {
+            /* its held calls were delivered since its route was read: the reference names its actor
+             * at another epoch, by another link, and this call goes there as they did, behind them */
+            kqvm_frame_buf_free(&b);
+            uint8_t* again = c->bytes != NULL && call_readdress(c, place_epoch) ? (uint8_t*)malloc(c->len) : NULL;
+            if (again != NULL) {
+                memcpy(again, c->bytes, c->len);
+                uint64_t number = 0;
+                posted = kqvm_link_post(link, again, c->len, &number);
+                if (posted == KQVM_LINK_POST_QUEUED) {
+                    c->link = link;
+                    c->frame = number;
+                    c->next = g_calls;
+                    g_calls = c;
+                }
+            } else {
+                unwritten = 1;
+            }
         } else {
             uint64_t number = 0;
             posted = kqvm_link_post(link, b.data, b.len, &number);   /* the bytes are the link's now */
@@ -1848,17 +1965,21 @@ int kqvm_remote_post(kqvm_cpu_t* cpu, uint64_t proxy, uint64_t link, const char*
                 g_calls = c;
             }
         }
-        if (posted == KQVM_LINK_POST_NOT_OPEN && holder != 0) {
+        if (posted == KQVM_LINK_POST_NOT_OPEN && holder != 0 && !unwritten) {
             /* nothing leads to its node: held for its holder instead of refused */
-            held = c->bytes != NULL && hold_add_locked(proxy, url, epoch, link, c, &notice);
-            held_full = !held;
+            int kept = c->bytes != NULL ? hold_add_locked(proxy, holder, url, link, c, &notice) : KQVM_HOLD_FAILED;
+            held = kept == KQVM_HOLD_KEPT;
+            held_full = kept == KQVM_HOLD_FULL;
+            unwritten = kept == KQVM_HOLD_FAILED;
         }
         pal_mutex_unlock(g_mutex);
-        hold_tell(holder, notice);
+        hold_tell(holder, notice, proxy);
         if (posted != KQVM_LINK_POST_QUEUED && !held) {
             if (c != NULL) call_free(c);
             if (correlation != 0) kqvm_actor_registry_discard_reply(cpu->actor_registry, correlation);
-            if (held_full) {
+            if (unwritten) {
+                result = KQVM_POST_FAILED;   /* out of memory: neither sent nor held */
+            } else if (held_full) {
                 /* the calls held for its node are at their bound: raised whatever the call's form */
                 result = refuse(cpu, KQVM_REFUSAL_HELD_FULL, url, proxy);
             } else {
@@ -2393,14 +2514,36 @@ static void on_not_here(uint64_t link, const uint8_t* body, size_t len) {
      * the calls written -- the ones answered so after it come behind it */
     uint64_t holder = c->bytes != NULL ? holder_of(g_reg, c->proxy) : 0;
     if (holder != 0) {
-        uint64_t epoch = 0, notice = 0;
-        char url[8];
-        (void)kqvm_actor_proxy_describe(g_reg, c->proxy, url, sizeof url, &epoch);
+        uint64_t notice = 0, at_link = 0, at_epoch = 0, proxy = c->proxy;
+        int kept = KQVM_HOLD_FAILED;
         pal_mutex_lock(g_mutex);
-        int held = hold_add_locked(c->proxy, c->target, epoch, link, c, &notice);
+        if (hold_of_locked(proxy) == NULL && kqvm_actor_proxy_place(g_reg, proxy, &at_link, &at_epoch) &&
+            at_link != 0 && (at_link != link || at_epoch != c->epoch) && c->redirects < KQVM_REMOTE_REDIRECTS_MAX) {
+            /* its reference was sent elsewhere, or names its actor at another epoch, since it was
+             * written (its held calls delivered while it was on its way): it follows them there,
+             * written for the epoch they went with */
+            uint8_t* again = call_readdress(c, at_epoch) ? (uint8_t*)malloc(c->len) : NULL;
+            uint64_t number = 0;
+            if (again != NULL) memcpy(again, c->bytes, c->len);
+            if (again != NULL && kqvm_link_post(at_link, again, c->len, &number) == KQVM_LINK_POST_QUEUED) {
+                c->redirects++;
+                c->link = at_link;
+                c->frame = number;
+                c->next = g_calls;
+                g_calls = c;
+                pal_mutex_unlock(g_mutex);
+                return;
+            }
+        }
+        kept = hold_add_locked(proxy, holder, c->target, link, c, &notice);
         pal_mutex_unlock(g_mutex);
-        hold_tell(holder, notice);
-        if (held) return;
+        hold_tell(holder, notice, proxy);   /* the call may fail there: not read again once held */
+        if (kept == KQVM_HOLD_KEPT) return;
+        if (kept == KQVM_HOLD_FULL && c->correlation != 0) {
+            call_fail(c, "root_LinkSaturatedException",
+                      "the calls held for the actor's node are at their bound: the call was not handled", "");
+            return;
+        }
     }
     if (c->correlation == 0) {
         (void)kqvm_actor_proxy_count_dropped(g_reg, c->proxy);

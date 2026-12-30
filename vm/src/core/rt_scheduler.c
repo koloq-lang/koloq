@@ -20,6 +20,7 @@
 #include "kqvm/dynlib.h"
 #include "kqvm/native.h"
 #include "kqvm/actor_glue.h"
+#include "kqvm/remote.h"
 #include "kqvm/opcode.h"
 #include "kqvm/pal.h"
 #include "runtime_internal.h"
@@ -488,6 +489,7 @@ static void kqvm_scheduler_run_taken(kqvm_scheduler_t* sched, kqvm_actor_t* acto
          * release itself, which may unmap a large heap. */
         pal_mutex_unlock(sched->mutex);
         kqvm_actor_release_heap(actor);
+        kqvm_remote_holder_gone(actor->id);   /* the calls held for it have nobody to say where they go */
         pal_mutex_lock(sched->mutex);
     }
     if (actor->restart_pending && actor->state != KQVM_ACTOR_STOPPED &&

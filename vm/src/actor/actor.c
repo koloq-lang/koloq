@@ -2644,13 +2644,13 @@ int kqvm_actor_proxy_unreachable_class(kqvm_actor_registry_t* reg, uint64_t id, 
     return has;
 }
 
-int kqvm_actor_proxy_set_holder(kqvm_actor_registry_t* reg, uint64_t id, uint64_t holder) {
+int kqvm_actor_proxy_set_holder(kqvm_actor_registry_t* reg, uint64_t id, uint64_t holder, uint64_t stopped) {
     if (reg == NULL || reg->proxy_mutex == NULL || holder == 0) {
         return 0;
     }
     pal_mutex_lock(reg->proxy_mutex);
     kqvm_actor_proxy_t* p = kqvm_actor_proxy_find_locked(reg, id);
-    if (p != NULL && p->holder == 0) {
+    if (p != NULL && (p->holder == 0 || p->holder == stopped)) {
         p->holder = holder;
     }
     pal_mutex_unlock(reg->proxy_mutex);
@@ -2677,6 +2677,20 @@ int kqvm_actor_proxy_repoint(kqvm_actor_registry_t* reg, uint64_t id, uint64_t l
     if (p != NULL) {
         p->link = link;
         p->epoch = epoch;
+    }
+    pal_mutex_unlock(reg->proxy_mutex);
+    return p != NULL;
+}
+
+int kqvm_actor_proxy_place(kqvm_actor_registry_t* reg, uint64_t id, uint64_t* link, uint64_t* epoch) {
+    if (reg == NULL || reg->proxy_mutex == NULL) {
+        return 0;
+    }
+    pal_mutex_lock(reg->proxy_mutex);
+    kqvm_actor_proxy_t* p = kqvm_actor_proxy_find_locked(reg, id);
+    if (p != NULL) {
+        *link = p->link;
+        *epoch = p->epoch;
     }
     pal_mutex_unlock(reg->proxy_mutex);
     return p != NULL;
