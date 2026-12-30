@@ -115,12 +115,13 @@ void kqvm_remote_abandon(uint64_t correlation);
 
    A reference marked as held (kqvm_remote_hold) keeps the calls a reference refuses: one that
    cannot leave -- no link open to its node -- and one its node answers NOT-HERE with no node to
-   follow. Their MESSAGEs are kept as written, by proxy, in the order they were written, those
-   without a reply too; the bytes kept for one node are bounded as a link's queue is
-   (kqvm_link_queue_limit): past it the send is refused, KQVM_REFUSAL_HELD_FULL. The first call
-   held for a proxy tells its holder, once, by a notice; from then on every call through the
-   proxy is held behind the others, until kqvm_remote_deliver sends them or kqvm_remote_fail
-   fails them. A call held waits as one that left: its delay or its cancellation takes its
+   follow. Their MESSAGEs are kept as written, by the actor's identity, in the order they were
+   written, those without a reply too; the bytes kept for one node are bounded as a link's queue
+   is (kqvm_link_queue_limit): past it the send is refused, KQVM_REFUSAL_HELD_FULL. The first call
+   held for an identity tells its holder, once, by a notice; from then on every call to the
+   identity, through any proxy, marked or not, is held behind the others -- it shares their
+   sequence, and would make them come late --, until kqvm_remote_deliver sends them or
+   kqvm_remote_fail fails them. A call held waits as one that left: its delay or its cancellation takes its
    message back (kqvm_remote_abandon). A call that left when its link is lost is not held: it
    may have been handled. Nor is a call whose reference's holder stopped: it is refused as
    through a reference nobody marked, and the calls held for a holder that stops, or that cannot

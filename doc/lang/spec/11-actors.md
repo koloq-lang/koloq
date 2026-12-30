@@ -609,13 +609,15 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    is not there and naming no node this one is linked to: the message is kept as written, in the
    order the calls were made, those without a reply too, and the `await` goes on waiting, its time
    limit or its cancellation taking its message back. The holder is told once per identity held
-   (`held`), and every later call through the reference is held behind the others until
+   (`held`), and every later call to its identity, through any reference, is held behind the
+   others until
    `net.link.deliver` sends them to the actor's new place, at its epoch there, or `net.link.fail`
    fails them (`ActorUnreachableException`, or `StaleReferenceException`). The bytes held for one
    node are bounded as a link's queue is: past the bound the call raises
    `LinkSaturatedException`, whatever its form. A call that left when its link is lost is not
    held. The calls held for a holder that stops raise `ActorUnreachableException`, nothing of
-   them handled, and another holder may mark its references. *(tested by `modules/net.link/held_calls`)*
+   them handled, and another holder may mark its references.
+   *(tested by `modules/net.link/held_calls`)*
 
 ## 11.9 Actor references
 

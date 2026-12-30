@@ -23,6 +23,11 @@ What the next published build brings, gathered here until it is cut.
   `ActorUnreachableException`. A call that left when its link is lost still throws at once, and
   the frames do not change. Guide 141.4.
 
+  The messages of a sender to an actor of another node are now numbered by the actor's identity,
+  no longer by the reference they go by: two references to one actor, at two epochs or after a
+  `deliver`, share one sequence. The frames do not change, but a node of an earlier build numbers
+  them otherwise, and may see the calls of two such references come late.
+
   The VM has five natives more (`link_hold` to `link_fail`, `0x1D11`-`0x1D15`): a program that
   uses them does not load on an earlier VM.
 
