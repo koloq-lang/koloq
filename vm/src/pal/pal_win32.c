@@ -3040,6 +3040,26 @@ static int pal_win32_job_may_be_left(void) {
         && (limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_BREAKAWAY_OK) != 0;
 }
 
+/* CreateProcessW for a child: when this process's job may be left, out of it. A job around
+ * that one may still refuse (ERROR_ACCESS_DENIED): the child is then created in the jobs of
+ * this process, as when none may be left. `cmd` is given again as it was: CreateProcessW may
+ * write in it. */
+static BOOL pal_win32_create_child(const wchar_t* app, wchar_t* cmd, BOOL inherit, DWORD flags, wchar_t* env,
+                                   const wchar_t* cwd, STARTUPINFOW* si, PROCESS_INFORMATION* pi) {
+    if (pal_win32_job_may_be_left()) {
+        wchar_t* copy = _wcsdup(cmd);
+        BOOL ok = copy != NULL
+            && CreateProcessW(app, copy, NULL, NULL, inherit, flags | CREATE_BREAKAWAY_FROM_JOB, env, cwd, si, pi);
+        DWORD err = (copy != NULL) ? GetLastError() : ERROR_NOT_ENOUGH_MEMORY;
+        free(copy);
+        if (ok || err != ERROR_ACCESS_DENIED) {
+            SetLastError(err);
+            return ok;
+        }
+    }
+    return CreateProcessW(app, cmd, NULL, NULL, inherit, flags, env, cwd, si, pi);
+}
+
 /* pal_process_spawn, and pal_pty_spawn's with `hpc` not NULL: the pseudo-console the child
  * is attached to, which gives it its three standard streams (spec->stdio is then not read). */
 static pal_process_t* pal_win32_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3], void* hpc) {
@@ -3195,11 +3215,8 @@ static pal_process_t* pal_win32_process_spawn(const pal_spawn_spec_t* spec, int 
          * group would make it deaf to the Ctrl+C typed there (byte 3 written to it). */
         flags &= ~(DWORD)CREATE_NEW_PROCESS_GROUP;
     }
-    if (pal_win32_job_may_be_left()) {
-        flags |= CREATE_BREAKAWAY_FROM_JOB;
-    }
     const wchar_t* app = (wapp[0] != L'\0') ? wapp : NULL;   /* NULL: CreateProcessW searches */
-    if (!CreateProcessW(app, wcmd, NULL, NULL, list_n > 0, flags, wenv, wcwd, &si.StartupInfo, &pi)) {
+    if (!pal_win32_create_child(app, wcmd, list_n > 0, flags, wenv, wcwd, &si.StartupInfo, &pi)) {
         /* Not found by CreateProcessW's own search, which keeps its order (the system
          * directories before PATH) and adds `.exe` alone: the PATH with the extensions of
          * PATHEXT, as a shell looks (`npm` is `npm.cmd`). */
@@ -3225,7 +3242,7 @@ static pal_process_t* pal_win32_process_spawn(const pal_spawn_spec_t* spec, int 
             }
             app = wfound;
         }
-        if (!CreateProcessW(app, wcmd, NULL, NULL, list_n > 0, flags, wenv, wcwd, &si.StartupInfo, &pi)) {
+        if (!pal_win32_create_child(app, wcmd, list_n > 0, flags, wenv, wcwd, &si.StartupInfo, &pi)) {
             goto done;
         }
     }
