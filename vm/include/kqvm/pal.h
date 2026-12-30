@@ -626,6 +626,13 @@ long pal_pty_read(pal_pty_t* t, void* buf, size_t len);
  * waiting `timeout_ms` at most. */
 int pal_pty_ready(pal_pty_t* t, int64_t timeout_ms);
 
+/* Reads what the child wrote and nobody has read yet, waiting `timeout_ms` at most (one
+ * slice) for it, and keeps it: the next pal_pty_read gives it first, in order. For a wait on
+ * the child: a child whose output nobody reads goes on -- past the terminal's buffer it
+ * waits for room on every system, and macOS ends it only once its terminal was emptied.
+ * Nothing is kept once hung up. Never fails: what it cannot keep stays on the terminal. */
+void pal_pty_keep(pal_pty_t* t, int64_t timeout_ms);
+
 /* Writes all of `data` as the terminal's input, waiting for room. 1, or 0 when it could not
  * all be written: hung up, or the child ended without reading it (errno). */
 int pal_pty_write_all(pal_pty_t* t, const void* data, size_t len);

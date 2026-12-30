@@ -258,6 +258,15 @@ interrupts the program as the key would, on every system.
 has been read — or the terminal was closed. It is the same on every system; a process the
 program left running is cut off from the terminal then.
 
+**A wait reads, and keeps.** A program whose output nobody reads stops: past what the
+terminal holds it waits for room, on every system, and under macOS its very exit waits
+until its terminal is emptied. So `wait`, `wait_timeout` and `terminate` read the output
+while they wait and keep it: they always end, and the `PtyReader` gives what they kept
+first, in order, then the rest and the end, as if it had been read all along. Nothing is
+lost and nothing is thrown away; what is kept is held in memory until it is read, so a
+program that writes a great deal while it is waited for, and is never read, costs that
+much memory. `close()` drops what was kept with the rest.
+
 ### Who reads: an actor
 
 `read` waits for the program to write, without holding a thread of the VM: the other

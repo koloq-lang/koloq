@@ -3468,6 +3468,12 @@ struct pal_pty {
     int hung_up;      /* pal_pty_hangup was called */
     int busy;         /* calls under way on in_wr or out_fd */
     int ended;        /* the end of the output was read */
+    SRWLOCK take_lock;    /* every read of `out_fd`, and the four fields below: what a wait
+                           * kept (pal_pty_keep) goes out before what follows */
+    unsigned char* kept;  /* what pal_pty_keep read and no pal_pty_read has given yet */
+    size_t kept_off;      /* the first byte not given */
+    size_t kept_len;      /* the end of what was kept */
+    size_t kept_cap;
 };
 
 static DWORD WINAPI pal_win32_pty_close_thread(LPVOID hpc) {
@@ -3548,19 +3554,57 @@ static int pal_win32_pty_wait(pal_pty_t* t, int64_t ms) {
     return 0;
 }
 
+/* Caller holds t->take_lock. What a wait kept, given first: the count, 0 when none is kept. */
+static long pal_win32_pty_take_locked(pal_pty_t* t, void* buf, size_t len) {
+    size_t have = t->kept_len - t->kept_off;
+    if (have == 0) {
+        return 0;
+    }
+    size_t n = have < len ? have : len;
+    memcpy(buf, t->kept + t->kept_off, n);
+    t->kept_off += n;
+    if (t->kept_off == t->kept_len) {
+        t->kept_off = 0;
+        t->kept_len = 0;
+    }
+    return (long)n;
+}
+
+static int pal_win32_pty_has_kept(pal_pty_t* t) {
+    AcquireSRWLockShared(&t->take_lock);
+    int r = t->kept_len > t->kept_off;
+    ReleaseSRWLockShared(&t->take_lock);
+    return r;
+}
+
 long pal_pty_read(pal_pty_t* t, void* buf, size_t len) {
     if (len == 0 || !pal_win32_pty_enter(t)) {
         return 0;
     }
     long n = 0;
-    while (!t->ended && !pal_win32_pty_hung_up(t)) {
-        if (pal_win32_pty_wait(t, PAL_WIN32_PTY_SLICE_MS)) {
-            n = pal_fd_read(t->out_fd, buf, len);
-            if (n <= 0) {
-                n = 0;
-                t->ended = 1;
-            }
+    while (!pal_win32_pty_hung_up(t)) {
+        AcquireSRWLockExclusive(&t->take_lock);
+        n = pal_win32_pty_take_locked(t, buf, len);
+        ReleaseSRWLockExclusive(&t->take_lock);
+        if (n > 0 || t->ended) {
             break;
+        }
+        if (pal_win32_pty_wait(t, PAL_WIN32_PTY_SLICE_MS)) {
+            /* What is there may have gone to a wait meanwhile: then it was kept, and the
+             * next turn gives it. The pipe is read here only while it has bytes, or ended. */
+            AcquireSRWLockExclusive(&t->take_lock);
+            n = pal_win32_pty_take_locked(t, buf, len);
+            if (n == 0 && !t->ended && pal_fd_ready(t->out_fd, 0)) {
+                n = pal_fd_read(t->out_fd, buf, len);
+                if (n <= 0) {
+                    n = 0;
+                    t->ended = 1;
+                }
+            }
+            ReleaseSRWLockExclusive(&t->take_lock);
+            if (n > 0 || t->ended) {
+                break;
+            }
         }
     }
     pal_win32_pty_leave(t);
@@ -3574,7 +3618,7 @@ int pal_pty_ready(pal_pty_t* t, int64_t timeout_ms) {
     ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(timeout_ms < 0 ? 0 : timeout_ms);
     int ready;
     for (;;) {
-        if (t->ended || pal_win32_pty_hung_up(t)) {
+        if (t->ended || pal_win32_pty_hung_up(t) || pal_win32_pty_has_kept(t)) {
             ready = 1;
             break;
         }
@@ -3622,6 +3666,41 @@ int pal_pty_write_all(pal_pty_t* t, const void* data, size_t len) {
     return ok;
 }
 
+/* The most one pal_pty_keep reads: past it, it returns, and the wait looks at the child. */
+#define PAL_WIN32_PTY_KEEP_MAX (1024 * 1024)
+
+void pal_pty_keep(pal_pty_t* t, int64_t timeout_ms) {
+    int64_t ms = timeout_ms < 0 ? 0 : (timeout_ms > PAL_WIN32_PTY_SLICE_MS ? PAL_WIN32_PTY_SLICE_MS : timeout_ms);
+    if (!pal_win32_pty_enter(t)) {
+        Sleep((DWORD)ms);
+        return;
+    }
+    if (!t->ended && pal_fd_ready(t->out_fd, ms)) {
+        size_t got = 0;
+        AcquireSRWLockExclusive(&t->take_lock);
+        while (got < PAL_WIN32_PTY_KEEP_MAX && !t->ended && pal_fd_ready(t->out_fd, 0)) {
+            if (t->kept_cap - t->kept_len < 4096) {
+                size_t cap = t->kept_cap == 0 ? 65536 : t->kept_cap * 2;
+                unsigned char* grown = (unsigned char*)realloc(t->kept, cap);
+                if (grown == NULL) {
+                    break;   /* no memory to keep more: the child waits, as it would unread */
+                }
+                t->kept = grown;
+                t->kept_cap = cap;
+            }
+            long n = pal_fd_read(t->out_fd, t->kept + t->kept_len, t->kept_cap - t->kept_len);
+            if (n <= 0) {
+                t->ended = 1;   /* the end, given by a read after what was kept */
+                break;
+            }
+            t->kept_len += (size_t)n;
+            got += (size_t)n;
+        }
+        ReleaseSRWLockExclusive(&t->take_lock);
+    }
+    pal_win32_pty_leave(t);
+}
+
 int pal_pty_resize(pal_pty_t* t, int cols, int rows) {
     if (cols < 1 || rows < 1 || cols > 32767 || rows > 32767) {
         SetLastError(ERROR_INVALID_PARAMETER);
@@ -3664,6 +3743,7 @@ void pal_pty_free(pal_pty_t* t) {
         ReleaseSRWLockExclusive(&t->lock);
         pal_win32_pty_close_console(t);
         CloseHandle(t->child);
+        free(t->kept);
         free(t);
     }
 }
@@ -3684,6 +3764,7 @@ pal_process_t* pal_pty_spawn(const pal_spawn_spec_t* spec, int cols, int rows, p
         return NULL;
     }
     InitializeSRWLock(&t->lock);
+    InitializeSRWLock(&t->take_lock);
     t->out_fd = -1;
     HANDLE in_rd = NULL, in_wr = NULL, out_rd = NULL, out_wr = NULL;
     void* hpc = NULL;

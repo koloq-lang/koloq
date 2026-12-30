@@ -545,11 +545,47 @@ static int kqvm_native_proc_start_group(kqvm_cpu_t* cpu) {
  * externally controlled: a wait may last as long as the child
  * runs).
  */
+/* How long a wait on a child on a pseudo-terminal waits for its output before it looks at
+ * the child again. */
+#define KQVM_PROC_PTY_WAIT_SLICE_MS 10
+
+/* One step of a wait on `c`: 1 once it has ended (reaped, its status kept), else 0 after
+ * `ms` at most. A child on a pseudo-terminal has its output read meanwhile, and kept for
+ * its PtyReader (pal_pty_keep): unread, it would hold the child up -- past the terminal's
+ * buffer on every system, and at its exit under macOS, which ends a process only once
+ * its terminal was emptied. */
+static int kqvm_proc_wait_step(kqvm_proc_child_t* c, int64_t ms) {
+    int32_t code;
+    if (c->reaped) {
+        return 1;
+    }
+    int polled = pal_process_poll(c->proc, &code);
+    if (polled == 1) {
+        c->reaped = 1;
+        c->exit_code = code;
+        return 1;
+    }
+    if (polled < 0) {
+        c->reaped = 1;
+        c->exit_code = -1;
+        return 1;
+    }
+    if (c->pty != NULL) {
+        pal_pty_keep(c->pty, ms);
+    } else {
+        pal_sleep_ms((uint32_t)ms);
+    }
+    return 0;
+}
+
 static kqvm_val_t kqvm_proc_wait_work(kqvm_cpu_t* cpu, void* raw_ctx, int* out_faulted) {
     (void)cpu;
     kqvm_proc_child_t* c = (kqvm_proc_child_t*)raw_ctx;
     *out_faulted = 0;
-    if (!c->reaped) {
+    if (c->pty != NULL) {
+        while (!kqvm_proc_wait_step(c, KQVM_PROC_PTY_WAIT_SLICE_MS)) {
+        }
+    } else if (!c->reaped) {
         int32_t code;
         c->reaped = 1;
         c->exit_code = pal_process_wait(c->proc, &code) ? code : -1;
@@ -596,7 +632,13 @@ static kqvm_val_t kqvm_proc_try_wait_work(kqvm_cpu_t* cpu, void* raw_ctx, int* o
     uint64_t deadline = pal_time_monotonic_ns() + (uint64_t)timeout_ms * 1000000ULL;
     for (;;) {
         int32_t code;
-        if (pal_process_poll(c->proc, &code) == 1) {
+        if (c->pty != NULL) {
+            uint64_t now = pal_time_monotonic_ns();
+            int64_t left = now >= deadline ? 0 : (int64_t)((deadline - now) / 1000000ULL);
+            if (kqvm_proc_wait_step(c, left < KQVM_PROC_PTY_WAIT_SLICE_MS ? left : KQVM_PROC_PTY_WAIT_SLICE_MS)) {
+                return kqvm_val_bool(1);
+            }
+        } else if (pal_process_poll(c->proc, &code) == 1) {
             c->reaped = 1;
             c->exit_code = code;
             return kqvm_val_bool(1);
@@ -604,7 +646,9 @@ static kqvm_val_t kqvm_proc_try_wait_work(kqvm_cpu_t* cpu, void* raw_ctx, int* o
         if (pal_time_monotonic_ns() >= deadline) {
             return kqvm_val_bool(0);
         }
-        pal_sleep_ms(5);
+        if (c->pty == NULL) {
+            pal_sleep_ms(5);
+        }
     }
 }
 
@@ -668,7 +712,11 @@ static kqvm_val_t kqvm_proc_terminate_work(kqvm_cpu_t* cpu, void* raw_ctx, int* 
         if (pal_time_monotonic_ns() >= deadline) {
             break;
         }
-        pal_sleep_ms(5);
+        if (c->pty != NULL) {
+            pal_pty_keep(c->pty, 5);   /* unread, its output would hold the group up */
+        } else {
+            pal_sleep_ms(5);
+        }
     }
     (void)pal_process_kill(c->proc);   /* a group that ended meanwhile has nothing to kill */
     return kqvm_val_bool(1);
