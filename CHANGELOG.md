@@ -26,6 +26,13 @@ What the next published build brings, gathered here until it is cut.
   The VM has seven natives more (`proc_pty_start` to `proc_pty_available`, `0x1011`-`0x1017`):
   a program that uses them does not load on an earlier VM.
 
+- **Windows: `Child.kill()` leaves running what a Koloq child started**, as under macOS and
+  Linux: a server that a child program had started with `process` died with that child. A
+  process a Koloq program starts now has a job of its own, outside its parent's, as it has a
+  process group of its own under POSIX; the commands of a killed shell still end with it.
+  **An application already installed with `kqapp` must be installed again**: until then it
+  keeps its launcher, and the old behaviour for what it starts.
+
 ## 1.0.0-rc.3+b38
 
 The third release candidate, the one the Koloq Actor Mesh (KAM) builds on at its tier 0: a

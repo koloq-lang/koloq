@@ -558,10 +558,11 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
 int pal_process_wait(pal_process_t* p, int32_t* out_code);  /* blocks; 1/0 */
 int pal_process_poll(pal_process_t* p, int32_t* out_code);  /* 1 ended, 0 running, -1 error */
 
-/* Forcibly ends the child and what it started: SIGKILL to its process group on
- * POSIX (its own group, unless its stdin is a terminal), TerminateJobObject of
+/* Forcibly ends the child and what it started in its group: SIGKILL to its process
+ * group on POSIX (its own group, unless its stdin is a terminal), TerminateJobObject of
  * its own job on Windows (TerminateProcess of the child alone when it could not
- * join a job), so a command a shell started dies with it. 1/0. */
+ * join a job), so a command a shell started dies with it. A process a child VM started
+ * with pal_process_spawn has a group, or a job, of its own: it goes on. 1/0. */
 int pal_process_kill(pal_process_t* p);
 
 /* Sends `os_signum` (from pal_signal_os_number). Windows has no signals for

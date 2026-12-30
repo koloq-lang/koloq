@@ -3030,6 +3030,16 @@ int pal_pty_available(void) {
     return g_pal_pcon_create != NULL;
 }
 
+/* Whether this process is in a job that lets its children leave it when they are created
+ * with CREATE_BREAKAWAY_FROM_JOB: the one pal_win32_process_spawn makes, or the launcher's
+ * (koloq_launcher_win32.c). A job that does not allow it -- kqvm-confine's, a CI runner's --
+ * keeps them, and asking would fail the creation (ERROR_ACCESS_DENIED). */
+static int pal_win32_job_may_be_left(void) {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+    return QueryInformationJobObject(NULL, JobObjectExtendedLimitInformation, &limits, sizeof(limits), NULL)
+        && (limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_BREAKAWAY_OK) != 0;
+}
+
 /* pal_process_spawn, and pal_pty_spawn's with `hpc` not NULL: the pseudo-console the child
  * is attached to, which gives it its three standard streams (spec->stdio is then not read). */
 static pal_process_t* pal_win32_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3], void* hpc) {
@@ -3170,17 +3180,23 @@ static pal_process_t* pal_win32_process_spawn(const pal_spawn_spec_t* spec, int 
     }
     si.lpAttributeList = attrs;
     PROCESS_INFORMATION pi;
-    /* Suspended until it is in its own job, so that everything it starts is born in
-     * the job too: a kill ends the whole tree, as the POSIX process group does --
-     * otherwise `cmd /c "sleep 3 & echo late"` would leave its child running
-     * with the pipe held open. No KILL_ON_JOB_CLOSE: the VM's exit kills nothing,
-     * as on POSIX. Its own process group too, as on POSIX: a SIGINT reaches it alone, as a
-     * CTRL_BREAK_EVENT (pal_process_signal), and the console's Ctrl+C does not. */
+    /* Suspended until it is in its own job, so that what it starts is born in the job
+     * too: a kill ends it with the child, as the POSIX process group does -- otherwise
+     * `cmd /c "sleep 3 & echo late"` would leave its child running with the pipe held
+     * open. The job is the child's group: when this process is itself in a job of that
+     * kind (a VM started it), its child leaves that one, as a POSIX child leaves its
+     * parent's group for its own, and a kill of this process does not reach it. No
+     * KILL_ON_JOB_CLOSE: the VM's exit kills nothing, as on POSIX. Its own process group
+     * too, as on POSIX: a SIGINT reaches it alone, as a CTRL_BREAK_EVENT
+     * (pal_process_signal), and the console's Ctrl+C does not. */
     DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP;
     if (hpc != NULL) {
         /* On a pseudo-console the child is alone on its console already, and a new process
          * group would make it deaf to the Ctrl+C typed there (byte 3 written to it). */
         flags &= ~(DWORD)CREATE_NEW_PROCESS_GROUP;
+    }
+    if (pal_win32_job_may_be_left()) {
+        flags |= CREATE_BREAKAWAY_FROM_JOB;
     }
     const wchar_t* app = (wapp[0] != L'\0') ? wapp : NULL;   /* NULL: CreateProcessW searches */
     if (!CreateProcessW(app, wcmd, NULL, NULL, list_n > 0, flags, wenv, wcwd, &si.StartupInfo, &pi)) {
@@ -3214,6 +3230,14 @@ static pal_process_t* pal_win32_process_spawn(const pal_spawn_spec_t* spec, int 
         }
     }
     HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (job != NULL) {
+        /* What the child starts may leave the job by asking to (CREATE_BREAKAWAY_FROM_JOB),
+         * as a child VM does for its own children; a shell does not ask. */
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+        memset(&limits, 0, sizeof(limits));
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        (void)SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+    }
     if (job != NULL && !AssignProcessToJobObject(job, pi.hProcess)) {
         CloseHandle(job);   /* the VM's own job forbids it: the child alone, as before */
         job = NULL;
@@ -3342,7 +3366,7 @@ static int pal_win32_ask_stop(pal_process_t* p) {
     return 1;
 }
 
-/* The child and everything it started (its job), else the child alone, ended with
+/* The child and what it started in its job, else the child alone, ended with
  * PAL_WIN32_STOP_CODE; `sig` is the signal it stands for (9 or 15), which the status gives
  * (pal_process_end_signal) unless the child had already ended by itself. */
 static int pal_win32_process_terminate(pal_process_t* p, int sig) {
