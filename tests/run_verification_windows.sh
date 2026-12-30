@@ -152,6 +152,16 @@ run_sweep "compact: " "$KQSWEEP" --build-dir "$SWEEP_BUILD" --vm "$BUILD/kqvm_co
     -o "$WORK/compact.json"
 step_time "sweep compactstress"
 echo "                                 (expected: 0 change(s) on all four)"
+# A measure, not a check: how long each pty_unread case runs alone on the release VM once the
+# sweeps are over. In the sweeps a PASS says only that it ended within the limit (30 s in the
+# release sweep, the one that also builds every case; 120 s in the others).
+for kqx in "$SWEEP_BUILD"/*pty_unread*/*.kqx; do
+    [ -f "$kqx" ] || continue
+    t0=$(date +%s%3N)
+    timeout 120 "$BUILD/kqvm.exe" "$kqx" </dev/null >/dev/null 2>&1
+    rc=$?
+    echo "   pty_unread alone: $(basename "$kqx" .kqx) $(( $(date +%s%3N) - t0 )) ms (exit $rc)"
+done
 
 # The release-seams check (it builds in directories of its own) runs in the background from
 # here, and is reported in its place. Not beside the sweeps: a build on every core made the
