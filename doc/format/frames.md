@@ -91,9 +91,9 @@ sent, and raises `ActorDeadlockException` naming the cycle. In that name, an act
 identity shows by its class, or as an actor of another node; its process name never shows. A
 local `await` whose target is in a chain come from another node is refused the same way.
 
-**The sender.** A sender with an identity writes its URL and its epoch, and its messages to a
-proxy keep a sequence of their own. The senders without identity write none, and share their
-node's sequence to that proxy.
+**The sender.** A sender with an identity writes its URL and its epoch, and its messages to an
+actor's identity keep a sequence of their own, whatever reference and epoch they go by. The
+senders without identity write none, and share their node's sequence to that identity.
 
 **The chain's names and the deadline's origin.** After its arguments, a `MESSAGE` writes the name
 each key of its chain shows by -- its URL, or its class for an actor without identity -- and the
@@ -110,6 +110,16 @@ keeps its `MESSAGE`: when a `NOT-HERE` names a node and a link to it is open, it
 link and the `MESSAGE` is sent again, at most four times for one call; without such a link the call
 raises `ActorUnreachableException`. A node names the node it was told the actor moved to
 (`net.link.moved`), and sends the node empty when it was told nothing (guide chapter 141.3).
+
+**A call held.** A reference a runtime marked (`net.link.Holder`, guide chapter 141.4) keeps its
+`MESSAGE` where the call would raise `ActorUnreachableException` with nothing of it handled: no
+link is open to the node, or a `NOT-HERE` names no node this one is linked to -- a call without a
+reply too, whose `MESSAGE` the caller's node keeps while any reference is marked, until the peer
+acknowledged its frame, the `NOT-HERE` that answers it being read before that `ACK`: one sent
+through a reference nobody marked joins the calls held for its identity when there are some. No frame says it: the `MESSAGE` stays on
+the caller's node. `net.link.deliver` writes it again as it was -- its call id, its sequence, its
+caller, its chain -- but for its target epoch, the one given, and its delay, less by the time it
+was held (1 ms at least for a call that had one), then sends it as a new frame of the link given.
 
 **A frozen value without room.** The node that reads a `MESSAGE` freezes its frozen values again
 (image.md), within its frozen region and the share of it that the values come from other nodes may
