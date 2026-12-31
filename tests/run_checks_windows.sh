@@ -13,7 +13,8 @@
 # One part of an N3 split over several machines (tests/n3_ci.sh, the CI), as run_checks.sh:
 # stage names run those stages of the native suite alone; --gate-only runs no stage of it;
 # KQ_GATE_STEPS=none runs no gate. The Windows gate is not split: a part runs all of it or
-# none. The checks of form (version, devenv, licenses, marks, sweep lines, stdlib modules) run with the gate.
+# none. The checks of form (version, devenv, licenses, marks, sweep lines, stdlib modules) run with
+# the gate.
 #
 # It ends with one line per verdict; the full outputs are above it. The exit status
 # is 0 when both passed, 1 for a failure of the native suite, 2 of the gate, 3 of both.
@@ -71,7 +72,7 @@ if [ "$GATE_HERE" -eq 1 ]; then
     bash tests/marks/check_marks.sh || MARKS_OK=0
     # How the gate reads a sweep's output: tests/gate/check_sweep_lines.sh, as run_checks.sh.
     bash tests/gate/check_sweep_lines.sh || SWEEPLINES_OK=0
-    # The order of the standard library's modules: tests/build/check_stdlib_modules.sh, as run_checks.sh.
+    # The order of the standard library's modules (tests/build), as run_checks.sh.
     bash tests/build/check_stdlib_modules.sh || STDMODULES_OK=0
 fi
 

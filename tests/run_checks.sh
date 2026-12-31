@@ -197,8 +197,7 @@ STDMODULES_OK=1
 # The checks of form -- the version constants, the development environment's script, every
 # file licensed, no new mark of history, the release script on a stand-in origin and gh, how the
 # gate reads a sweep's output, the order of the standard library's modules -- at N2 and N3 (and
-# D): a commit cannot push past them,
-# and N0 and N1 test what the code does.
+# D): a commit cannot push past them, and N0 and N1 test what the code does.
 # A part of a split N3 makes them when its KQ_GATE_STEPS names `form`.
 FORM_HERE=1
 if [ -n "${KQ_GATE_STEPS:-}" ]; then
