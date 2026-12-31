@@ -129,6 +129,10 @@ void kqvm_link_set_queue_limit(size_t bytes) {
     g_queue_limit = bytes;
 }
 
+size_t kqvm_link_queue_limit(void) {
+    return g_queue_limit;
+}
+
 void kqvm_link_set_heartbeat(uint32_t heartbeat_ms, uint32_t silent_ms) {
     g_heartbeat_ms = heartbeat_ms;
     g_silent_ms = silent_ms;
@@ -1389,6 +1393,15 @@ int kqvm_link_queued(uint64_t link, size_t* bytes, size_t* frames) {
     if (frames != NULL) *frames = l->out_frames;
     pal_mutex_unlock(l->mutex);
     return 1;
+}
+
+uint64_t kqvm_link_acked(uint64_t link) {
+    kqvm_link_t* l = link_at(link);
+    if (l == NULL) return 0;
+    pal_mutex_lock(l->mutex);
+    uint64_t acked = l->out_acked;
+    pal_mutex_unlock(l->mutex);
+    return acked;
 }
 
 void kqvm_link_close(uint64_t link) {
