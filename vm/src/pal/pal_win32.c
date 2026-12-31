@@ -3062,6 +3062,8 @@ static BOOL pal_win32_create_child(const wchar_t* app, wchar_t* cmd, BOOL inheri
     return CreateProcessW(app, cmd, NULL, NULL, inherit, flags, env, cwd, si, pi);
 }
 
+static ULONGLONG pal_win32_start_time(DWORD pid);
+
 /* pal_process_spawn, and pal_pty_spawn's with `hpc` not NULL: the pseudo-console the child
  * is attached to, which gives it its three standard streams (spec->stdio is then not read). */
 static pal_process_t* pal_win32_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3], void* hpc) {
