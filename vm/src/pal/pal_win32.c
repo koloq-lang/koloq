@@ -3435,11 +3435,8 @@ static ULONGLONG pal_win32_start_time(DWORD pid) {
  * so TerminateJobObject does not reach its commands. They are found by their parents (a
  * process that started after its parent; a parent's pid may be reused) from the child, and
  * ended, but for a process that leads a group of its own and what it started. `root_start` is
- * the child's start time, taken while it ran. */
+ * the child's start time, taken while it ran (0 when unknown). */
 static void pal_win32_sweep_left(DWORD root, ULONGLONG root_start) {
-    if (root_start == 0) {
-        return;
-    }
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) {
         return;
@@ -3471,7 +3468,8 @@ static void pal_win32_sweep_left(DWORD root, ULONGLONG root_start) {
                 continue;
             }
             ULONGLONG st = pal_win32_start_time(pe.th32ProcessID);
-            if (st == 0 || st < starts[parent]) {
+            /* a start time that cannot be read is no reason to leave a descendant running */
+            if (st != 0 && starts[parent] != 0 && st < starts[parent]) {
                 continue;
             }
             pids[n] = pe.th32ProcessID;
@@ -3499,11 +3497,12 @@ static void pal_win32_sweep_left(DWORD root, ULONGLONG root_start) {
  * (pal_process_end_signal) unless the child had already ended by itself. */
 static int pal_win32_process_terminate(pal_process_t* p, int sig) {
     int running = WaitForSingleObject(p->h, 0) == WAIT_TIMEOUT;
-    if (p->start != 0) {
-        pal_win32_sweep_left(p->pid, p->start);
-    }
+    pal_win32_sweep_left(p->pid, p->start);
     int ok = (p->job != NULL && TerminateJobObject(p->job, PAL_WIN32_STOP_CODE))
         || TerminateProcess(p->h, PAL_WIN32_STOP_CODE) != 0;
+    /* what the ended processes were starting meanwhile: found by the pids of their parents,
+     * which are no longer running */
+    pal_win32_sweep_left(p->pid, p->start);
     if (ok && running) {
         p->end_sig = sig;   /* a SIGKILL after a SIGTERM the child did not end by is what ended it */
     }
