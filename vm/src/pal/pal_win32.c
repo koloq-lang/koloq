@@ -3426,6 +3426,8 @@ static ULONGLONG pal_win32_start_time(DWORD pid) {
     return t;
 }
 
+/* The most processes the sweep follows (the child included): past it, the rest of the
+ * descendants is not found and not ended. */
 #define PAL_WIN32_SWEEP_MAX 1024
 
 /* What the child started and that left its job: a shell of MSYS/Cygwin asks to leave the job
