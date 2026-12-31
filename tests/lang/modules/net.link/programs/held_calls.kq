@@ -1,0 +1,541 @@
+/*
+Three nodes of one machine, and calls held instead of refused: node-a marks its references
+(net.link.Holder.hold) and is told when a call through one finds no actor.
+
+The link to node-b closed, the calls to its journal are held -- one without a reply, one that
+waits, one without a reply -- and the holder is told once; `deliver` sends them to node-c, where
+the journal is bound at a later epoch, in the order they were made, and the same reference goes
+there from then on. On node-c a second journal is said moved to a node node-a has no link to: its
+calls, answered NOT-HERE, are held too; `fail` fails them as unreachable, then as a stale
+reference. An `await` held that reaches its time limit takes its message back: `deliver` does not
+send it. A holder that stops leaves nobody to say where its calls go: they fail as unreachable, and
+another holder may mark the reference. Past the bound of a link's queue, a call held throws
+LinkSaturatedException, whatever its form, and nothing of it is kept; so does the await of a call
+that left and is answered NOT-HERE past the bound. While an identity is held, a call to it through another
+reference, marked or not, is held behind the others, and leaves with them; one without a reply
+through a reference nobody marked, that left before the hold began and is answered NOT-HERE
+after, joins it at its place. A `deliver` that finds
+the link's queue full -- node-c stopped, reading nothing -- sends what fits, keeps the rest held,
+and a later `deliver` sends it behind them, in order; under Windows, which has no SIGSTOP, that
+step only says so (held_calls.windows.ref).
+*/
+
+program held_calls
+
+import io
+import os
+import os.signal
+import fs
+import fs.temp
+import sys
+import time
+import process
+import net
+import net.socket
+import net.link
+
+const JOURNAL : string = "cnx://test/shop/journal/1"
+const LEDGER : string = "cnx://test/shop/ledger/1"
+const ARCHIVE : string = "cnx://test/shop/archive/1"
+const TILL : string = "cnx://test/shop/till/1"
+
+actor interface JournalApi {
+    fn note(line : string)
+    fn add(line : string) -> int64
+    fn weigh(load : array<uint8>)
+    fn weigh_as(line : string, load : array<uint8>)
+    fn weigh_back(load : array<uint8>) -> int64
+    fn lines() -> string
+    fn who() -> string
+}
+
+actor interface PlaceApi {
+    fn leave(node : string) -> string
+    fn archive_left(node : string) -> string
+    fn till_left(node : string) -> string
+    fn till_back(epoch : uint64) -> string
+    fn back(epoch : uint64) -> string
+}
+
+// What it was told, in the order it was told, and on which node.
+actor class Journal extends Actor implements JournalApi {
+    var said : string = ""
+    var count : int64 = 0
+    var name : string = ""
+
+    fn init(name : string) {
+        self.name = name
+    }
+
+    fn note(line : string) var {
+        _ = self.add(line)
+    }
+
+    fn add(line : string) var -> int64 {
+        self.said = self.said == "" ? line : self.said + " " + line
+        self.count = self.count + 1
+        return self.count
+    }
+
+    fn weigh(load : array<uint8>) var {
+        self.count = self.count + 1
+    }
+
+    fn weigh_as(line : string, load : array<uint8>) var {
+        _ = self.add(line)
+    }
+
+    fn weigh_back(load : array<uint8>) var -> int64 {
+        self.count = self.count + 1
+        return self.count
+    }
+
+    fn lines() -> string {
+        return self.said
+    }
+
+    fn who() -> string {
+        return self.name
+    }
+}
+
+// Says where its node's ledger is: gone to another node, or back here at a later epoch.
+actor class Place extends Actor implements PlaceApi {
+    var ledger : Journal
+    var till : Journal
+
+    fn init(ledger : Journal, till : Journal) {
+        self.ledger = ledger
+        self.till = till
+    }
+
+    fn leave(node : string) -> string {
+        net.link.moved(LEDGER, node)
+        return "the ledger left for {node}"
+    }
+
+    fn archive_left(node : string) -> string {
+        net.link.moved(ARCHIVE, node)
+        return "the archive left for {node}"
+    }
+
+    fn till_left(node : string) -> string {
+        net.link.moved(TILL, node)
+        return "the till left for {node}"
+    }
+
+    fn till_back(epoch : uint64) -> string {
+        net.link.bind(self.till, TILL, epoch, 1)
+        return "the till is back at epoch {epoch}"
+    }
+
+    fn back(epoch : uint64) -> string {
+        net.link.bind(self.ledger, LEDGER, epoch, 1)
+        return "the ledger is back at epoch {epoch}"
+    }
+}
+
+// The runtime of node-a: what its holder told it, kept until it is asked.
+actor class Mesh extends Actor {
+    var told : array<string> = []
+
+    fn listen(h : net.link.Holder) var {
+        subscribe h.held
+    }
+
+    fn on_held(url : string, epoch : uint64, node : string) handles net.link.Holder.held var {
+        self.told.push("{url} at epoch {epoch}, on {node}")
+    }
+
+    fn count() -> int64 {
+        return cast<int64>(self.told.len())
+    }
+
+    fn last() -> string {
+        return self.told.len() == 0 ? "" : self.told[self.told.len() - 1]
+    }
+}
+
+// A holder that stops when it is told to.
+actor class Quitter extends net.link.Holder {
+    fn quit() {
+        self.stop()
+    }
+}
+
+// What a link's `lost` said, kept until it is asked.
+actor class Watcher extends Actor {
+    var said : string = ""
+
+    fn watch(l : net.link.Link) var {
+        subscribe l.lost
+    }
+
+    fn on_lost(reason : string) handles net.link.Link.lost var {
+        self.said = reason
+    }
+
+    fn said_so_far() -> string {
+        return self.said
+    }
+}
+
+fn local_socket() -> net.socket.Socket {
+    return net.socket.Socket.create(net.socket.AddressFamily.LOCAL, net.socket.SocketType.STREAM)
+}
+
+fn start(args : array<string, 0>, node : string, path : string) -> process.Child {
+    var cmd : process.Command = process.Command.create(os.get_env_or("KOLOQ_CHECK_VM", "kqvm"))
+    _ = cmd.arg("--host")
+    _ = cmd.arg("--node")
+    _ = cmd.arg(node)
+    _ = cmd.arg(args[0])
+    _ = cmd.arg("peer")
+    _ = cmd.arg(path)
+    _ = cmd.arg(node)
+    return cmd.start()
+}
+
+// A peer started, and its link once it said it is ready.
+fn link_to(server : net.socket.Socket, node : string) -> net.link.Link {
+    var control : net.socket.Socket = server.accept()
+    var data : net.socket.Socket = server.accept()
+    val l : net.link.Link = net.link.adopt_local(node, control.raw(), data.raw())
+    var ready : net.socket.Socket = server.accept()   // the peer bound its actors
+    ready.close()
+    return l
+}
+
+// Waits until the holder told the mesh `n` times; what it said last.
+fn told(mesh : Mesh, n : int64) -> string {
+    var seen : int64 = await mesh.count()
+    while seen < n {
+        time.sleep(time.Duration.from_millis(10))
+        seen = await mesh.count()
+    }
+    var last : string = await mesh.last()
+    return "told {seen} time(s), last: {last}"
+}
+
+fn main() -> int32 {
+    var args : array<string, 0> = os.args()
+    if args.len() > 3 and args[1] == "peer" {
+        return peer(args[2], args[3])
+    }
+    var path : string = fs.temp.temp_dir() + "/kq_held_{sys.process_id()}.sock"
+    if fs.exists(path) {
+        fs.remove(path)
+    }
+    var server : net.socket.Socket = local_socket()
+    server.bind_path(path)
+    server.listen(4)
+    var b : process.Child = start(args, "node-b", path)
+    val to_b : net.link.Link = link_to(server, "node-b")
+    var c : process.Child = start(args, "node-c", path)
+    val to_c : net.link.Link = link_to(server, "node-c")
+
+    val holder : net.link.Holder = spawn<net.link.Holder>()
+    val mesh : Mesh = spawn<Mesh>()
+    await mesh.listen(holder)
+
+    delivered(holder, mesh, to_b, to_c)
+    io.println("node-b ended: {b.wait().code()}")
+    failed(holder, mesh, to_c)
+    taken_back(mesh, to_c)
+    orphaned(holder, mesh, to_c)
+    bounded(mesh, to_c)
+    joined(holder, mesh, to_c)
+    quiet_joined(holder, mesh, to_c)
+    interrupted(mesh, to_c, c)
+
+    await to_c.close()
+    io.println("node-c ended: {c.wait().code()}")
+    server.close()
+    fs.remove(path)
+    return 0
+}
+
+// The link to node-b closed: three calls held, then delivered to node-c in the order they were made.
+fn delivered(holder : net.link.Holder, mesh : Mesh, to_b : net.link.Link, to_c : net.link.Link) {
+    val journal : JournalApi = net.link.remote<JournalApi>(to_b, JOURNAL, 1)
+    await holder.hold(journal)
+    var n : int64 = await journal.add("first")
+    var who : string = await journal.who()
+    io.println("node-a: the journal of {who} holds {n} line(s)")
+
+    await to_b.close()
+    var open : bool = await to_b.is_open()
+    while open {
+        time.sleep(time.Duration.from_millis(10))
+        open = await to_b.is_open()
+    }
+    journal.note("one")
+    var two : future<int64> = async journal.add("two")
+    journal.note("three")
+    io.println("node-a: the link closed, three calls made; " + told(mesh, 1))
+
+    var left : int64 = net.link.deliver(JOURNAL, to_c, 2)
+    io.println("node-a: delivered to node-c, {left} still held")
+    n = await two
+    io.println("node-a: the call that waited answers {n}")
+    who = await journal.who()
+    var lines : string = await journal.lines()
+    io.println("node-a: the same reference reaches {who}, which was told: {lines}")
+    left = net.link.deliver(JOURNAL, to_c, 2)
+    n = await mesh.count()
+    io.println("node-a: nothing more is held: {left}, told {n} time(s)")
+
+    try {
+        _ = net.link.deliver(JOURNAL, to_b, 1)
+        io.println("node-a: delivered by a closed link")
+    } catch (e : net.link.LinkException) {
+        io.println("node-a: {e.message}")
+    }
+}
+
+// node-c's ledger said gone to a node without a link: its calls are held, then failed.
+fn failed(holder : net.link.Holder, mesh : Mesh, to_c : net.link.Link) {
+    val ledger : JournalApi = net.link.remote<JournalApi>(to_c, LEDGER, 1)
+    await holder.hold(ledger)
+    val place : PlaceApi = net.link.remote<PlaceApi>(to_c, "cnx://test/shop/place/c", 1)
+    var n : int64 = await ledger.add("first")
+    var said : string = await place.leave("node-z")
+    io.println("node-c: {said}")
+
+    ledger.note("lost")
+    io.println("node-a: not here, and nowhere this node is linked to; " + told(mesh, 2))
+    var waits : future<int64> = async ledger.add("lost too")   // held as it is made, behind the first
+    var count : int64 = net.link.fail(LEDGER, net.link.HeldFailure.UNREACHABLE)
+    try {
+        n = await waits
+        io.println("node-a: a failed call answered {n}")
+    } catch (e : ActorUnreachableException) {
+        io.println("node-a: {count} calls failed as unreachable: ActorUnreachableException, {e.message}")
+    }
+
+    waits = async ledger.add("lost again")
+    io.println("node-a: held again; " + told(mesh, 3))
+    count = net.link.fail(LEDGER, net.link.HeldFailure.STALE)
+    try {
+        n = await waits
+        io.println("node-a: a failed call answered {n}")
+    } catch (e : StaleReferenceException) {
+        io.println("node-a: {count} call failed as stale: StaleReferenceException, {e.message}")
+    }
+    count = net.link.fail(LEDGER, net.link.HeldFailure.STALE)
+    io.println("node-a: nothing left to fail: {count}")
+}
+
+// An await held that reaches its limit takes its message back: the calls around it are delivered.
+fn taken_back(mesh : Mesh, to_c : net.link.Link) {
+    val ledger : JournalApi = net.link.remote<JournalApi>(to_c, LEDGER, 1)
+    val place : PlaceApi = net.link.remote<PlaceApi>(to_c, "cnx://test/shop/place/c", 1)
+    ledger.note("before")
+    io.println("node-a: held once more; " + told(mesh, 4))
+    try {
+        _ = await ledger.add("timed out") within 300
+        io.println("node-a: a held call answered")
+    } catch (e : ActorTimeoutException) {
+        io.println("node-a: the await held ends at its limit: ActorTimeoutException")
+    }
+    ledger.note("after")
+    var said : string = await place.back(3)
+    io.println("node-c: {said}")
+    var left : int64 = net.link.deliver(LEDGER, to_c, 3)
+    var lines : string = await ledger.lines()
+    io.println("node-a: delivered, {left} still held; the ledger was told: {lines}")
+}
+
+// The holder of a call held stops: the call fails, and another holder takes the reference.
+fn orphaned(holder : net.link.Holder, mesh : Mesh, to_c : net.link.Link) {
+    val archive : JournalApi = net.link.remote<JournalApi>(to_c, ARCHIVE, 1)
+    val place : PlaceApi = net.link.remote<PlaceApi>(to_c, "cnx://test/shop/place/c", 1)
+    val quitter : Quitter = spawn<Quitter>()
+    await mesh.listen(quitter)
+    await quitter.hold(archive)
+    var said : string = await place.archive_left("node-z")
+    io.println("node-c: {said}")
+    var waits : future<int64> = async archive.add("kept")
+    io.println("node-a: held for a holder of its own; " + told(mesh, 5))
+    quitter.quit()
+    try {
+        var n : int64 = await waits
+        io.println("node-a: a call whose holder stopped answered {n}")
+    } catch (e : ActorUnreachableException) {
+        io.println("node-a: its holder stopped: ActorUnreachableException, {e.message}")
+    }
+    await holder.hold(archive)
+    waits = async archive.add("kept again")
+    io.println("node-a: held for another holder; " + told(mesh, 6))
+    var count : int64 = net.link.fail(ARCHIVE, net.link.HeldFailure.STALE)
+    try {
+        var n : int64 = await waits
+        io.println("node-a: a failed call answered {n}")
+    } catch (e : StaleReferenceException) {
+        io.println("node-a: {count} call failed as stale")
+    }
+}
+
+// Past the bound of a link's queue, a call held throws, and nothing of it is kept.
+fn bounded(mesh : Mesh, to_c : net.link.Link) {
+    val ledger : JournalApi = net.link.remote<JournalApi>(to_c, LEDGER, 3)
+    val place : PlaceApi = net.link.remote<PlaceApi>(to_c, "cnx://test/shop/place/c", 1)
+    _ = await place.leave("node-z")
+    // bytes that do not pack: a message of them is as long as they are
+    var load : array<uint8> = []
+    var x : int64 = 42
+    for var i in 0..1000000 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        load.push(cast<uint8>((x / 65536) % 256))
+    }
+    var kept : int64 = 0
+    try {
+        while kept < 64 {
+            ledger.weigh(clone load)
+            if kept == 0 {
+                _ = told(mesh, 7)   // answered NOT-HERE and held: the next ones are held as they are made
+            }
+            kept = kept + 1
+        }
+        io.println("node-a: {kept} calls of 1 MB held without a bound")
+    } catch (e : LinkSaturatedException) {
+        io.println("node-a: {kept} calls of 1 MB held, the next one: LinkSaturatedException, {e.message}")
+    }
+    try {
+        _ = await ledger.weigh_back(clone load)
+        io.println("node-a: an await past the bound answered")
+    } catch (e : LinkSaturatedException) {
+        io.println("node-a: an await past the bound too: LinkSaturatedException")
+    }
+    // another identity of the same node, nothing held for it yet: its call leaves, and is answered NOT-HERE
+    val archive : JournalApi = net.link.remote<JournalApi>(to_c, ARCHIVE, 1)
+    try {
+        _ = await archive.weigh_back(clone load)
+        io.println("node-a: a call answered NOT-HERE past the bound answered")
+    } catch (e : LinkSaturatedException) {
+        io.println("node-a: answered NOT-HERE past the bound: LinkSaturatedException, {e.message}")
+    }
+    kept = net.link.fail(LEDGER, net.link.HeldFailure.UNREACHABLE)
+    io.println("node-a: {kept} calls without a reply dropped")
+}
+
+// The till held through a reference marked: a call through another one, at another epoch, is held behind,
+// even where the till is.
+fn joined(holder : net.link.Holder, mesh : Mesh, to_c : net.link.Link) {
+    val marked : JournalApi = net.link.remote<JournalApi>(to_c, TILL, 1)
+    val place : PlaceApi = net.link.remote<PlaceApi>(to_c, "cnx://test/shop/place/c", 1)
+    await holder.hold(marked)
+    var said : string = await place.till_left("node-z")
+    io.println("node-c: {said}")
+    marked.note("one")
+    io.println("node-a: the till held; " + told(mesh, 8))
+    said = await place.till_back(2)
+    io.println("node-c: {said}")
+    // marked by nobody, to the till where it is now: its calls would get there first, and the
+    // ones held after them, later in their sender's sequence, would be refused as late
+    val other : JournalApi = net.link.remote<JournalApi>(to_c, TILL, 2)
+    other.note("two")
+    var three : future<int64> = async other.add("three")
+    marked.note("four")
+    var left : int64 = net.link.deliver(TILL, to_c, 2)
+    var n : int64 = await three
+    var lines : string = await other.lines()
+    var count : int64 = await mesh.count()
+    io.println("node-a: delivered, {left} still held; the call through the other reference answers {n}, the till was told: {lines}; told {count} time(s)")
+}
+
+// Two calls without a reply leave before the till is held: through a marked reference, then through
+// one nobody marked. The first one's NOT-HERE begins the hold; the second's joins it, behind.
+fn quiet_joined(holder : net.link.Holder, mesh : Mesh, to_c : net.link.Link) {
+    val place : PlaceApi = net.link.remote<PlaceApi>(to_c, "cnx://test/shop/place/c", 1)
+    val marked : JournalApi = net.link.remote<JournalApi>(to_c, TILL, 6)
+    val other : JournalApi = net.link.remote<JournalApi>(to_c, TILL, 5)   // marked by nobody
+    await holder.hold(marked)
+    var said : string = await place.till_left("node-z")
+    io.println("node-c: {said}")
+    marked.note("five")
+    other.note("six")
+    io.println("node-a: the till held again; " + told(mesh, 9))
+    said = await place.till_back(3)
+    io.println("node-c: {said}")
+    var left : int64 = net.link.deliver(TILL, to_c, 3)
+    var lines : string = await other.lines()
+    io.println("node-a: delivered, {left} still held; the till was told: {lines}")
+}
+
+// node-c stopped, its queue part full: `deliver` sends what fits, and the rest once node-c reads again.
+fn interrupted(mesh : Mesh, to_c : net.link.Link, c : process.Child) {
+    if os.platform() == "windows" {
+        io.println("node-a: a deliver cut short by a full queue: not checked under Windows, which has no SIGSTOP")
+        return
+    }
+    val ledger : JournalApi = net.link.remote<JournalApi>(to_c, LEDGER, 3)
+    val journal : JournalApi = net.link.remote<JournalApi>(to_c, JOURNAL, 2)
+    val place : PlaceApi = net.link.remote<PlaceApi>(to_c, "cnx://test/shop/place/c", 1)
+    var load : array<uint8> = []
+    var x : int64 = 7
+    for var i in 0..1000000 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        load.push(cast<uint8>((x / 65536) % 256))
+    }
+    for var i in 0..7 {
+        ledger.weigh_as("w{i}", clone load)
+        if i == 0 {
+            _ = told(mesh, 10)
+        }
+    }
+    var said : string = await place.back(4)
+    io.println("node-c: {said}")
+    c.signal(os.signal.Signal.SIGSTOP)
+    journal.weigh(clone load)   // 2 MB in the link's queue, which node-c does not read
+    journal.weigh(clone load)
+    var left : int64 = net.link.deliver(LEDGER, to_c, 4)
+    io.println("node-a: node-c stopped, delivered what fits: {left} still held")
+    c.signal(os.signal.Signal.SIGCONT)
+    while left > 0 {
+        time.sleep(time.Duration.from_millis(10))
+        left = net.link.deliver(LEDGER, to_c, 4)
+    }
+    var n : int64 = await ledger.add("last")
+    var lines : string = await ledger.lines()
+    io.println("node-a: node-c reads again, all delivered; the ledger counts {n}, in this order: {lines}")
+}
+
+// node-b or node-c: its journal bound (and node-c's ledger), linked to node-a; 0 when node-a closes the link.
+fn peer(path : string, me : string) -> int32 {
+    var control : net.socket.Socket = local_socket()
+    control.connect_path(path)
+    var data : net.socket.Socket = local_socket()
+    data.connect_path(path)
+    try {
+        val l : net.link.Link = net.link.adopt_local("node-a", control.raw(), data.raw())
+        val w : Watcher = spawn<Watcher>()
+        await w.watch(l)
+        val journal : Journal = spawn<Journal>(me)
+        // one incarnation, begun at epoch 1: bound at 1 on node-b, at 2 on node-c
+        val epoch : uint64 = me == "node-b" ? cast<uint64>(1) : cast<uint64>(2)
+        net.link.bind(journal, JOURNAL, epoch, 1)
+        if me == "node-c" {
+            val ledger : Journal = spawn<Journal>(me)
+            net.link.bind(ledger, LEDGER, 1, 1)
+            val archive : Journal = spawn<Journal>(me)
+            net.link.bind(archive, ARCHIVE, 1, 1)
+            val till : Journal = spawn<Journal>(me)
+            net.link.bind(till, TILL, 1, 1)
+            val place : Place = spawn<Place>(ledger, till)
+            net.link.bind(place, "cnx://test/shop/place/c", 1, 1)
+        }
+        var ready : net.socket.Socket = local_socket()
+        ready.connect_path(path)
+        ready.close()
+        var lost : string = await w.said_so_far()
+        while lost == "" {
+            time.sleep(time.Duration.from_millis(10))
+            lost = await w.said_so_far()
+        }
+        return lost == "closed by the peer" ? 0 : 3
+    } catch (e : net.link.LinkException) {
+        io.println("{e.message}")
+        return 4
+    }
+}
