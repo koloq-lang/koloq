@@ -63,11 +63,11 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/nxverify.XXXXXX")"
 # beside the repository, not under the temporary directory (toolchain/kqtc/check/run.kq).
 SWEEP_BUILD="$(mktemp -d "$(dirname "$REPO")/.nb.XXXXXX")"
 # KOLOQ_SWEEP_RESULTS=<absolute dir>: keep each sweep's koloq-sweep results there (rel.json,
-# gc.json, asan.json, compact.json): the raw results a signing
-# dossier attaches beside the counts of the run.
+# gc.json, asan.json, compact.json) and its whole output (sweep-*.out): the raw results a
+# signing dossier attaches beside the counts of the run.
 keep_sweeps() {
     [ -n "${KOLOQ_SWEEP_RESULTS:-}" ] || return 0
-    mkdir -p "$KOLOQ_SWEEP_RESULTS" && cp "$WORK"/*.json "$KOLOQ_SWEEP_RESULTS"/ 2>/dev/null || true
+    mkdir -p "$KOLOQ_SWEEP_RESULTS" && cp "$WORK"/*.json "$WORK"/sweep-*.out "$KOLOQ_SWEEP_RESULTS"/ 2>/dev/null || true
 }
 trap 'keep_sweeps; rm -rf "$WORK" "$SWEEP_BUILD"' EXIT
 
@@ -110,28 +110,33 @@ fi
 echo "C tests ok=$(( ${total:-0} - failed )) ko=$failed            (expected: ok=41 ko=0 -- the 39 of make test CMake builds + the trampoline test + kqvm-confine's)"
 step_time "C tests"
 
-# The release-seams check (it builds in directories of its own) runs in the background
-# while the sweeps run here, and is reported in its place.
 GATE_START=$SECONDS
-bash vm/tools/check_release_seams_windows.sh > "$WORK/seams.out" 2>&1 &
-SEAMS_PID=$!
-
 echo "=== 2. sweeps x4 (release / gcstress / asan / compactstress) ==="
 KQSWEEP="$KOLOQ_STD_BIN/koloq-sweep"
 if [ ! -x "$KQSWEEP.exe" ]; then
     echo "   FAILED: no koloq-sweep in KOLOQ_STD_BIN ($KQSWEEP): build/build.sh all"
 fi
-# Each sweep gives a line against its baseline. None at all is a sweep that stopped: it
-# compared nothing, which must not read as "no failure reported" (a silent pass).
+# Each sweep gives its counts and a line against its baseline (tests/lib/sweep.sh): one
+# missing is a sweep that stopped or an output the gate could not read -- it compared nothing,
+# which must not read as "no failure reported" (a silent pass). The whole output is kept in
+# $WORK/sweep-<name>.out, read as bytes.
+source "$HERE/lib/sweep.sh"
+# The reading itself, checked on this machine's sed, tr and grep before it reads the sweeps:
+# BSD sed (macOS) read an expression of GNU sed as nothing, and every sweep "gave no result".
+bash "$HERE/gate/check_sweep_lines.sh"
 run_sweep() {
     local label="$1"
     shift
-    local lines
-    lines="$("$@" 2>&1 | grep -E "^Total: |vs baseline|^  [^ ]+: [A-Z_a-z]+ -> " | cut -c1-240)"
-    if [ -z "$lines" ]; then
-        echo "$label FAILED: the sweep gave no result (koloq-sweep stopped)"
-    else
-        echo "$lines" | sed "s/^/$label /"
+    local raw="$WORK/sweep-$(echo "$label" | tr -dc 'a-z').out"
+    "$@" > "$raw" 2>&1
+    local shown
+    shown="$(kq_sweep_lines "$label" "$raw")"
+    echo "$shown"
+    # A sweep the gate could not read whole: its output kept where the CI takes the artifact of a
+    # failed part from (run_checks-*.log under TMPDIR).
+    if grep -a -q -E "FAILED|note: " <<<"$shown"; then
+        local kept="${TMPDIR:-/tmp}/run_checks-$(basename "$raw" .out)-$(date +%Y%m%d-%H%M%S).log"
+        cp "$raw" "$kept" && echo "$label   whole output kept: $kept"
     fi
 }
 run_sweep "release: " "$KQSWEEP" --build-dir "$SWEEP_BUILD" --vm "$BUILD/kqvm.exe" -o "$WORK/rel.json"
@@ -147,6 +152,30 @@ run_sweep "compact: " "$KQSWEEP" --build-dir "$SWEEP_BUILD" --vm "$BUILD/kqvm_co
     -o "$WORK/compact.json"
 step_time "sweep compactstress"
 echo "                                 (expected: 0 change(s) on all four)"
+# A measure, not a check: how long each pty_unread case runs alone on the release VM once the
+# sweeps are over. In the sweeps a PASS says only that it ended within the limit (30 s in the
+# release sweep, the one that also builds every case; 120 s in the others).
+# Each case by its name, wherever the sweep built it: a pattern on the build's directories
+# found the first one alone under Windows.
+for name in pty_unread pty_unread_timeout pty_unread_unasked pty_unread_terminate; do
+    kqx="$(find "$SWEEP_BUILD" -name "$name.kqx" -print 2>/dev/null | head -1)"
+    if [ -z "$kqx" ]; then
+        echo "   pty_unread alone: $name not found in the sweep's build"
+        continue
+    fi
+    # The uptime (centiseconds), not the clock, which may be set back meanwhile.
+    read -r t0 _ </proc/uptime
+    timeout 120 "$BUILD/kqvm.exe" "$kqx" </dev/null >/dev/null 2>&1
+    rc=$?
+    read -r t1 _ </proc/uptime
+    echo "   pty_unread alone: $name $(( (10#${t1/./} - 10#${t0/./}) * 10 )) ms (exit $rc)"
+done
+
+# The release-seams check (it builds in directories of its own) runs in the background from
+# here, and is reported in its place. Not beside the sweeps: a build on every core made the
+# cases with time limits of their own fail on a 4-core runner.
+bash vm/tools/check_release_seams_windows.sh > "$WORK/seams.out" 2>&1 &
+SEAMS_PID=$!
 
 echo "=== 3. DAP conformance (kqvm-dbg against its frozen sessions) ==="
 # kqvm-dbg was built in step 1, and a failed build stopped the gate there.
