@@ -43,10 +43,20 @@ What the next published build brings, gathered here until it is cut.
   `Pty` writes. The end of the output is an empty read, once the program has ended and what it
   wrote has been read: the same under Linux, macOS and Windows. `process.pty_available()` tells
   whether the system has one (under Windows, from Windows 10 1809: the pseudo-console).
-  `TERM` is left to the caller. Guide 74.5, the `process` demo.
+  `TERM` is left to the caller. `wait`, `wait_timeout` and `terminate` read the output while
+  they wait and keep it for the reader, which gives it first: a program whose output nobody
+  reads still ends (unread, it would wait for room, and under macOS 27 its exit waits until
+  its terminal is emptied). Guide 74.5, the `process` demo.
 
   The VM has seven natives more (`proc_pty_start` to `proc_pty_available`, `0x1011`-`0x1017`):
   a program that uses them does not load on an earlier VM.
+
+- **Windows: `Child.kill()` leaves running what a Koloq child started**, as under macOS and
+  Linux: a server that a child program had started with `process` died with that child. A
+  process a Koloq program starts now has a job of its own, outside its parent's, as it has a
+  process group of its own under POSIX; the commands of a killed shell still end with it.
+  **An application already installed with `kqapp` must be installed again**: until then it
+  keeps its launcher, and the old behaviour for what it starts.
 
 ## 1.0.0-rc.3+b38
 

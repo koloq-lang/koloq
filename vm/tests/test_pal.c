@@ -205,15 +205,84 @@ static void test_term_events_squatted(void) {
     CloseHandle(t);
     CloseHandle(r);
 }
+
+/* What this program does as the child of test_spawn_in_nested_jobs: a child of its own, started
+ * by pal_process_spawn; 0 when it started and ended as it should. */
+static int start_a_child(const char* self) {
+    const char* args[] = {"--end"};
+    pal_spawn_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.program = self;
+    spec.args = args;
+    spec.arg_count = 1;
+    int fds[3];
+    pal_process_t* p = pal_process_spawn(&spec, fds);
+    int32_t code = -1;
+    if (p == NULL) {
+        return 1;
+    }
+    return (pal_process_wait(p, &code) && code == 7) ? 0 : 2;
+}
+
+static HANDLE job_with(DWORD limit_flags) {
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    assert(job != NULL);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+    memset(&limits, 0, sizeof(limits));
+    limits.BasicLimitInformation.LimitFlags = limit_flags;
+    assert(SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)));
+    return job;
+}
+
+static DWORD processes_ever_in(HANDLE job) {
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
+    assert(QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &info, sizeof(info), NULL));
+    return info.TotalProcesses;
+}
+
+/* A process in a job that may be left, inside one that may not (a CI runner's, an IDE's): it
+ * starts its children all the same, and they stay in the outer job. */
+static void test_spawn_in_nested_jobs(void) {
+    wchar_t self[600], cmd[700];
+    assert(GetModuleFileNameW(NULL, self, 600) > 0);
+    swprintf(cmd, 700, L"\"%ls\" --start-a-child", self);
+    HANDLE outer = job_with(0);
+    HANDLE inner = job_with(JOB_OBJECT_LIMIT_BREAKAWAY_OK);
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    assert(CreateProcessW(self, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi));
+    assert(AssignProcessToJobObject(outer, pi.hProcess));
+    assert(AssignProcessToJobObject(inner, pi.hProcess));
+    assert(ResumeThread(pi.hThread) != (DWORD)-1);
+    assert(WaitForSingleObject(pi.hProcess, 30000) == WAIT_OBJECT_0);
+    DWORD code = 99;
+    assert(GetExitCodeProcess(pi.hProcess, &code) && code == 0);
+    assert(processes_ever_in(outer) == 2);                    /* it, and the child it started */
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(inner);
+    CloseHandle(outer);
+}
 #endif
 
-int main(void) {
+int main(int argc, char** argv) {
+#ifdef _WIN32
+    if (argc > 1) {
+        return strcmp(argv[1], "--start-a-child") == 0 ? start_a_child(argv[0]) : 7;
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
     test_path_join();
     test_dynlib_open_installed();
     test_fopen_read_write();
 #ifdef _WIN32
     test_rename_retry();
     test_term_events_squatted();
+    test_spawn_in_nested_jobs();
 #endif
 
     void* mem = pal_alloc(64);

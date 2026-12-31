@@ -558,10 +558,11 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
 int pal_process_wait(pal_process_t* p, int32_t* out_code);  /* blocks; 1/0 */
 int pal_process_poll(pal_process_t* p, int32_t* out_code);  /* 1 ended, 0 running, -1 error */
 
-/* Forcibly ends the child and what it started: SIGKILL to its process group on
- * POSIX (its own group, unless its stdin is a terminal), TerminateJobObject of
+/* Forcibly ends the child and what it started in its group: SIGKILL to its process
+ * group on POSIX (its own group, unless its stdin is a terminal), TerminateJobObject of
  * its own job on Windows (TerminateProcess of the child alone when it could not
- * join a job), so a command a shell started dies with it. 1/0. */
+ * join a job), so a command a shell started dies with it. A process a child VM started
+ * with pal_process_spawn has a group, or a job, of its own: it goes on. 1/0. */
 int pal_process_kill(pal_process_t* p);
 
 /* Sends `os_signum` (from pal_signal_os_number). Windows has no signals for
@@ -625,6 +626,13 @@ long pal_pty_read(pal_pty_t* t, void* buf, size_t len);
 /* Whether pal_pty_read returns at once (bytes are waiting, or the output has ended), after
  * waiting `timeout_ms` at most. */
 int pal_pty_ready(pal_pty_t* t, int64_t timeout_ms);
+
+/* Reads what the child wrote and nobody has read yet, waiting `timeout_ms` at most (one
+ * slice) for it, and keeps it: the next pal_pty_read gives it first, in order. For a wait on
+ * the child: a child whose output nobody reads goes on -- past the terminal's buffer it
+ * waits for room on every system, and macOS ends it only once its terminal was emptied.
+ * Nothing is kept once hung up. Never fails: what it cannot keep stays on the terminal. */
+void pal_pty_keep(pal_pty_t* t, int64_t timeout_ms);
 
 /* Writes all of `data` as the terminal's input, waiting for room. 1, or 0 when it could not
  * all be written: hung up, or the child ended without reading it (errno). */

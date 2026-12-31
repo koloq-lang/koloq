@@ -97,7 +97,7 @@ var child : process.Child = process.Command.create("cat").stdin(process.Stdio.PI
 ```koloq no-check
 fn wait() -> ExitStatus
 fn wait_timeout(timeout: time.Duration) -> bool    // true: it ended in time; wait() then gives its status
-fn kill()                                          // ends the child at once (SIGKILL on POSIX)
+fn kill()                                          // ends the child and its process group at once (SIGKILL)
 fn terminate(grace: time.Duration) -> ExitStatus   // SIGTERM, then SIGKILL past `grace`, then waits
 fn signal(sig: enum os.signal.Signal)
 fn stdin() -> io.stream.Writer / stdout() -> io.stream.Reader / stderr() -> io.stream.Reader
@@ -158,6 +158,11 @@ On POSIX a child leads a **process group of its own** whenever its standard inpu
 terminal: `kill()` and `terminate()` then reach the whole group — what the child started
 too, the commands of a shell line. `signal()` reaches the child alone.
 
+A process that leads a group of its own is not in the child's, and goes on when the child is
+killed. That is the case of what a Koloq program starts with `process`, a terminal as standard
+input aside: a server started by a child that is a Koloq program outlives a `kill()` of that
+child, on every system. The program that started it is the one that stops it.
+
 `terminate(grace)` stops in two steps: `SIGTERM` to the group, which lets every process
 of it clean up; if a process of the group still runs after `grace`, `SIGKILL` to the group;
 then it waits for the child and gives its status (`signal()` 15 when `SIGTERM` ended it, 9
@@ -181,8 +186,9 @@ var daemon : process.Child = process.Command.create("sleep").arg("30").new_group
 _ = daemon.terminate(time.Duration.from_seconds(cast<int64>(2)))   // the whole group, terminal or not
 ```
 
-Under Windows the child always has its own process group and job; `new_group()` changes
-nothing, and `terminate` ends the job at once (no gentle stop): code 1, as `kill`.
+Under Windows the child always has a group of its own, a job; `new_group()` changes nothing.
+`terminate` gives its `SIGTERM` to a child that is a Koloq program, and ends any other child
+and its job at once.
 
 ## 74.4 `ExitStatus`
 
@@ -257,6 +263,15 @@ interrupts the program as the key would, on every system.
 **The end of the output** is an empty read: the program has ended and everything it wrote
 has been read — or the terminal was closed. It is the same on every system; a process the
 program left running is cut off from the terminal then.
+
+**A wait reads, and keeps.** A program whose output nobody reads stops: past what the
+terminal holds it waits for room, on every system, and under macOS its very exit waits
+until its terminal is emptied. So `wait`, `wait_timeout` and `terminate` read the output
+while they wait and keep it: they always end, and the `PtyReader` gives what they kept
+first, in order, then the rest and the end, as if it had been read all along. Nothing is
+lost and nothing is thrown away; what is kept is held in memory until it is read, so a
+program that writes a great deal while it is waited for, and is never read, costs that
+much memory. `close()` drops what was kept with the rest.
 
 ### Who reads: an actor
 
