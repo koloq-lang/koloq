@@ -37,8 +37,10 @@
 #                                         the section of the build (## V+b<build>):
 #                                         set-version V, cut, build.sh all, the release notes
 #                                         from that section into F (by default
-#                                         $TMPDIR/koloq-b<build>-notes.md); then prints what
-#                                         is left to do, and runs none of it
+#                                         $TMPDIR/koloq-b<build>-notes.md); it pushes nothing.
+#                                         build/release.sh runs it, and does what follows
+#   build/version.sh notes V N [F]   the release notes of version V, build N, from its
+#                                         section of CHANGELOG.md, into F (by default stdout)
 #
 # Between two published builds the tree is "dev": 1.0.0-alpha.1+b8.dev (build 8, dev)
 # is the tree on its way to build 8. No commit hash goes into the binaries: the
@@ -235,6 +237,21 @@ case "${1:-show}" in
         commit_version "Back to dev after build b$BUILD: $("$0" show)"
         echo "reopen: $("$0" show)"
         ;;
+    notes)
+        V="${2:-}"; N="${3:-}"
+        [ -n "$V" ] && [ -n "$N" ] || { echo "usage: version.sh notes <version> <build> [file]" >&2; exit 2; }
+        # The section of the build, written by hand before the release: what follows its
+        # heading, up to the next section, without the blank lines before it.
+        heading="## $V+b$N"
+        section="$(HEADING="$heading" awk '
+            $0 == ENVIRON["HEADING"] { inside = 1; next }
+            inside && /^## / { exit }
+            inside { print }
+        ' "$REPO/CHANGELOG.md" | sed -e '/./,$!d')"
+        [ -n "$section" ] \
+            || { echo "version.sh: CHANGELOG.md has no section '$heading': write what the build brings under it first" >&2; exit 1; }
+        printf '**%s, build %s.** %s\n' "$V" "$N" "$section" >"${4:-/dev/stdout}"
+        ;;
     release)
         V="${2:-}"
         [ -n "$V" ] || { echo "usage: version.sh release <SemVer without build> [notes file]" >&2; exit 2; }
@@ -254,20 +271,12 @@ case "${1:-show}" in
             echo "version.sh: origin has the tag b$BUILD already" >&2
             exit 1
         fi
-        # The section of the build, written by hand before the release: what follows its
-        # heading, up to the next section, without the blank lines before it.
-        heading="## $V+b$BUILD"
-        section="$(HEADING="$heading" awk '
-            $0 == ENVIRON["HEADING"] { inside = 1; next }
-            inside && /^## / { exit }
-            inside { print }
-        ' CHANGELOG.md | sed -e '/./,$!d')"
-        [ -n "$section" ] \
-            || { echo "version.sh: CHANGELOG.md has no section '$heading': write what the build brings under it first" >&2; exit 1; }
         notes="${3:-${TMPDIR:-/tmp}/koloq-b$BUILD-notes.md}"
+        # Checked before anything changes; the file is written after the cut.
+        "$0" notes "$V" "$BUILD" /dev/null
         "$0" set-version "$V"
         "$0" cut
-        printf '**%s, build %s.** %s\n' "$V" "$BUILD" "$section" >"$notes"
+        "$0" notes "$V" "$BUILD" "$notes"
         if ! "$REPO/build/build.sh" all; then
             echo "version.sh: build.sh all failed after the cut; the commit and the tag b$BUILD are only here." >&2
             echo "  To start again once it is fixed: git tag -d b$BUILD && git reset --hard origin/main" >&2
@@ -276,24 +285,11 @@ case "${1:-show}" in
         cat <<NEXT
 
 release: $("$0" show) cut and built, tagged b$BUILD; the notes are in $notes.
-What is left, in this order (none of it has run):
-  1. Push the commit, then the tag (a plain push leaves the tag behind):
-       git push origin main
-       git push origin b$BUILD
-  2. Once the n3 of that commit has passed (the release's n3-verdict asks for it), build
-     the release, a draft:
-       gh workflow run release --ref b$BUILD -f targets=all
-  3. When that run has passed, give the draft its notes and publish it:
-       gh release edit b$BUILD --notes-file $notes
-       gh release edit b$BUILD --draft=false
-     Publishing starts the workflow published: the channels, the package index and the
-     site follow the release, then it checks them.
-  4. If the seed moves to this build: build/seed.txt names its kqc, kqa and kql packages
-     and their SHA-256, from the release's SHA256SUMS; build/seed.sh fetch checks them.
-  5. Back to dev, and push:
-       build/version.sh reopen
-       git push origin main
+Nothing is pushed. What is left (push, the release run, the publication, reopen) is done by
+build/release.sh, run again at the end of each run it waits for:
+       build/release.sh $V
+(doc/RELEASING.md; --seed moves build/seed.txt to this build.)
 NEXT
         ;;
-    *) echo "usage: version.sh [show|semver|abi|abi-of V F|check|sync|bump-format|set-version V|cut|reopen|release V [F]]" >&2; exit 2 ;;
+    *) echo "usage: version.sh [show|semver|abi|abi-of V F|check|sync|bump-format|set-version V|cut|reopen|notes V N [F]|release V [F]]" >&2; exit 2 ;;
 esac

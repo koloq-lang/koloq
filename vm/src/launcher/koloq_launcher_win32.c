@@ -329,7 +329,7 @@ static char* nl_run_command(const wchar_t* command, size_t* len, DWORD* status) 
     si.hStdInput = in;
     si.hStdOutput = out_w;
     si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-    PROCESS_INFORMATION pi;
+    PROCESS_INFORMATION pi = {0};
     BOOL started = CreateProcessW(cmd_exe, line, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
     CloseHandle(out_w);
     CloseHandle(in);
@@ -585,7 +585,7 @@ static DWORD nl_vm_answer(const wchar_t* vm, const wchar_t* args, wchar_t* line,
     si.hStdInput = nul;
     si.hStdOutput = out_w;
     si.hStdError = nul;
-    PROCESS_INFORMATION pi;
+    PROCESS_INFORMATION pi = {0};
     BOOL started = CreateProcessW(vm, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
     CloseHandle(out_w);
     CloseHandle(nul);
@@ -776,8 +776,11 @@ static int nl_start(const wchar_t* vm, wchar_t* cmd, HANDLE in, HANDLE out, HAND
     if (*job != NULL) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
         ZeroMemory(&info, sizeof(info));
-        info.BasicLimitInformation.LimitFlags =
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+        /* What the VM starts is not in this job. BREAKAWAY_OK besides the silent one: the VM
+         * then sees it may ask to leave, and its child leaves the jobs around this one too
+         * (pal_win32_process_spawn, when a VM started this launcher). */
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
+            JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         SetInformationJobObject(*job, JobObjectExtendedLimitInformation, &info, sizeof(info));
     }
     if (!CreateProcessW(vm, cmd, NULL, NULL, TRUE, CREATE_SUSPENDED | flags, NULL, NULL, &si, pi)) {
@@ -936,7 +939,7 @@ static void WINAPI nl_service_main(DWORD argc, LPWSTR* argv) {
     wchar_t vm[MAX_PATH];
     int status = nl_prepare(g_svc.dir, L"", cmd, vm);
     HANDLE job = NULL;
-    PROCESS_INFORMATION pi;
+    PROCESS_INFORMATION pi = {0};
     if (status == -1 && !nl_start(vm, cmd, nul, log, log, CREATE_NO_WINDOW, &job, &pi)) {
         status = 1;
     }
@@ -1025,7 +1028,7 @@ int wmain(void) {
 
     /* The VM gets this process's own standard handles. */
     HANDLE job = NULL;
-    PROCESS_INFORMATION pi;
+    PROCESS_INFORMATION pi = {0};
     if (!nl_start(vm, cmd, GetStdHandle(STD_INPUT_HANDLE), GetStdHandle(STD_OUTPUT_HANDLE),
                   GetStdHandle(STD_ERROR_HANDLE), 0, &job, &pi)) {
         return 1;

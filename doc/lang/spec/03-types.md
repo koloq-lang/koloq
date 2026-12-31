@@ -26,9 +26,14 @@ Error tests named `core/…` are in `tests/lang/core/programs/`; run-time tests 
    *(decision L25; tested by `vmlang/306_spec_types`)*
 3. A struct or a tuple that holds a reference copies the reference, not the object
    (a shallow copy). `clone` makes a deep copy (chapter 10). An array is the exception:
-   copying a value copies every array it holds, directly or through structs, tuples and
-   the member a variant holds, at any depth; maps, class instances, strings and
-   pointers stay shared.
+   copying a value -- an assignment, a return, a field, an element or a map value given
+   it -- copies every array it holds, directly or through structs, tuples and the member
+   a variant holds, at any depth; maps, class instances, strings and pointers stay
+   shared. A parameter does not copy them: as it shares an array it is given (rule 2),
+   the arrays a struct or a tuple given to it holds are the caller's. Through a `var`
+   parameter, an element written or appended reaches the caller, while a field given
+   another array changes the parameter's copy only (7.2 rule 2).
+   *(tested by `regression/struct_array__copied_or_shared`)*
 4. Between actors, only copies cross (chapter 11).
 
 ## 3.2 Numbers

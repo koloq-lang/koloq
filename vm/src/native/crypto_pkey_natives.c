@@ -1426,7 +1426,7 @@ static int kqvm_native_x509_ed25519(kqvm_cpu_t* cpu, int private_half) {
     return rc;
 }
 
-int kqvm_native_dispatch_crypto_pkey(kqvm_cpu_t* cpu, uint32_t native_id) {
+static int kqvm_native_run_crypto_pkey(kqvm_cpu_t* cpu, uint32_t native_id) {
     switch (native_id) {
         case 0x0F50u: return kqvm_native_pkey_rsa_generate(cpu);
         case 0x0F51u: return kqvm_native_pkey_ec_generate(cpu);
@@ -1453,6 +1453,15 @@ int kqvm_native_dispatch_crypto_pkey(kqvm_cpu_t* cpu, uint32_t native_id) {
     cpu->fault_opcode = KQVM_OP_CALLN;
     cpu->status = KQVM_STATUS_FAULTED;
     return 0;
+}
+
+/* What OpenSSL left on the thread's error queue (a DER read before the PEM one, a failed
+ * check) is not left to the next call on this thread: SSL_get_error would read it as a TLS
+ * session's own, of any actor that runs here. */
+int kqvm_native_dispatch_crypto_pkey(kqvm_cpu_t* cpu, uint32_t native_id) {
+    int rc = kqvm_native_run_crypto_pkey(cpu, native_id);
+    ERR_clear_error();
+    return rc;
 }
 
 #endif /* KQVM_ENABLE_CRYPTO */

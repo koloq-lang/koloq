@@ -974,7 +974,7 @@ static int kqvm_run(int argc, char** argv) {
             kqvm_profile_dump();
 #endif
             kqvm_gc_report();
-            fflush(NULL);
+            kqvm_io_flush_outputs();
             pal_process_exit_now(cpu.halt_code);
         }
         if (status == KQVM_STATUS_HALTED) {
@@ -1034,6 +1034,23 @@ static int kqvm_run(int argc, char** argv) {
     kqvm_frozen_helper_stop(&frozen_region);    /* its requests post to the actors: before their scheduler goes */
     kqvm_signal_manager_stop();                    /* its thread posts a signal to its actor: ended before the scheduler goes */
     kqvm_scheduler_shutdown(&sched);
+    if (kqvm_background_work_pending() > 0) {
+        /* A blocking call a lang.actor.stop abandoned (a sleep, a read, an accept) is still under
+         * way: it delivers into the registry, the scheduler and its actor's memory when it ends,
+         * whenever that is, and may never end. Nothing of them is freed: the process ends here,
+         * its outputs flushed, as for os.exit. */
+#if KQVM_ENABLE_DEBUG
+        if (g_dap_mode) {
+            kqvm_dap_program_finished(exit_code);
+        }
+#endif
+#if KQVM_ENABLE_PROFILE
+        kqvm_profile_dump();
+#endif
+        kqvm_gc_report();
+        kqvm_io_flush_outputs();
+        pal_process_exit_now(exit_code);
+    }
     kqvm_scheduler_destroy(&sched);
     kqvm_signal_manager_destroy();
     kqvm_actor_registry_destroy(&actor_registry);

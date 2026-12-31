@@ -82,16 +82,25 @@ mkdir -p "$KEEP/lib" "$KEEP/bin"
     echo "error: kqtc.kqs does not build:" >&2; tail -20 "$WORK/lib.log" >&2; exit 1; }
 
 # prepared <session>: the session as it is played -- `@FIXTURES@` replaced by the
-# directory of the files a session opens from disk (tests/lsp/fixtures); prints its path.
+# directory of the files a session opens from disk (tests/lsp/fixtures), `@SCRATCH@` by
+# a fresh copy of it, for a session that writes files (`write`); prints its path.
 prepared() {
     mkdir -p "$WORK/played"
     # The paths as the server reads them (`C:/...` under Windows), and in a `file:`
     # URI with the `/` before a drive (`file:///C:/...`); unchanged elsewhere.
-    local fx repo fxu repou
+    local fx repo fxu repou sc scu
     fx="$(kq_native_path "$HERE/fixtures")"; repo="$(kq_native_path "$REPO_ROOT")"
     fxu="$fx"; case "$fxu" in /*) ;; *) fxu="/$fxu" ;; esac
     repou="$repo"; case "$repou" in /*) ;; *) repou="/$repou" ;; esac
+    sc=""
+    if grep -q "@SCRATCH@" "$1"; then
+        sc="$(mktemp -d "$WORK/scratch.XXXXXX")"
+        cp -R "$HERE/fixtures/." "$sc"
+        sc="$(kq_native_path "$sc")"
+    fi
+    scu="$sc"; case "$scu" in /*) ;; *) scu="/$scu" ;; esac
     sed -e "s|file://@FIXTURES@|file://$fxu|g" -e "s|file://@REPO@|file://$repou|g" \
+        -e "s|file://@SCRATCH@|file://$scu|g" -e "s|@SCRATCH@|$sc|g" \
         -e "s|@FIXTURES@|$fx|g" -e "s|@REPO@|$repo|g" "$1" >"$WORK/played/$(basename "$1")"
     echo "$WORK/played/$(basename "$1")"
 }
@@ -370,8 +379,19 @@ echo "lsp sessions ok=$ok ko=$ko"
 # answers do not depend on when an analysis ends: what crosses the actors.
 if [ $# -eq 0 ] && [ -z "${KOLOQ_LSP_SERVER:-}" ]; then
     aok=0
-    for name in lifecycle documents_utf16 documents_utf8 diagnostics early_requests stale_requests watched_files units_bound handover cancel references workspace fresh_references open_without_request actor_classes; do
+    for name in lifecycle documents_utf16 documents_utf8 diagnostics early_requests stale_requests watched_files units_bound handover cancel references workspace fresh_references open_without_request actor_classes actor_classes_cache; do
         session="$(prepared "$HERE/sessions/$name.jsonl")"
+        if line="$(cd "$HERE" && "$KQVM" --heap-size 512M "$RUNNER" --timeout 30000 "$session" -- "$KQVM" --heap-size 2G "$NXLSP" 2>&1)"; then
+            aok=$((aok + 1))
+        else
+            ko=$((ko + 1))
+            echo "async: $line"
+        fi
+    done
+    # The sessions that hold only without --sync (sessions/async): a request cancelled while
+    # an actor reads its answer.
+    for session in "$HERE"/sessions/async/*.jsonl; do
+        session="$(prepared "$session")"
         if line="$(cd "$HERE" && "$KQVM" --heap-size 512M "$RUNNER" --timeout 30000 "$session" -- "$KQVM" --heap-size 2G "$NXLSP" 2>&1)"; then
             aok=$((aok + 1))
         else

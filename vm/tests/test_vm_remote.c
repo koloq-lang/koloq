@@ -3,8 +3,8 @@
 /* test_vm_remote.c -- calls between two nodes (kqvm/remote.h) on the frame-register VM with its
  * scheduler, the other node ("node-b") played by hand over a link of two pairs of local sockets.
  * Going out: an await through a proxy writes a MESSAGE -- the method by its type, its name and its
- * signature's fingerprint (BLAKE3 of `fnobj(int64)->int64`), its arguments, its sequence -- and the
- * REPLY's value comes back; an
+ * signature's fingerprint (BLAKE3 of `fnobj(ptr,int64)->int64`, `self` its `ptr`), its arguments,
+ * its sequence -- and the REPLY's value comes back; an
  * exception of a class this program has not comes back as RemoteFailureException; a REFUSAL of
  * an unknown method raises UnknownMessageException; the link lost while waiting raises
  * ActorUnreachableException; a link whose queue is full raises LinkSaturatedException, nothing
@@ -48,13 +48,21 @@ static int failures = 0;
 #define FN_GET    ((kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + 7))
 #define FN_SUM    ((kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + 8))
 #define CAPABILITY ((kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + 9))
+/* fut's result, made of types without a name of their own, numbered as one binary numbers them */
+#define ARR_STR   ((kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + 10))
+#define NAMES     ((kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + 11))
+#define TUP       ((kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + 12))
+#define VAR       ((kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + 13))
+#define ARR_FIX   ((kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + 14))
+#define FN_FUT    ((kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + 15))
 enum { S_COUNTER, S_INIT, S_GET, S_SUM, S_FUT, S_C_INIT, S_C_GET, S_C_SUM, S_C_FUT, S_MESSAGE, S_TARGET, S_DETAIL,
-       S_UNREACH, S_STALE, S_SATURATED, S_LARGE, S_UNKNOWN, S_FAILURE, S_REMOTE, S_CAPABILITY, S_COUNT };
+       S_UNREACH, S_STALE, S_SATURATED, S_LARGE, S_UNKNOWN, S_FAILURE, S_REMOTE, S_CAPABILITY, S_ARR_STR, S_NAMES, S_TUP, S_VAR,
+       S_ARR_FIX, S_COUNT };
 static const char* const strings[S_COUNT] = {
     "Counter", "init", "get", "sum", "fut", "Counter@init", "Counter@get", "Counter@sum", "Counter@fut", "message", "target", "detail",
     "root_ActorUnreachableException", "root_StaleReferenceException", "root_LinkSaturatedException",
     "root_MessageTooLargeException", "root_UnknownMessageException", "root_RemoteFailureException",
-    "root_RemoteActorException", "koloq_capability_exception" };
+    "root_RemoteActorException", "koloq_capability_exception", "array#7", "Names", "tuple#2", "variant#11", "array#3" };
 #define EXC_COUNT 6   /* S_UNREACH .. S_FAILURE */
 static kqvm_field_t fields[1 + 3 * EXC_COUNT + 1];
 
@@ -226,7 +234,7 @@ static int64_t int_read(const uint8_t* bytes, size_t len, uint32_t n) {
     kqvm_val_t vals[2];
     char why[128];
     cpu.gc_suspended++;
-    int ok = kqvm_frame_values_read(&cpu, 0, bytes, len, n, vals, why, sizeof why);
+    int ok = kqvm_frame_values_read(&cpu, 0, bytes, len, n, NULL, vals, why, sizeof why);
     cpu.gc_suspended--;
     CHECK(ok, "values read: %s", why);
     return ok ? vals[n - 1].as.i64 : -1;
@@ -321,7 +329,7 @@ static void test_going_out(uint64_t proxy, pairs_t* p) {
     cpu.msg_trace = kqvm_trace_make(parent, sizeof parent - 1, "vendor=1", 8);   /* the program's trace */
     CHECK(cpu.msg_trace != NULL, "a trace for the program");
     pal_thread_t* t = start_main(&r, 1);   /* await p.sum(7) */
-    kqvm_frame_message_t m;
+    kqvm_frame_message_t m = {0};
     uint8_t* frame = NULL;
     CHECK(read_message(p, &m, &frame), "a MESSAGE on the data lane");
     uint8_t id_bytes[KQVM_CALL_ID_BYTES];
@@ -340,8 +348,8 @@ static void test_going_out(uint64_t proxy, pairs_t* p) {
     CHECK(m.arg_count == 1 && int_read(m.args, m.args_len, 1) == 7, "its argument, 7");
     memcpy(g_sig_sum, m.signature, 16);
     uint8_t expected[16];
-    fingerprint("fnobj(int64)->int64", expected);
-    CHECK(memcmp(m.signature, expected, 16) == 0, "its signature's fingerprint: BLAKE3 of fnobj(int64)->int64");
+    fingerprint("fnobj(ptr,int64)->int64", expected);
+    CHECK(memcmp(m.signature, expected, 16) == 0, "its signature's fingerprint: BLAKE3 of fnobj(ptr,int64)->int64");
     send_ack(p, m.frame);
     size_t vlen = 0;
     uint8_t* value = int_value(49, &vlen);
@@ -359,8 +367,8 @@ static void test_going_out(uint64_t proxy, pairs_t* p) {
     CHECK(read_message(p, &m, &frame), "a MESSAGE");
     CHECK(str_is(m.method, "get") && m.sequence == 2 && m.arg_count == 0, "get, sequence 2, no argument");
     memcpy(g_sig_get, m.signature, 16);
-    fingerprint("fnobj()->int64", expected);
-    CHECK(memcmp(m.signature, expected, 16) == 0, "get's: BLAKE3 of fnobj()->int64");
+    fingerprint("fnobj(ptr)->int64", expected);
+    CHECK(memcmp(m.signature, expected, 16) == 0, "get's: BLAKE3 of fnobj(ptr)->int64");
     send_ack(p, m.frame);
     send_reply(p, m.correlation, 1, "shop.OutOfStock", "no more", NULL, 0);
     free(frame);
@@ -403,7 +411,7 @@ static void test_going_out(uint64_t proxy, pairs_t* p) {
     free(frame);
     size_t clen = 0;
     uint8_t* f = read_control(p, &clen);
-    kqvm_frame_str_t cancelled;
+    kqvm_frame_str_t cancelled = {0};
     CHECK(f != NULL && f[4] == KQVM_FRAME_CANCEL && kqvm_frame_read_cancel(f + 5, clen - 5, &cancelled) == KQVM_FRAME_OK &&
           str_is(cancelled, id), "a CANCEL of that call id");
     free(f);
@@ -623,11 +631,13 @@ static uint64_t test_coming_in(kqvm_actor_registry_t* reg) {
     pairs_t p;
     g_number = 0;
     uint64_t link = open_link(&p);
-    fingerprint("fnobj()", g_sig_fut);   /* fut has no signature registered: its name is empty of types */
+    /* fut's result is made of types the registry names by their rank (`array#3`): its fingerprint
+     * names them by what they are made of, an alias by what it stands for */
+    fingerprint("fnobj(ptr)->array<variant<int16,tuple<string,array<string>>>,4>", g_sig_fut);
     send_message(&p, "cnx://node-a/counter", "node-b", "sum", g_sig_sum, 10, 1, 77);
     size_t len = 0;
     uint8_t* f = read_frame(p.data[1], &len);
-    kqvm_frame_reply_t reply;
+    kqvm_frame_reply_t reply = {0};
     CHECK(f != NULL && f[4] == KQVM_FRAME_REPLY && kqvm_frame_read_reply(f + 5, len - 5, &reply) == KQVM_FRAME_OK,
           "a REPLY on the data lane");
     if (f != NULL && f[4] == KQVM_FRAME_REPLY) {
@@ -647,7 +657,7 @@ static uint64_t test_coming_in(kqvm_actor_registry_t* reg) {
     f = read_control(&p, &len);
     uint64_t frame = 0;
     uint8_t reason = 0;
-    kqvm_frame_str_t text;
+    kqvm_frame_str_t text = {0};
     CHECK(f != NULL && f[4] == KQVM_FRAME_REFUSAL && kqvm_frame_read_refusal(f + 5, len - 5, &frame, &reason, &text, NULL) ==
           KQVM_FRAME_OK && reason == KQVM_REFUSED_RIGHT, "a caller not of the link's node: refused, reason %u", reason);
     free(f);
@@ -785,7 +795,7 @@ static uint64_t ref_crossed(uint64_t id, uint64_t link, char* why, size_t cap) {
     if (!kqvm_frame_values_write(&cpu, &val, 1, &out, &len, why, cap)) return 0;
     kqvm_val_t got;
     cpu.gc_suspended++;
-    int ok = kqvm_frame_values_read(&cpu, link, out, len, 1, &got, why, cap);
+    int ok = kqvm_frame_values_read(&cpu, link, out, len, 1, NULL, &got, why, cap);
     cpu.gc_suspended--;
     pal_free(out);
     return ok ? got.as.u64 : 0;
@@ -836,7 +846,7 @@ static void test_references(kqvm_actor_registry_t* reg, uint64_t counter) {
     kqvm_val_t got = kqvm_val_none();
     CHECK(kqvm_frame_values_write(&cpu, &nil, 1, &out, &len, why, sizeof why), "nil is written");
     cpu.gc_suspended++;
-    CHECK(kqvm_frame_values_read(&cpu, 7, out, len, 1, &got, why, sizeof why) && got.as.u64 == KQVM_ACTOR_NIL, "and read as nil");
+    CHECK(kqvm_frame_values_read(&cpu, 7, out, len, 1, NULL, &got, why, sizeof why) && got.as.u64 == KQVM_ACTOR_NIL, "and read as nil");
     cpu.gc_suspended--;
     pal_free(out);
 }
@@ -859,14 +869,31 @@ int main(void) {
     memset(cm, 0, sizeof cm);
     cm[0].name_idx = S_INIT; cm[1].name_idx = S_GET; cm[2].name_idx = S_SUM; cm[3].name_idx = S_FUT;
     for (int i = 0; i < 4; i++) cm[i].modifiers = KQVM_MODIFIER_VIRTUAL;
-    /* the signatures of get and sum: their fingerprints are taken from them */
-    kqvm_type_id_t one_int[1] = { KQVM_TYPE_INT64 };
-    CHECK(kqvm_rtti_set_function(&rtti, FN_GET, S_GET) && kqvm_rtti_set_function_signature(&rtti, FN_GET, NULL, 0, KQVM_TYPE_INT64),
+    /* the signatures of get and sum: their fingerprints are taken from them. As the compiler writes
+     * a method entry, `self` is its first parameter, a `ptr` (the specification 14.2 rule 4) */
+    kqvm_type_id_t self_only[1] = { KQVM_TYPE_ADDRESS };
+    kqvm_type_id_t self_int[2] = { KQVM_TYPE_ADDRESS, KQVM_TYPE_INT64 };
+    CHECK(kqvm_rtti_set_function(&rtti, FN_GET, S_GET) && kqvm_rtti_set_function_signature(&rtti, FN_GET, self_only, 1, KQVM_TYPE_INT64),
           "get's signature");
-    CHECK(kqvm_rtti_set_function(&rtti, FN_SUM, S_SUM) && kqvm_rtti_set_function_signature(&rtti, FN_SUM, one_int, 1, KQVM_TYPE_INT64),
+    CHECK(kqvm_rtti_set_function(&rtti, FN_SUM, S_SUM) && kqvm_rtti_set_function_signature(&rtti, FN_SUM, self_int, 2, KQVM_TYPE_INT64),
           "sum's signature");
     cm[1].signature_type_id = FN_GET;
     cm[2].signature_type_id = FN_SUM;
+    /* fut() -> array<variant<int16, tuple<string, Names>>, 4>, Names an alias of array<string> */
+    kqvm_type_id_t pair[2] = { KQVM_TYPE_STRING, NAMES };
+    kqvm_variant_arm_t arms[2];
+    memset(arms, 0, sizeof arms);
+    arms[0].tag_value = 1; arms[0].type_id = KQVM_TYPE_INT16;
+    arms[1].tag_value = 2; arms[1].type_id = TUP;
+    kqvm_rtti_set_array(&rtti, ARR_STR, KQVM_TYPE_STRING, 0);
+    kqvm_rtti_set_type_name(&rtti, ARR_STR, S_ARR_STR);
+    kqvm_rtti_set_array(&rtti, ARR_FIX, VAR, 4);
+    kqvm_rtti_set_type_name(&rtti, ARR_FIX, S_ARR_FIX);
+    CHECK(kqvm_rtti_set_typedef(&rtti, NAMES, S_NAMES, ARR_STR) && kqvm_rtti_set_tuple(&rtti, TUP, S_TUP, pair, 2) &&
+              kqvm_rtti_set_variant(&rtti, VAR, S_VAR, arms, 2) && kqvm_rtti_set_function(&rtti, FN_FUT, S_FUT) &&
+              kqvm_rtti_set_function_signature(&rtti, FN_FUT, self_only, 1, ARR_FIX),
+          "fut's signature");
+    cm[3].signature_type_id = FN_FUT;
     CHECK(kqvm_rtti_set_class(&rtti, COUNTER, S_COUNTER, NULL, 0, n_field, 1, cm, 4), "Counter");
     kqvm_rtti_set_class_kind(&rtti, COUNTER, 1, 0);
     fields[0] = (kqvm_field_t){ COUNTER, 0, 8, KQVM_TYPE_INT64 };

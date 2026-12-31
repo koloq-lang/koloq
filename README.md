@@ -5,7 +5,7 @@ compiler written in Koloq itself, and a virtual machine in portable C.
 Site: <https://koloq.org>. The name, from the Latin *colloquium* (speaking
 together), is said as one word: koloq, /ko.lɔk/.
 
-**Status: release candidate** (`1.0.0-rc.2`). Nothing is frozen before 1.0: the language, the
+**Status: release candidate** (`1.0.0-rc.3`). Nothing is frozen before 1.0: the language, the
 tools, the libraries, the bytecode and the ABI may still change, and files built for
 an earlier build must be rebuilt.
 

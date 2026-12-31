@@ -135,9 +135,15 @@ out="$WORK/actual"
     "$BIN/kql" "$WORK/lib/zlog/_zlog.kqo" -D -o "$WORK/zlog_alone.kqd" 2>&1 | sed -e "s#$WORK#<work>#g"
     echo "== what a library cannot be (spec 12.1, 12.2)"
     mkdir -p "$WORK/refused"
-    for m in main_in_a_module generic_names_private; do
+    for m in main_in_a_module generic_names_private helper_names_private; do
         (cd "$SRC/refused" && "$BIN/kqc" -f -d "$WORK/refused" -c "$WORK/refused/c" --kqs "$m" "$m" 2>&1) | grep 'error\[' | sed -e 's#^.*error#error#'
     done
+    # A generic of another library that the exported generic calls, its name a word of the
+    # text: it is not a function of the unit, and its lines are not the unit's lines.
+    echo "== a generic of another library, named in an exported generic"
+    (cd "$SRC/named" && "$BIN/kqc" -f -d "$WORK/named" -c "$WORK/named/c_pick" --kqs pick pick 2>&1 \
+        && "$BIN/kqc" -f -d "$WORK/named" -c "$WORK/named/c_user" -l "$WORK/named" --kqs user user 2>&1) \
+        | grep -E 'error\[|^Compilation' | sed -e 's#^.*error#error#'
     echo "== core.kqs"
     core v1 || exit 1
     "$KQVM" --heap-size 512M "$DUMP" "$WORK/lib/core.kqs" --index 2>&1

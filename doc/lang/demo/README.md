@@ -65,7 +65,7 @@ builds and places next to it; `vm_ffi` declares the native libraries it loads
 | **`resources`** | [`resources/`](resources/) | A package's non-code files shipped in `resources/` and found by package name (`resources.read_text`, `resources.list`, `resources.exists`), deployed by `koloq build` beside the program, `[resources].exclude`, `ResourceException`. |
 | **`runtime`** | [`actor_runtime/`](actor_runtime/) | Checking an actor deployment: a `runtime.toml`'s pools and `await` timeout, the `.actor` descriptors' supervision and restart delays, and what the VM would refuse (`read_runtime_config`, `read_dir`, `check_dir`, `RuntimeConfigException`). |
 | **`env`** | [`env/`](env/) | Typed environment variable lookups with defaults, `require`, `.env` files (dotenv). |
-| **`process`** | [`process/`](process/) | External process execution (`Command` builder), stdout/stderr stream capture, working directory override, exit codes. |
+| **`process`** | [`process/`](process/) | External process execution (`Command` builder), stdout/stderr stream capture, working directory override, exit codes; a program on a pseudo-terminal (`start_pty`), read by an actor. |
 | **`os.signal`** | [`os_signal/`](os_signal/) | POSIX signal handling (`os.signal.notify`), software interrupts (`os.signal.raise`), clean shutdown simulation via `SIGUSR2`. |
 | **`time`** | [`time/`](time/) | High-resolution monotonic timers (`Instant`), micro-benchmarking execution duration, thread sleep suspension. |
 | **`datetime`** | [`datetime/`](datetime/) | Civil calendar dates, civil times, leap-year checks, IANA timezone conversions (`DateTime`, `TimeZone`), ISO-8601 formatting. |

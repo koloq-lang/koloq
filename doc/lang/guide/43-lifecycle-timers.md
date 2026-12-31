@@ -267,12 +267,23 @@ self.hasTimer(name: string) -> bool
 
 When a timer fires, the runtime calls `onTimer(name)` with the timer's name.
 
+A cancel stops the deadlines to come, not a firing already sent: a firing due before
+`cancelTimer` runs (waiting in the mailbox behind the message that cancels) still runs, once
+for a periodic timer. A handler that must ignore it keeps its own flag, set where it cancels.
+
 A restart by a supervisor cancels the timers the crashed instance armed: none of their firings
 reaches the fresh instance, which arms its own again, in `onStart` or `onRestart`.
 
 A periodic timer keeps the grid it was armed on: when a firing comes late (a busy actor, an
 actor made again from its image), the next one is due at the first deadline of the grid after
-it, and the periods it missed fire once.
+it, and the periods it missed fire once. A periodic timer has at most one firing waiting in the
+mailbox: an `onTimer` that takes longer than the period does not pile firings up, and the
+other messages of the actor wait behind one firing at most, not behind every period missed.
+
+A timer never fires before its delay, and fires a little after it: the timer thread wakes when
+the system wakes it, some 2 ms late on macOS for a timer of 10 ms, as any thread that sleeps
+does. A test of a timer moves the bench's clock with `test.clock` rather than measuring that
+delay ([95](95-test.md)).
 
 A timer is named by a string literal: the name is part of the operation, not a value
 computed when the program runs.
@@ -292,7 +303,10 @@ Europe/Paris"`, `"tomorrow 09:00"`, `"+3h"`), and a `datetime.CalendarEvent` giv
 instant of an event (`"Mon..Fri 08:00"`, `"*-*-01 00:00:00"`, `"daily"`) after another
 ([77](77-datetime.md)). The instant becomes a delay when the timer is armed: a later change
 of the wall clock does not move it, and an instant already past fires at once. Instants
-already past fire in their own order, the oldest first, whatever order they were armed in.
+already past fire in their own order, the oldest first, whatever order they were armed in,
+even when the actor works for a while between the two `scheduleAt` calls. An instant already
+past has fired when `scheduleAt` returns: `cancelTimer` does not stop it, and `hasTimer` is
+false.
 
 A recurring event is armed again in `onTimer`, one line; the VM keeps no calendar. This
 actor reports every working day at 08:00 (it waits for the clock, so it is not run here):

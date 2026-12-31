@@ -113,16 +113,50 @@ int kqvm_scheduler_hold_waiting(kqvm_scheduler_t* sched, kqvm_actor_t* actor) {
     return parked;
 }
 
-void kqvm_scheduler_release_waiting(kqvm_scheduler_t* sched, kqvm_actor_t* actor) {
-    pal_mutex_lock(sched->mutex);
-    actor->sched_running = 0;
+/* Parks `actor`, which its worker or its holder leaves on a wait whose reply has not come,
+ * `sched->mutex` held. A lang.actor.stop asked while it was still theirs found it running and
+ * could not wake it: the correlation that ends the wait is returned, for the caller to wake it
+ * (kqvm_actor_wake_stopped) once the lock is let go; 0 when no stop was asked. */
+static uint64_t kqvm_scheduler_park_locked(kqvm_scheduler_t* sched, kqvm_actor_t* actor) {
+    actor->sched_blocked = 1;
+    pal_cond_broadcast(sched->cond);
+    return actor->stop_interrupted ? actor->wait_wake_id : 0;
+}
+
+/* Files `actor`, which its worker or its holder leaves on a wait, `sched->mutex` held: queued
+ * for its resume when a wake came for it while it was theirs -- kqvm_scheduler_wake, or one
+ * that named the very wait it is in (kqvm_scheduler_wake_wait, kqvm_actor_end_wait_timed_out)
+ * --, else parked (kqvm_scheduler_park_locked, whose result this returns). A wake asked for
+ * another wait, one that ended while the actor ran, is dropped here. A deadline's is posted as
+ * any end of a wait is (`wait_outcome`), for the worker that takes the actor to write. */
+static uint64_t kqvm_scheduler_file_waiting_locked(kqvm_scheduler_t* sched, kqvm_actor_t* actor) {
+    uint64_t asked = actor->sched_wake_asked_id;
+    uint64_t timed_out = actor->sched_timeout_asked_id;
+    actor->sched_wake_asked_id = 0;
+    actor->sched_timeout_asked_id = 0;
+    if (asked != 0 && asked == actor->wait_wake_id) {
+        actor->sched_resume_pending = 1;
+    }
+    if (timed_out != 0 && timed_out == actor->wait_wake_id) {
+        actor->wait_outcome.kind = KQVM_WAIT_TIMED_OUT;
+        actor->sched_resume_pending = 1;
+    }
     if (actor->sched_resume_pending) {
         kqvm_scheduler_enqueue_locked(sched, actor);
-    } else {
-        actor->sched_blocked = 1;
-        pal_cond_broadcast(sched->cond);
+        return 0;
     }
+    return kqvm_scheduler_park_locked(sched, actor);
+}
+
+void kqvm_scheduler_release_waiting(kqvm_scheduler_t* sched, kqvm_actor_t* actor) {
+    uint64_t wake = 0;
+    pal_mutex_lock(sched->mutex);
+    actor->sched_running = 0;
+    wake = kqvm_scheduler_file_waiting_locked(sched, actor);
     pal_mutex_unlock(sched->mutex);
+    if (wake != 0) {
+        kqvm_actor_wake_stopped(sched->registry, actor, wake);
+    }
 }
 
 void kqvm_scheduler_release_hold(kqvm_scheduler_t* sched, kqvm_actor_t* actor) {
@@ -248,6 +282,33 @@ static void kqvm_capstress_count(int made, const char* why) {
 }
 #endif
 
+/* The CPU fields the end of a wait sets, written by the thread that runs `actor` next. */
+static void kqvm_actor_apply_wait_outcome(kqvm_actor_t* actor) {
+    kqvm_cpu_t* cpu = &actor->cpu;
+    const kqvm_wait_outcome_t* o = &actor->wait_outcome;
+    switch (o->kind) {
+    case KQVM_WAIT_NONE:
+        return;
+    case KQVM_WAIT_REPLY:
+        cpu->r[o->dest_reg] = o->value;
+        break;
+    case KQVM_WAIT_NATIVE_REPLY:
+        cpu->pending_wait_native_value = o->value;
+        cpu->os_error_kind = o->os_error_kind;
+        cpu->os_error_code = o->os_error_code;
+        break;
+    case KQVM_WAIT_FAILED:
+        cpu->pending_wait_faulted = 1;
+        cpu->pending_wait_failure = o->value;
+        break;
+    case KQVM_WAIT_TIMED_OUT:
+        cpu->pending_wait_timed_out = 1;
+        break;
+    }
+    cpu->has_pending_wait = 0;
+    actor->wait_outcome.kind = KQVM_WAIT_NONE;
+}
+
 /* Takes `actor`, which follows `prev` in `sched`'s queue (NULL: it is the head), out of the
  * queue and claims it (`sched_running`), `sched->mutex` held; `*resume` and `*stopped` say how
  * kqvm_scheduler_run_taken runs it. */
@@ -266,6 +327,9 @@ static void kqvm_scheduler_take_locked(kqvm_scheduler_t* sched, kqvm_actor_t* pr
     actor->sched_running = 1;
     *resume = actor->sched_resume_pending;
     actor->sched_resume_pending = 0;
+    if (*resume) {
+        kqvm_actor_apply_wait_outcome(actor);
+    }
     *stopped = actor->state == KQVM_ACTOR_STOPPED; /* kqvm_actor_terminate, under this lock */
 }
 
@@ -470,15 +534,19 @@ static void kqvm_scheduler_run_taken(kqvm_scheduler_t* sched, kqvm_actor_t* acto
          * wakeup would be silently lost forever. Otherwise (the
          * ordinary case), park as usual.
          */
-        if (actor->sched_resume_pending) {
-            kqvm_scheduler_enqueue_locked(sched, actor);
-        } else {
-            actor->sched_blocked = 1;
-            pal_cond_broadcast(sched->cond);
-        }
+        uint64_t wake = kqvm_scheduler_file_waiting_locked(sched, actor);
         pal_mutex_unlock(sched->mutex);
+        if (wake != 0) {
+            kqvm_actor_wake_stopped(sched->registry, actor, wake);
+        }
         return;
     }
+    /* A wake that came while it ran, for a wait it is no longer in: forgotten, or the next
+     * dispatch would resume a message that is over. */
+    actor->sched_resume_pending = 0;
+    actor->sched_wake_asked_id = 0;
+    actor->sched_timeout_asked_id = 0;
+    actor->wait_outcome.kind = KQVM_WAIT_NONE;
     if (sched->pending > 0) {
         sched->pending--;
     }
@@ -546,11 +614,13 @@ int kqvm_actor_is_alive(kqvm_actor_registry_t* reg, kqvm_actor_t* actor) {
     return alive;
 }
 
-void kqvm_actor_clear_stop_interrupted(kqvm_actor_registry_t* reg, kqvm_actor_t* actor) {
+int kqvm_actor_take_stop_interrupted(kqvm_actor_registry_t* reg, kqvm_actor_t* actor) {
     kqvm_scheduler_t* sched = kqvm_actor_dispatch_scheduler(reg, actor);
     if (sched != NULL) pal_mutex_lock(sched->mutex);
+    int was_set = actor->stop_interrupted;
     actor->stop_interrupted = 0;
     if (sched != NULL) pal_mutex_unlock(sched->mutex);
+    return was_set;
 }
 
 /* The message that asked the actor to stop (`self.stop()`), or its `onStop`,
@@ -701,12 +771,89 @@ int kqvm_scheduler_start(kqvm_scheduler_t* sched, size_t worker_count) {
     return started == worker_count;
 }
 
+static void kqvm_scheduler_wake_locked(kqvm_scheduler_t* sched, kqvm_actor_t* actor) {
+    /* Parked, or still with its worker on the way to park. Otherwise it is queued for its resume
+     * already, or waits for nothing, and a late wake must resume nothing. The caller holds the
+     * one claim on the wait it ends (the registry's entry): this wake names no wait. */
+    if (actor->sched_blocked || actor->sched_running) {
+        actor->sched_blocked = 0;
+        actor->sched_resume_pending = 1;
+        kqvm_scheduler_enqueue_locked(sched, actor);
+    }
+}
+
 void kqvm_scheduler_wake(kqvm_scheduler_t* sched, kqvm_actor_t* actor) {
     pal_mutex_lock(sched->mutex);
-    actor->sched_blocked = 0;
-    actor->sched_resume_pending = 1;
-    kqvm_scheduler_enqueue_locked(sched, actor);
+    kqvm_scheduler_wake_locked(sched, actor);
     pal_mutex_unlock(sched->mutex);
+}
+
+void kqvm_actor_end_wait(kqvm_scheduler_t* sched, kqvm_actor_t* actor, const kqvm_wait_outcome_t* outcome) {
+    if (sched == NULL) {   /* no worker: the caller's thread is the one that runs the actor */
+        actor->wait_outcome = *outcome;
+        kqvm_actor_apply_wait_outcome(actor);
+        return;
+    }
+    pal_mutex_lock(sched->mutex);
+    /* parked, on its way to park, or queued already for a resume another wake asked */
+    if (actor->sched_blocked || actor->sched_running || actor->sched_resume_pending) {
+        actor->wait_outcome = *outcome;
+        kqvm_scheduler_wake_locked(sched, actor);
+    }
+    pal_mutex_unlock(sched->mutex);
+}
+
+void kqvm_scheduler_wake_wait(kqvm_scheduler_t* sched, kqvm_actor_t* actor, uint64_t wake_id) {
+    pal_mutex_lock(sched->mutex);
+    if (actor->sched_blocked) {
+        /* parked: `wait_wake_id` is readable (its doc comment, actor.h) */
+        if (actor->wait_wake_id == wake_id) {
+            kqvm_scheduler_wake_locked(sched, actor);
+        }
+    } else if (actor->sched_running && wake_id > actor->sched_wake_asked_id) {
+        /* with its worker: on the way to park on that wait, or past it already, which only its
+         * worker can tell (kqvm_scheduler_file_waiting_locked). One wait is kept of those asked,
+         * the one the actor may still be in: these wakes come from any thread, late or not, and
+         * each names a gate, minted as its await first waits -- the latest minted. */
+        actor->sched_wake_asked_id = wake_id;
+    }
+    pal_mutex_unlock(sched->mutex);
+}
+
+void kqvm_actor_end_wait_timed_out(kqvm_scheduler_t* sched, kqvm_actor_t* actor, uint64_t wake_id) {
+    kqvm_wait_outcome_t outcome = {0};
+    outcome.kind = KQVM_WAIT_TIMED_OUT;
+    if (sched == NULL) {   /* no worker: the caller's thread is the one that runs the actor */
+        actor->wait_outcome = outcome;
+        kqvm_actor_apply_wait_outcome(actor);
+        return;
+    }
+    pal_mutex_lock(sched->mutex);
+    if (actor->sched_blocked) {
+        if (actor->wait_wake_id == wake_id) {
+            actor->wait_outcome = outcome;
+            kqvm_scheduler_wake_locked(sched, actor);
+        }
+    } else if (actor->sched_running) {
+        /* with its worker, which decides as it files the actor. Deadlines are delivered one at a
+         * time, each after its claim in the registry, and a wait's claim is gone before the actor
+         * starts another wait: the last one asked is the one it may still be in. */
+        actor->sched_timeout_asked_id = wake_id;
+    } else if (actor->sched_resume_pending && actor->wait_wake_id == wake_id) {
+        /* woken from that wait already -- by a reply of any actor -- and queued for its resume,
+         * which no worker took yet: it resumes on its deadline instead. Dropped here, the
+         * deadline would be lost: the actor would look at its futures and wait again, with no
+         * timer left to end the wait. */
+        actor->wait_outcome = outcome;
+    }
+    pal_mutex_unlock(sched->mutex);
+}
+
+void kqvm_actor_wake_stopped(kqvm_actor_registry_t* reg, kqvm_actor_t* actor, uint64_t correlation_id) {
+    kqvm_scheduler_t* sched = kqvm_actor_dispatch_scheduler(reg, actor);
+    if (sched != NULL && kqvm_actor_registry_timeout_waiter(reg, correlation_id, actor, 0)) {
+        kqvm_scheduler_wake(sched, actor);
+    }
 }
 
 /* ---- Actor timers (vm/dev 15.15) --------------------------------------------
@@ -1018,8 +1165,12 @@ static void kqvm_timer_manager_notify_change(kqvm_timer_manager_t* tm) {
  * lazily, on the RECEIVING actor's own heap, only once this message
  * actually runs (kqvm_actor_begin_message, below) -- keeps heap
  * allocation off the timer thread, which owns no actor heap.
+ * A `periodic` timer's firing is not posted while one of it still waits in the
+ * mailbox (kqvm_actor_mailbox_post_timer): a hook slower than its period does
+ * not pile its firings up ahead of the actor's other messages.
  */
-static void kqvm_timer_deliver_fire(kqvm_timer_manager_t* tm, uint64_t actor_id, uint32_t name_idx, uint64_t epoch) {
+static void kqvm_timer_deliver_fire(kqvm_timer_manager_t* tm, uint64_t actor_id, uint32_t name_idx, uint64_t epoch,
+                                    uint64_t due_ns, int periodic) {
     kqvm_actor_registry_t* reg = tm->registry;
     kqvm_actor_t* actor = kqvm_actor_lookup(reg, actor_id);
     if (actor == NULL) {
@@ -1068,10 +1219,18 @@ static void kqvm_timer_deliver_fire(kqvm_timer_manager_t* tm, uint64_t actor_id,
         return;
     }
     /* it arrives at its deadline: an image writes that instant as its first arrival; it runs under
-     * the epoch of the instance that armed it only */
-    kqvm_actor_mailbox_post_recorded_and_schedule(kqvm_actor_dispatch_scheduler(reg, actor), actor, target, NULL, 0,
-                                                 KQVM_ACTOR_NO_SENDER, KQVM_ACTOR_MSG_CALL, 0, name_idx,
-                                                 pal_time_wall_ms(), NULL, 0, epoch, NULL, NULL);
+     * the epoch of the instance that armed it only, and after the firings due before it */
+    kqvm_scheduler_t* sched = kqvm_actor_dispatch_scheduler(reg, actor);
+    if (sched == NULL) {
+        kqvm_actor_mailbox_post_timer(actor, target, name_idx, pal_time_wall_ms(), epoch, due_ns, periodic);
+        return;
+    }
+    pal_mutex_lock(sched->mutex);
+    if (kqvm_actor_mailbox_post_timer(actor, target, name_idx, pal_time_wall_ms(), epoch, due_ns, periodic)) {
+        sched->pending++;
+        kqvm_scheduler_enqueue_locked(sched, actor);
+    }
+    pal_mutex_unlock(sched->mutex);
 }
 
 /* Timer-thread callback for an KQVM_TIMER_KIND_INTERNAL_WAIT entry (the
@@ -1086,11 +1245,8 @@ static void kqvm_timer_deliver_fire(kqvm_timer_manager_t* tm, uint64_t actor_id,
  * exactly once" contract kqvm_actor_registry_timeout_waiter documents.
  * Winning it means this actor is genuinely still waiting: deliver the
  * timeout the same way kqvm_actor_registry_complete_reply delivers an
- * ordinary reply (set the CPU field, then wake on whichever scheduler
- * actually dispatches this actor), safe for the identical reason that
- * function's own doc comment gives (the waiter is `sched_blocked`, only
- * reachable via this claim, until kqvm_scheduler_wake's own mutex makes
- * these writes visible).
+ * ordinary reply (kqvm_actor_end_wait, on whichever scheduler actually
+ * dispatches this actor).
  */
 static void kqvm_timer_deliver_timeout(kqvm_timer_manager_t* tm, uint64_t actor_id, uint64_t correlation_id) {
     kqvm_actor_registry_t* reg = tm->registry;
@@ -1102,12 +1258,11 @@ static void kqvm_timer_deliver_timeout(kqvm_timer_manager_t* tm, uint64_t actor_
     if (!kqvm_actor_registry_timeout_waiter(reg, correlation_id, actor, -1)) {
         return;
     }
-    actor->cpu.pending_wait_timed_out = 1;
-    actor->cpu.has_pending_wait = 0;
-    struct kqvm_scheduler* dispatch = (actor->pool != NULL) ? actor->pool : reg->scheduler;
-    if (dispatch != NULL) {
-        kqvm_scheduler_wake(dispatch, actor);
-    }
+    /* The claim is the deadline's, but the actor is not always parked on that wait: one in a
+     * `_timeout` await is also woken by the replies of any actor, and may be running -- to look
+     * at its futures again, or past the await already. So the end names the wait
+     * (kqvm_actor_end_wait_timed_out). */
+    kqvm_actor_end_wait_timed_out((actor->pool != NULL) ? actor->pool : reg->scheduler, actor, correlation_id);
 }
 
 /* One step of the manager at `now`, `tm->mutex` held: the earliest entry taken when it is due
@@ -1142,6 +1297,8 @@ static int kqvm_timer_manager_step_locked(kqvm_timer_manager_t* tm, uint64_t now
     uint64_t fire_actor_id = top->actor_id;
     uint32_t fire_name_idx = top->name_idx;
     uint64_t fire_epoch = top->epoch;
+    uint64_t fire_due_ns = top->deadline_ns;
+    int fire_periodic = top->periodic;
     uint64_t fire_correlation_id = top->correlation_id;
     void* fire_payload = top->payload;
     int track_in_flight = 0;
@@ -1187,7 +1344,7 @@ static int kqvm_timer_manager_step_locked(kqvm_timer_manager_t* tm, uint64_t now
      * comment just above).
      */
     if (fire_kind == KQVM_TIMER_KIND_USER) {
-        kqvm_timer_deliver_fire(tm, fire_actor_id, fire_name_idx, fire_epoch);
+        kqvm_timer_deliver_fire(tm, fire_actor_id, fire_name_idx, fire_epoch, fire_due_ns, fire_periodic);
     } else if (fire_kind == KQVM_TIMER_KIND_REPLY_DEADLINE) {
         kqvm_actor_registry_expire_reply(tm->registry, fire_correlation_id);
     } else if (fire_kind == KQVM_TIMER_KIND_NATIVE_DONE) {
@@ -1361,6 +1518,44 @@ int kqvm_timer_manager_schedule_delayed(kqvm_timer_manager_t* tm, uint64_t actor
 int kqvm_timer_manager_schedule_late(kqvm_timer_manager_t* tm, uint64_t actor_id, const uint8_t* name,
                                      uint32_t name_len, uint64_t interval_ms, int periodic, uint64_t late_ms) {
     return kqvm_timer_schedule_at(tm, actor_id, name, name_len, interval_ms, periodic, 0, late_ms);
+}
+
+int kqvm_timer_manager_fire_due(kqvm_timer_manager_t* tm, uint64_t actor_id, const uint8_t* name, uint32_t name_len,
+                                uint64_t late_ms) {
+    if (kqvm_det_on()) {
+        /* the deterministic mode fires on its virtual clock, between messages */
+        return kqvm_timer_manager_schedule_late(tm, actor_id, name, name_len, 0, 0, late_ms);
+    }
+    kqvm_actor_t* armer = tm->registry != NULL ? kqvm_actor_lookup(tm->registry, actor_id) : NULL;
+    uint64_t epoch = armer != NULL ? kqvm_actor_epoch_of(armer) : 0;
+    pal_mutex_lock(tm->mutex);
+    if (tm->manual) {
+        /* the test bench's clock decides when it is due */
+        pal_mutex_unlock(tm->mutex);
+        return kqvm_timer_manager_schedule_late(tm, actor_id, name, name_len, 0, 0, late_ms);
+    }
+    if (tm->shut_down) {
+        pal_mutex_unlock(tm->mutex);
+        return 1;
+    }
+    uint32_t name_idx = kqvm_timer_intern_name(tm, name, name_len);
+    if (name_idx == 0) {
+        pal_mutex_unlock(tm->mutex);
+        return 0;
+    }
+    kqvm_timer_entry_t* existing = kqvm_timer_active_find(tm, actor_id, name_idx);
+    if (existing != NULL) {
+        existing->cancelled = 1;      /* replaced, as an arming replaces it */
+        kqvm_timer_active_remove(tm, existing);
+    }
+    uint64_t now = kqvm_clock_monotonic_ns();
+    uint64_t late_ns = late_ms > now / 1000000ULL ? now : late_ms * 1000000ULL;
+    pal_mutex_unlock(tm->mutex);
+    kqvm_timer_deliver_fire(tm, actor_id, name_idx, epoch, now - late_ns, 0);
+    if (existing != NULL) {
+        kqvm_timer_manager_notify_change(tm);
+    }
+    return 1;
 }
 
 /* The user timers' deadlines again from the test bench's clock, the heap made again and its thread
@@ -1766,7 +1961,7 @@ int kqvm_det_step(kqvm_actor_registry_t* reg, uint64_t limit_ns) {
     return 1;
 }
 
-void kqvm_det_wait(kqvm_actor_registry_t* reg, uint64_t deadline_ns) {
+static void kqvm_det_wait_with(kqvm_actor_registry_t* reg, uint64_t deadline_ns, int has_seen, uint64_t seen) {
     int stepped = kqvm_det_step(reg, deadline_ns == 0 ? UINT64_MAX : deadline_ns);
     if (stepped == 2) {
         /* A blocking call's thread ends it and wakes the replies' waiters: a short real wait, the
@@ -1779,7 +1974,10 @@ void kqvm_det_wait(kqvm_actor_registry_t* reg, uint64_t deadline_ns) {
         uint64_t t0 = pal_time_monotonic_ns();
         if (slice > 0) {
             pal_mutex_lock(reg->mutex);
-            pal_cond_timedwait(reg->reply_cond, reg->mutex, t0 + slice);
+            /* a change announced since the waiter looked: no wait, the waiter looks again */
+            if (!has_seen || reg->reply_generation == seen) {
+                pal_cond_timedwait(reg->reply_cond, reg->mutex, t0 + slice);
+            }
             pal_mutex_unlock(reg->mutex);
         }
         uint64_t spent = pal_time_monotonic_ns() - t0;
@@ -1794,4 +1992,12 @@ void kqvm_det_wait(kqvm_actor_registry_t* reg, uint64_t deadline_ns) {
             (unsigned long long)kqvm_det_seed());
     fflush(stderr);
     exit(1);
+}
+
+void kqvm_det_wait(kqvm_actor_registry_t* reg, uint64_t deadline_ns) {
+    kqvm_det_wait_with(reg, deadline_ns, 0, 0);
+}
+
+void kqvm_det_wait_since(kqvm_actor_registry_t* reg, uint64_t deadline_ns, uint64_t seen) {
+    kqvm_det_wait_with(reg, deadline_ns, 1, seen);
 }

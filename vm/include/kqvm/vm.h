@@ -221,6 +221,7 @@ typedef struct kqvm_vm {
      * and how many times in a row -- an allocation that keeps failing is the exhaustion it is */
     const uint32_t* compact_retry_pc;
     int compact_retry_count;
+    uint8_t between_instructions;   /* a collection run at a safepoint: `pc` is the next instruction */
     /* the slot an actor wait's reply goes to (`acallw`, `fwait`): the engine delivers it through the CPU's
      * register KQVM_WAIT_REG -- it has 19, and a slot index past them was written beyond `cpu->r`
      * (257_actor_records under ASan) */
@@ -265,8 +266,9 @@ typedef struct kqvm_vm {
  * the slots take the stack region, the call stack is allocated. */
 int kqvm_vm_init(kqvm_vm_t* vm, kqvm_cpu_t* cpu, const kqvm_prog_t* prog);
 
-/* The trace switches (KQVM_TRACE_LOAD, KQVM_TRACE_CAST, KQVM_TRACE_ACTORS, KQVM_TRACE_GC), read once by kqvm_vm_init:
- * a lazy read at the first use raced between the workers (TSan). */
+/* The trace switches (KQVM_TRACE_LOAD, KQVM_TRACE_CAST, KQVM_TRACE_ACTORS, KQVM_TRACE_GC), read once, by the first
+ * kqvm_vm_init of the process: a lazy read at the first use raced between the workers, and
+ * a read at each kqvm_vm_init raced with the workers of a previous registry (TSan). */
 extern int kqvm_trace_load;
 extern int kqvm_trace_cast;
 extern int kqvm_trace_actors;
@@ -314,6 +316,12 @@ uint64_t kqvm_vm_object_vtable_word(kqvm_vm_t* vm, uint64_t addr);
  * class's secondary table for that base (an interface, a later base). NULL when `named` is
  * not a base of the object's class or the rank is past its table. */
 const kqvm_fn_t* kqvm_vm_method_through(kqvm_vm_t* vm, uint64_t start, kqvm_type_id_t named, uint32_t rank);
+/* The function the method id `method_id` (a vtable slot with bit 63, a rank in a named type with
+ * bits 63 and 59, or a function reference) names in an object of class `class_id`, NULL if none:
+ * found in `vm`'s own tables, built there on first use, with no object read. What a VM asks of
+ * a class whose instance another thread owns -- the actor a message goes to: that actor's VM and
+ * heap are its worker's alone, and its tables grow while it runs. */
+const kqvm_fn_t* kqvm_vm_class_method(kqvm_vm_t* vm, kqvm_type_id_t class_id, uint64_t method_id);
 /* The composite of type `t` whose bytes are at `src`, into the slots at `d` (its tag slot, then
  * its payload); a reply delivered as a register value (a composite by its address) into the
  * destination slot's payload (cpu.c). */

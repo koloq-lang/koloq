@@ -851,6 +851,56 @@ uint64_t kqvm_actor_new_remote_exception(kqvm_cpu_t* cpu, const char* type_name,
     return exc;
 }
 
+/* The type of the field `name` of the class `type`, its parents' first; 0 when it has none. */
+static kqvm_type_id_t kqvm_actor_field_type_named(const kqvm_rtti_table_t* rtti, kqvm_type_id_t type, const char* name) {
+    const kqvm_type_desc_t* d = kqvm_rtti_get(rtti, type);
+    if (d == NULL) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < d->parent_count; i++) {
+        kqvm_type_id_t t = kqvm_actor_field_type_named(rtti, d->parent_type_ids[i], name);
+        if (t != 0) {
+            return t;
+        }
+    }
+    for (uint32_t i = 0; i < d->field_count; i++) {
+        const char* f = kqvm_rtti_string(rtti, d->fields[i].name_idx);
+        if (f != NULL && strcmp(f, name) == 0) {
+            return d->fields[i].type_id;
+        }
+    }
+    return 0;
+}
+
+uint64_t kqvm_actor_new_unreachable_exception(kqvm_cpu_t* cpu, kqvm_actor_registry_t* reg, uint64_t proxy,
+                                             const char* message, const char* target, const char* detail,
+                                             int handled) {
+    static const char root_class[] = "root_ActorUnreachableException";
+    char chosen[256];
+    const char* type_name = root_class;
+    if (kqvm_actor_proxy_unreachable_class(reg, proxy, chosen, sizeof chosen)) {
+        /* checked when it was given; checked again here, for this program's own types */
+        kqvm_type_id_t t = kqvm_rtti_find_type_by_name(cpu->rtti, chosen);
+        kqvm_type_id_t base = kqvm_rtti_find_type_by_name(cpu->rtti, root_class);
+        if (t != 0 && base != 0 && kqvm_rtti_is_from(cpu->rtti, t, base)) {
+            type_name = chosen;
+        }
+    }
+    uint64_t exc = kqvm_actor_new_remote_exception(cpu, type_name, message, target, detail);
+    kqvm_type_id_t type = 0;
+    int64_t off = -1;
+    if (exc != 0 && kqvm_heap_object_type_at(cpu->mem, exc, &type)) {
+        kqvm_type_id_t ft = kqvm_actor_field_type_named(cpu->rtti, type, "handled");
+        if (ft != 0 && kqvm_rtti_is_enum(cpu->rtti, ft) && kqvm_rtti_field_offset_by_name(cpu->rtti, type, "handled", &off)) {
+            int32_t v = (int32_t)handled;   /* an enum value is a plain int32 */
+            kqvm_mem_global_lock(cpu->mem, exc);
+            memcpy(kqvm_mem_ptr(cpu->mem, exc + (uint64_t)off), &v, sizeof v);
+            kqvm_mem_global_unlock(cpu->mem, exc);
+        }
+    }
+    return exc;
+}
+
 static int kqvm_actor_throw_remote(kqvm_cpu_t* cpu, uint8_t opcode, const char* type_name, const char* message,
                                   const char* target, const char* detail) {
     uint64_t exc = kqvm_actor_new_remote_exception(cpu, type_name, message, target, detail);
@@ -866,8 +916,15 @@ int kqvm_actor_throw_uncrossable(kqvm_cpu_t* cpu, uint8_t opcode) {
     uint8_t refusal = cpu->post_refusal;
     cpu->post_refusal = KQVM_REFUSAL_CROSSING;
     if (refusal == KQVM_REFUSAL_UNREACHABLE) {
-        return kqvm_actor_throw_remote(cpu, opcode, "root_ActorUnreachableException",
-                                      "the actor's node cannot be reached: no link to it", cpu->crossing_refused, "");
+        uint64_t exc = kqvm_actor_new_unreachable_exception(cpu, cpu->actor_registry, cpu->refused_proxy,
+                                                            "the actor's node cannot be reached: no link to it",
+                                                            cpu->crossing_refused, "", KQVM_UNREACHABLE_NOT_SENT);
+        if (exc == 0 || !kqvm_raise_or_propagate(cpu, exc)) {
+            cpu->fault_opcode = opcode;
+            cpu->status = KQVM_STATUS_FAULTED;
+            return 0;
+        }
+        return 1;
     }
     if (refusal == KQVM_REFUSAL_STALE) {
         return kqvm_actor_throw_remote(cpu, opcode, "root_StaleReferenceException",
@@ -951,6 +1008,7 @@ static int kqvm_vm_proxy_post(kqvm_cpu_t* cpu, uint64_t target_id, uint64_t meth
         return KQVM_POST_REFUSED;
     }
     cpu->post_refusal = KQVM_REFUSAL_UNREACHABLE;
+    cpu->refused_proxy = target_id;
     return KQVM_POST_UNCROSSABLE;
 }
 
@@ -1413,9 +1471,16 @@ static int kqvm_vm_actor_offer(kqvm_cpu_t* cpu, kqvm_actor_t* target, uint64_t t
     return KQVM_POST_DONE;
 }
 
-/* Whether `method` of `target` gives a stream: its result is a `stream<T>` (a STREAM descriptor). */
-static int kqvm_vm_call_gives_stream(kqvm_cpu_t* cpu, kqvm_actor_t* target, uint64_t method) {
-    const kqvm_fn_t* fn = target->vm != NULL ? kqvm_vm_actor_method_fn(target, method) : NULL;
+/* Whether `method` of `target` gives a stream: its result is a `stream<T>` (a STREAM descriptor).
+ * Asked by the sender, on its own thread, while the target's worker may be running the target: the
+ * method is found from the target's class in the SENDER's VM (kqvm_vm_class_method), never in the
+ * target's -- its tables of virtual methods, its instance's first word and its heap's existence
+ * (`heap_released`) are written by its worker as it runs, restarts and stops (TSan: two workers in
+ * kqvm_vm_vtable_index and kqvm_vm_method_through, tables freed under the reader). The class of
+ * an actor never changes (`class_type_id`, set by its spawn). */
+static int kqvm_vm_call_gives_stream(kqvm_vm_t* vm, kqvm_actor_t* target, uint64_t method) {
+    kqvm_cpu_t* cpu = vm->cpu;
+    const kqvm_fn_t* fn = kqvm_vm_class_method(vm, target->class_type_id, method);
     if (fn == NULL || fn->return_type < KQVM_USER_TYPE_ID_START) return 0;
     const kqvm_type_desc_t* desc = kqvm_rtti_get(cpu->rtti, fn->return_type);
     return desc != NULL && desc->kind == KQVM_TDK_FUTURE && desc->is_stream;
@@ -1461,7 +1526,7 @@ int kqvm_vm_actor_post(kqvm_vm_t* vm, uint64_t target_id, uint64_t method, const
         kqvm_actor_registry_set_reply_target(cpu->actor_registry, correlation, target_id);
     }
     /* a call that opens a stream is cold: held in its stream, sent at the stream's first read */
-    if (kind == KQVM_ACTOR_MSG_ASYNC && correlation != 0 && kqvm_vm_call_gives_stream(cpu, target, method)) {
+    if (kind == KQVM_ACTOR_MSG_ASYNC && correlation != 0 && kqvm_vm_call_gives_stream(vm, target, method)) {
         struct kqvm_cancel_token* held_cancel = NULL;
         struct kqvm_call_context* held_ctx = kqvm_actor_context_for_send(cpu, kind, correlation, &held_cancel);
         kqvm_actor_held_call_t call;

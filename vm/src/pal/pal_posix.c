@@ -336,26 +336,39 @@ size_t pal_tz_windows_key(char* buf, size_t buf_cap) {
 }
 
 size_t pal_sys_user_name(char* buf, size_t buf_cap) {
-    const char* name = getlogin();
-    if (name == NULL || name[0] == '\0') {
-        struct passwd* pw = getpwuid(getuid());
-        name = (pw != NULL) ? pw->pw_name : NULL;
+    /* The name of the account the process runs as: its effective uid's entry
+     * in the user database. Not getlogin(), which gives the session's login
+     * name (the audit login uid, or the controlling terminal's utmp entry):
+     * after a `su`, or in a session opened from a root context, that is
+     * another account than the process's. Nor USER or LOGNAME, which anyone
+     * may set. A uid with no entry gives 0, and sys.user_name() throws.
+     */
+    long size_max = sysconf(_SC_GETPW_R_SIZE_MAX);
+    size_t cap = (size_max > 0) ? (size_t)size_max : 1024;
+    for (;;) {
+        char* scratch = malloc(cap);
+        if (scratch == NULL) {
+            return 0;
+        }
+        struct passwd entry;
+        struct passwd* found = NULL;
+        int err = getpwuid_r(geteuid(), &entry, scratch, cap, &found);
+        if (err == ERANGE && cap < ((size_t)1 << 20)) {
+            free(scratch);
+            cap *= 2;
+            continue;
+        }
+        size_t len = 0;
+        if (err == 0 && found != NULL && found->pw_name != NULL) {
+            len = strlen(found->pw_name);
+            if (len > buf_cap) {
+                len = buf_cap;
+            }
+            memcpy(buf, found->pw_name, len);
+        }
+        free(scratch);
+        return len;
     }
-    if (name == NULL || name[0] == '\0') {
-        name = getenv("USER");
-    }
-    if (name == NULL || name[0] == '\0') {
-        name = getenv("USERNAME");
-    }
-    if (name == NULL) {
-        return 0;
-    }
-    size_t len = strlen(name);
-    if (len > buf_cap) {
-        len = buf_cap;
-    }
-    memcpy(buf, name, len);
-    return len;
 }
 
 size_t pal_sys_home_dir(char* buf, size_t buf_cap) {
@@ -1351,9 +1364,28 @@ FILE* pal_fopen_read_write(const char* path) {
     return f;
 }
 
-/* mkdir -p, as os.makedirs(path, exist_ok=True): each prefix in turn, EEXIST
- * tolerated, any other failure fatal at once. Each directory created gets
- * `mode` (masked by the umask). */
+/* mkdir(path), an existing directory accepted -- a link to one too -- but not
+ * a file or anything else that is not a directory there. Its cause is the one
+ * of mkdir -p: EEXIST for the last element, ENOTDIR for a parent. */
+static int pal_posix_mkdir_existing_ok(const char* path, mode_t mode, int parent) {
+    if (mkdir(path, mode) == 0) {
+        return 1;
+    }
+    if (errno != EEXIST) {
+        return 0;
+    }
+    struct stat st;
+    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        return 1;
+    }
+    errno = parent ? ENOTDIR : EEXIST;
+    return 0;
+}
+
+/* mkdir -p, as os.makedirs(path, exist_ok=True): each prefix in turn, an
+ * existing directory tolerated, any other failure fatal at once -- a file
+ * where a directory goes among them. Each directory created gets `mode`
+ * (masked by the umask). */
 static int pal_posix_mkdir_all(const char* path, mode_t mode) {
     char buf[4096];
     size_t len = strlen(path);
@@ -1366,12 +1398,12 @@ static int pal_posix_mkdir_all(const char* path, mode_t mode) {
             continue;
         }
         buf[i] = '\0';
-        if (buf[0] != '\0' && mkdir(buf, mode) != 0 && errno != EEXIST) {
+        if (buf[0] != '\0' && !pal_posix_mkdir_existing_ok(buf, mode, 1)) {
             return 0;
         }
         buf[i] = '/';
     }
-    return mkdir(buf, mode) == 0 || errno == EEXIST;
+    return pal_posix_mkdir_existing_ok(buf, mode, 0);
 }
 
 int pal_fs_mkdir(const char* path, int parents) {
@@ -1798,10 +1830,18 @@ static int pal_posix_find_program(const char* name, char** envp, const char* cwd
     return found_denied ? EACCES : ENOENT;
 }
 
-pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]) {
+/* pal_process_spawn, and pal_pty_spawn's with `pty_slave` >= 0: the child's side of a
+ * pseudo-terminal, which becomes its three standard streams and the controlling terminal
+ * of a session of its own (spec->stdio and spec->new_group are then not read). */
+static pal_process_t* pal_posix_spawn(const pal_spawn_spec_t* spec, int parent_fds[3], int pty_slave) {
     int child_fds[3];
     int failed = 0;
     for (int i = 0; i < 3; i++) {
+        if (pty_slave >= 0) {
+            child_fds[i] = -1;
+            parent_fds[i] = -1;
+            continue;
+        }
         child_fds[i] = pal_posix_setup_stream(spec->stdio[i], i == 0, &parent_fds[i]);
         if (spec->stdio[i] != PAL_STDIO_INHERIT && child_fds[i] < 0) {
             failed = 1;
@@ -1852,7 +1892,8 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
         fcntl(errpipe[1], F_SETFD, FD_CLOEXEC);
     }
 
-    int own_group = spec->new_group || !isatty(child_fds[0] >= 0 ? child_fds[0] : STDIN_FILENO);
+    /* On a pseudo-terminal the child leads a session, hence a group, of its own. */
+    int own_group = pty_slave >= 0 || spec->new_group || !isatty(child_fds[0] >= 0 ? child_fds[0] : STDIN_FILENO);
 
     char exec_path[4096];
     int not_found = pal_posix_find_program(argv[0], envp, spec->cwd, exec_path, sizeof(exec_path));
@@ -1865,7 +1906,32 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
     if (pid == 0) {
         /* Child. Every failure ends in _exit(127), never exit(): that would
          * flush the parent's inherited stdio buffers a second time. */
-        if (own_group) {
+        if (pty_slave >= 0) {
+            /* A session of its own, whose controlling terminal is the pseudo-terminal: the
+             * terminal's Ctrl-C and hang-up reach it, and it reads the terminal without
+             * being stopped. (setpgid first would make setsid fail: a group's leader
+             * cannot start a session.) */
+            int err = 0;
+            if (setsid() < 0 || ioctl(pty_slave, TIOCSCTTY, 0) != 0) {
+                err = errno;
+            }
+            for (int i = 0; err == 0 && i < 3; i++) {
+                if (dup2(pty_slave, i) < 0) {
+                    err = errno;
+                }
+            }
+            if (err != 0) {
+                if (errpipe[1] >= 0) {
+                    ssize_t unused = write(errpipe[1], &err, sizeof(err));
+                    (void)unused;
+                }
+                _exit(127);
+            }
+            if (pty_slave <= 2) {
+                /* already a standard number: dup2 onto itself did not clear its FD_CLOEXEC */
+                fcntl(pty_slave, F_SETFD, fcntl(pty_slave, F_GETFD) & ~FD_CLOEXEC);
+            }
+        } else if (own_group) {
             setpgid(0, 0);
         }
         if (errpipe[0] >= 0) {
@@ -1944,10 +2010,16 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
     proc->pid = pid;
     proc->own_group = own_group;
     proc->reaped = 0;
-    if (own_group) {
+    if (own_group && pty_slave < 0) {
         setpgid(pid, pid);   /* also here: a kill before the child ran its own setpgid finds the group */
     }
+    /* On a pseudo-terminal the child's setsid made its group, before the exec this spawn
+     * waited for (the exec-failure pipe): the group exists by now. */
     return proc;
+}
+
+pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]) {
+    return pal_posix_spawn(spec, parent_fds, -1);
 }
 
 int pal_process_wait(pal_process_t* p, int32_t* out_code) {
@@ -2018,6 +2090,498 @@ void pal_process_free(pal_process_t* p) {
     free(p);
 }
 
+/* ---- Pseudo-terminals ---------------- */
+/* How long a call waits before it looks again at a hang-up and at the child's end. */
+#define PAL_POSIX_PTY_SLICE_MS 50
+
+struct pal_pty {
+    int master;       /* this process's side, non-blocking; -1 once closed */
+    int keeper;       /* the child's side, held open here while the child runs: without it
+                       * macOS drops what the child wrote and nobody read yet when the child,
+                       * the last to hold that side, ends. -1 once closed */
+    pal_process_t* proc;
+    pthread_mutex_t lock;   /* the four fields below, and the closing of the descriptors */
+    int hung_up;      /* pal_pty_hangup was called */
+    int busy;         /* calls under way on `master` */
+    int ended;        /* the end of the output was read */
+    uint64_t keeper_closed_ns;   /* when `keeper` was closed, the child having ended */
+    pthread_mutex_t take_lock;   /* every read of `master`, and the four fields below: what
+                                  * a wait kept (pal_pty_keep) goes out before what follows */
+    unsigned char* kept;  /* what pal_pty_keep read and no pal_pty_read has given yet */
+    size_t kept_off;      /* the first byte not given */
+    size_t kept_len;      /* the end of what was kept */
+    size_t kept_cap;
+};
+
+int pal_pty_available(void) {
+#if defined(__EMSCRIPTEN__)
+    return 0;
+#else
+    return 1;
+#endif
+}
+
+/* Caller holds t->lock. */
+static void pal_posix_pty_close_locked(pal_pty_t* t) {
+    if (t->master >= 0) {
+        close(t->master);
+        t->master = -1;
+    }
+    if (t->keeper >= 0) {
+        close(t->keeper);
+        t->keeper = -1;
+    }
+}
+
+/* A call on the terminal begins: 0 once hung up. Ended by pal_posix_pty_leave, which closes
+ * the descriptors when a hang-up came meanwhile and this call was the last. */
+static int pal_posix_pty_enter(pal_pty_t* t) {
+    pthread_mutex_lock(&t->lock);
+    int ok = !t->hung_up;
+    if (ok) {
+        t->busy++;
+    }
+    pthread_mutex_unlock(&t->lock);
+    return ok;
+}
+
+static void pal_posix_pty_leave(pal_pty_t* t) {
+    pthread_mutex_lock(&t->lock);
+    t->busy--;
+    if (t->hung_up && t->busy == 0) {
+        pal_posix_pty_close_locked(t);
+    }
+    pthread_mutex_unlock(&t->lock);
+}
+
+static int pal_posix_pty_hung_up(pal_pty_t* t) {
+    pthread_mutex_lock(&t->lock);
+    int r = t->hung_up;
+    pthread_mutex_unlock(&t->lock);
+    return r;
+}
+
+/* Whether the child has ended, without taking its status from pal_process_wait: waitid
+ * with WNOWAIT leaves it to be reaped. A child already reaped has ended. */
+static int pal_posix_pty_child_ended(pal_pty_t* t) {
+    if (t->proc->reaped) {
+        return 1;
+    }
+    siginfo_t info;
+    memset(&info, 0, sizeof(info));
+    int r;
+    do {
+        r = waitid(P_PID, (id_t)t->proc->pid, &info, WEXITED | WNOHANG | WNOWAIT);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) {
+        return errno == ECHILD;
+    }
+    return info.si_pid == t->proc->pid;
+}
+
+/* Waits one slice at most for `events` on the master. The events seen, 0 for none. */
+static short pal_posix_pty_poll(pal_pty_t* t, short events, int ms) {
+    struct pollfd p;
+    p.fd = t->master;
+    p.events = events;
+    p.revents = 0;
+    int r;
+    do {
+        r = poll(&p, 1, ms);
+    } while (r < 0 && errno == EINTR);
+    return r > 0 ? p.revents : 0;
+}
+
+/* Caller holds t->take_lock. What a wait kept, given first: the count, 0 when none is kept. */
+static long pal_posix_pty_take_locked(pal_pty_t* t, void* buf, size_t len) {
+    size_t have = t->kept_len - t->kept_off;
+    if (have == 0) {
+        return 0;
+    }
+    size_t n = have < len ? have : len;
+    memcpy(buf, t->kept + t->kept_off, n);
+    t->kept_off += n;
+    if (t->kept_off == t->kept_len) {
+        t->kept_off = 0;
+        t->kept_len = 0;
+    }
+    return (long)n;
+}
+
+/* Caller holds t->take_lock. One read of `master` that does not wait: the bytes (> 0), 0 at
+ * the end of the terminal (every process has closed the child's side: end of file on macOS,
+ * EIO on Linux), -1 when nothing waits. */
+static long pal_posix_pty_read_master_locked(pal_pty_t* t, void* buf, size_t len) {
+    for (;;) {
+        ssize_t n = read(t->master, buf, len);
+        if (n > 0) {
+            return (long)n;
+        }
+        if (n == 0) {
+            return 0;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        return (errno == EAGAIN || errno == EWOULDBLOCK) ? -1 : 0;
+    }
+}
+
+/* One read that does not wait: what a wait kept, else what the terminal has -- the bytes
+ * (> 0), 0 at its end, -1 when nothing waits. */
+static long pal_posix_pty_read_now(pal_pty_t* t, void* buf, size_t len) {
+    pthread_mutex_lock(&t->take_lock);
+    long n = pal_posix_pty_take_locked(t, buf, len);
+    if (n == 0) {
+        n = pal_posix_pty_read_master_locked(t, buf, len);
+    }
+    pthread_mutex_unlock(&t->take_lock);
+    return n;
+}
+
+/* Whether a wait kept bytes no read has given yet. */
+static int pal_posix_pty_has_kept(pal_pty_t* t) {
+    pthread_mutex_lock(&t->take_lock);
+    int r = t->kept_len > t->kept_off;
+    pthread_mutex_unlock(&t->take_lock);
+    return r;
+}
+
+/* The child has ended and nothing waits: `keeper` goes -- where the end of the terminal is
+ * the last close of the child's side (Linux), what is still on its way arrives, then the
+ * end. When nothing waits two slices later the output has ended all the same: a process
+ * the child left holds the terminal, and is cut off. 1 once ended. */
+static int pal_posix_pty_after_child(pal_pty_t* t) {
+    uint64_t now = pal_time_monotonic_ns();
+    int over = 0;
+    pthread_mutex_lock(&t->lock);
+    if (t->keeper >= 0) {
+        close(t->keeper);
+        t->keeper = -1;
+        t->keeper_closed_ns = now;
+    } else if (now - t->keeper_closed_ns >= 2ULL * PAL_POSIX_PTY_SLICE_MS * 1000000ULL) {
+        over = 1;
+        t->ended = 1;
+    }
+    pthread_mutex_unlock(&t->lock);
+    return over;
+}
+
+/* One step of a read: > 0 the bytes, 0 the end, -1 nothing yet after `ms` at most. */
+static long pal_posix_pty_step(pal_pty_t* t, void* buf, size_t len, int ms) {
+    if (pal_posix_pty_has_kept(t)) {
+        return pal_posix_pty_read_now(t, buf, len);
+    }
+    if (t->ended) {
+        return 0;
+    }
+    short seen = pal_posix_pty_poll(t, POLLIN, ms);
+    if ((seen & POLLNVAL) != 0) {
+        t->ended = 1;
+        return 0;
+    }
+    long n = -1;
+    if (seen != 0) {
+        n = pal_posix_pty_read_now(t, buf, len);
+        if (n > 0) {
+            return n;
+        }
+        if (n == 0) {
+            t->ended = 1;
+            return 0;
+        }
+    }
+    if (!pal_posix_pty_child_ended(t)) {
+        if (seen != 0) {
+            pal_sleep_ms(5);   /* an event without a byte: not a busy loop */
+        }
+        return -1;
+    }
+    /* The child ended: everything it wrote is there, or on its way (Linux). */
+    n = pal_posix_pty_read_now(t, buf, len);
+    if (n > 0) {
+        return n;
+    }
+    if (n == 0) {
+        t->ended = 1;
+        return 0;
+    }
+    if (pal_posix_pty_after_child(t)) {
+        return 0;
+    }
+    if (seen != 0) {
+        pal_sleep_ms(5);
+    }
+    return -1;
+}
+
+long pal_pty_read(pal_pty_t* t, void* buf, size_t len) {
+    if (len == 0 || !pal_posix_pty_enter(t)) {
+        return 0;
+    }
+    long n;
+    for (;;) {
+        if (pal_posix_pty_hung_up(t)) {
+            n = 0;
+            break;
+        }
+        n = pal_posix_pty_step(t, buf, len, PAL_POSIX_PTY_SLICE_MS);
+        if (n >= 0) {
+            break;
+        }
+    }
+    pal_posix_pty_leave(t);
+    return n;
+}
+
+int pal_pty_ready(pal_pty_t* t, int64_t timeout_ms) {
+    if (!pal_posix_pty_enter(t)) {
+        return 1;   /* hung up: a read returns 0 at once */
+    }
+    uint64_t deadline = pal_time_monotonic_ns() + (uint64_t)(timeout_ms < 0 ? 0 : timeout_ms) * 1000000ULL;
+    int ready;
+    for (;;) {
+        if (t->ended || pal_posix_pty_hung_up(t) || pal_posix_pty_has_kept(t)) {
+            ready = 1;
+            break;
+        }
+        uint64_t now = pal_time_monotonic_ns();
+        int64_t left = now >= deadline ? 0 : (int64_t)((deadline - now) / 1000000ULL);
+        short seen = pal_posix_pty_poll(t, POLLIN, left < PAL_POSIX_PTY_SLICE_MS ? (int)left : PAL_POSIX_PTY_SLICE_MS);
+        if ((seen & POLLIN) != 0 || (seen & POLLNVAL) != 0) {
+            ready = 1;
+            break;
+        }
+        if (pal_posix_pty_child_ended(t)) {
+            /* No byte waits and the child has ended: the end, unless a byte is still on
+             * its way -- then one more slice tells, as a read's would. */
+            if (pal_posix_pty_after_child(t)) {
+                ready = 1;
+                break;
+            }
+        }
+        if (pal_time_monotonic_ns() >= deadline) {
+            ready = 0;
+            break;
+        }
+        if (seen != 0) {
+            pal_sleep_ms(5);
+        }
+    }
+    pal_posix_pty_leave(t);
+    return ready;
+}
+
+int pal_pty_write_all(pal_pty_t* t, const void* data, size_t len) {
+    if (!pal_posix_pty_enter(t)) {
+        errno = EPIPE;
+        return 0;
+    }
+    const char* p = (const char*)data;
+    int ok = 1;
+    int cause = 0;
+    while (len > 0) {
+        ssize_t n = write(t->master, p, len);
+        if (n > 0) {
+            p += n;
+            len -= (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            ok = 0;
+            cause = errno;
+            break;
+        }
+        /* No room: the child has not read its input yet. Wait for it, unless nobody is
+         * left to read. */
+        if (pal_posix_pty_hung_up(t)) {
+            ok = 0;
+            cause = EPIPE;
+            break;
+        }
+        if (pal_posix_pty_poll(t, POLLOUT, PAL_POSIX_PTY_SLICE_MS) == 0 && pal_posix_pty_child_ended(t)) {
+            ok = 0;
+            cause = EIO;
+            break;
+        }
+    }
+    pal_posix_pty_leave(t);
+    if (!ok) {
+        errno = cause;
+    }
+    return ok;
+}
+
+/* The most one pal_pty_keep reads: past it, it returns, and the wait looks at the child. */
+#define PAL_POSIX_PTY_KEEP_MAX (1024 * 1024)
+
+void pal_pty_keep(pal_pty_t* t, int64_t timeout_ms) {
+    if (!pal_posix_pty_enter(t)) {
+        pal_sleep_ms(timeout_ms > 0 ? (uint32_t)timeout_ms : 0);
+        return;
+    }
+    int ms = timeout_ms < 0 ? 0 : (timeout_ms > PAL_POSIX_PTY_SLICE_MS ? PAL_POSIX_PTY_SLICE_MS : (int)timeout_ms);
+    short seen = t->ended ? 0 : pal_posix_pty_poll(t, POLLIN, ms);
+    size_t got = 0;
+    if ((seen & POLLNVAL) == 0 && seen != 0) {
+        pthread_mutex_lock(&t->take_lock);
+        while (got < PAL_POSIX_PTY_KEEP_MAX) {
+            if (t->kept_cap - t->kept_len < 4096) {
+                size_t cap = t->kept_cap == 0 ? 65536 : t->kept_cap * 2;
+                unsigned char* grown = (unsigned char*)realloc(t->kept, cap);
+                if (grown == NULL) {
+                    break;   /* no memory to keep more: the child waits, as it would unread */
+                }
+                t->kept = grown;
+                t->kept_cap = cap;
+            }
+            long n = pal_posix_pty_read_master_locked(t, t->kept + t->kept_len, t->kept_cap - t->kept_len);
+            if (n <= 0) {
+                break;   /* nothing more now, or the end: a read tells it, after what was kept */
+            }
+            t->kept_len += (size_t)n;
+            got += (size_t)n;
+        }
+        pthread_mutex_unlock(&t->take_lock);
+    }
+    pal_posix_pty_leave(t);
+    if (got == 0 && seen != 0) {
+        pal_sleep_ms(5);   /* an event without a byte (the end, a hang-up): not a busy loop */
+    }
+}
+
+static int pal_posix_pty_set_size(int fd, int cols, int rows) {
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_col = (unsigned short)cols;
+    ws.ws_row = (unsigned short)rows;
+    return ioctl(fd, TIOCSWINSZ, &ws) == 0;
+}
+
+int pal_pty_resize(pal_pty_t* t, int cols, int rows) {
+    if (cols < 1 || rows < 1 || cols > 32767 || rows > 32767) {
+        errno = EINVAL;
+        return 0;
+    }
+    if (!pal_posix_pty_enter(t)) {
+        errno = EPIPE;
+        return 0;
+    }
+    int ok = pal_posix_pty_set_size(t->master, cols, rows);
+    int cause = errno;
+    pal_posix_pty_leave(t);
+    errno = cause;
+    return ok;
+}
+
+void pal_pty_hangup(pal_pty_t* t) {
+    pthread_mutex_lock(&t->lock);
+    t->hung_up = 1;
+    if (t->busy == 0) {
+        pal_posix_pty_close_locked(t);
+    }
+    pthread_mutex_unlock(&t->lock);
+}
+
+void pal_pty_free(pal_pty_t* t) {
+    if (t != NULL) {
+        pthread_mutex_lock(&t->lock);
+        pal_posix_pty_close_locked(t);
+        pthread_mutex_unlock(&t->lock);
+        pthread_mutex_destroy(&t->lock);
+        pthread_mutex_destroy(&t->take_lock);
+        free(t->kept);
+        free(t);
+    }
+}
+
+pal_process_t* pal_pty_spawn(const pal_spawn_spec_t* spec, int cols, int rows, pal_pty_t** out_pty) {
+    *out_pty = NULL;
+    if (!pal_pty_available()) {
+        errno = ENOSYS;
+        return NULL;
+    }
+    if (cols < 1 || rows < 1 || cols > 32767 || rows > 32767) {
+        errno = EINVAL;
+        return NULL;
+    }
+    pal_pty_t* t = (pal_pty_t*)calloc(1, sizeof(pal_pty_t));
+    if (t == NULL) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    t->master = -1;
+    t->keeper = -1;
+    /* Private from the start, as the pipes are (pal_posix_setup_stream): a child another
+     * thread forks meanwhile must not hold this terminal open. Never this process's
+     * controlling terminal (O_NOCTTY). */
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    int cause = errno;
+    int keeper = -1;
+    if (master >= 0) {
+        /* ptsname's buffer is the C library's own, one for the process: under a lock. */
+        static pthread_mutex_t name_lock = PTHREAD_MUTEX_INITIALIZER;
+        char name[256];
+        name[0] = '\0';
+        pal_fd_set_private(master);
+        int ok = grantpt(master) == 0 && unlockpt(master) == 0;
+        if (ok) {
+            pthread_mutex_lock(&name_lock);
+            const char* shared = ptsname(master);
+            ok = shared != NULL && strlen(shared) < sizeof(name);
+            if (ok) {
+                strcpy(name, shared);
+            }
+            pthread_mutex_unlock(&name_lock);
+        }
+        if (ok) {
+            keeper = open(name, O_RDWR | O_NOCTTY | O_CLOEXEC);
+            ok = keeper >= 0;
+        }
+        /* The size is the terminal's from before the child starts: its first question
+         * gets it. */
+        ok = ok && pal_posix_pty_set_size(keeper, cols, rows);
+        if (ok) {
+            int flags = fcntl(master, F_GETFL);
+            ok = flags >= 0 && fcntl(master, F_SETFL, flags | O_NONBLOCK) == 0;
+        }
+        if (!ok) {
+            cause = errno;
+            if (keeper >= 0) {
+                close(keeper);
+                keeper = -1;
+            }
+            close(master);
+            master = -1;
+        }
+    }
+    if (master < 0) {
+        free(t);
+        errno = cause;
+        return NULL;
+    }
+    int parent_fds[3];
+    pal_process_t* proc = pal_posix_spawn(spec, parent_fds, keeper);
+    if (proc == NULL) {
+        cause = errno;
+        close(keeper);
+        close(master);
+        free(t);
+        errno = cause;
+        return NULL;
+    }
+    t->master = master;
+    t->keeper = keeper;
+    t->proc = proc;
+    pthread_mutex_init(&t->lock, NULL);
+    pthread_mutex_init(&t->take_lock, NULL);
+    *out_pty = t;
+    return proc;
+}
+
 /* ---- Terminal ----------------------- */
 int pal_term_is_atty(int fd) {
     return isatty(fd) != 0;
@@ -2085,21 +2649,31 @@ pal_term_mode_t* pal_term_raw_enter(void) {
     }
     struct termios raw = saved->attr;
     cfmakeraw(&raw);
-    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) {
+    /* CR still reads as NL when the terminal did so. A tty translates a byte when it arrives:
+     * what follows Enter and is not read in raw mode stays for the next reader of stdin, and
+     * with a bare CR Linux never ends that line (macOS processes it again, Linux does not). */
+    raw.c_iflag |= saved->attr.c_iflag & ICRNL;
+    if (tcsetattr(STDIN_FILENO, TCSADRAIN, &raw) != 0) {
         free(saved);
         return NULL;
     }
     return saved;
 }
 
-int pal_term_raw_exit(pal_term_mode_t* saved) {
+int pal_term_raw_exit(pal_term_mode_t* saved, int discard) {
     if (saved == NULL) {
         return 0;
     }
-    tcflush(STDIN_FILENO, TCIFLUSH);
-    int ok = tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved->attr) == 0;
+    if (discard) {
+        tcflush(STDIN_FILENO, TCIFLUSH);
+    }
+    int ok = tcsetattr(STDIN_FILENO, TCSADRAIN, &saved->attr) == 0;
     free(saved);
     return ok;
+}
+
+size_t pal_term_read_min(void) {
+    return 1;
 }
 
 long pal_term_read(char* buf, size_t cap, int64_t timeout_ms) {

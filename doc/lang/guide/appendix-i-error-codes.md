@@ -34,7 +34,7 @@ Contents:
 - [I.8 Classes (KQC-E270–E277)](#i8-classes-kqc-e270e277)
 - [I.9 Loops, exceptions and patterns (KQC-E280–E291)](#i9-loops-exceptions-and-patterns-kqc-e280e291)
 - [I.10 Actors (KQC-E293–E299)](#i10-actors-kqc-e293e299)
-- [I.11 Modules, libraries, interfaces and other rules (KQC-E301–E377)](#i11-modules-libraries-interfaces-and-other-rules-kqc-e301e377)
+- [I.11 Modules, libraries, interfaces and other rules (KQC-E301–E379)](#i11-modules-libraries-interfaces-and-other-rules-kqc-e301e379)
 - [I.12 Unsupported constructs (KQC-E900)](#i12-unsupported-constructs-kqc-e900)
 - [I.13 Warnings (KQC-W001–W100)](#i13-warnings-kqc-w001w100)
 
@@ -1861,6 +1861,7 @@ No function of that name accepts the arguments of the call, or the arguments are
 - `Too many positional arguments: expected at most N, got M` — when the call also names arguments.
 - `Unknown parameter 'name'. Available arguments: a, b`
 - `Parameter count does not match` / `Parameter type does not match` — a call through a function value or a lambda.
+- `'name' is a variable of type T, not a function` (or `an attribute`, `a parameter`) — a call of a name that holds a value of another type. When the name hides a function of the module or a method of the class, the message adds ``: it hides the function 'name' of the module, called as `global.name(...)` `` (or ``the method 'name', called as `self.name(...)` ``), spec 7.5 rule 1.
 - `Wrong number of type arguments for generic function 'name'. Expected N, got M`
 - `Type T does not satisfy constraint C` — a type argument outside the constraint of a type parameter (`<T is int>`).
 - `` the lambda's types could be those of more than one 'ap': write them (`| x : T |`) `` — a lambda without parameter types given to an overloaded function (chapter 29).
@@ -2852,7 +2853,7 @@ The other messages come from `t.cancelAllTimers()` written outside the actor, an
 
 ---
 
-## I.11 Modules, libraries, interfaces and other rules (KQC-E301–E377)
+## I.11 Modules, libraries, interfaces and other rules (KQC-E301–E379)
 
 | Code | Meaning |
 |---|---|
@@ -2931,6 +2932,8 @@ The other messages come from `t.cancelAllTimers()` written outside the actor, an
 | [KQC-E375](#kqc-e375--the-type-of-a-lambdas-parameter-is-known-from-nowhere) | The type of a lambda's parameter is known from nowhere |
 | [KQC-E376](#kqc-e376--a-use-a-compilation-policy-refuses) | A use a compilation policy refuses |
 | [KQC-E377](#kqc-e377--a-compilation-policy-that-is-not-valid) | A compilation policy that is not valid |
+| [KQC-E378](#kqc-e378--a-field-of-a-var-copy-assigned-and-never-read) | A field of a `var` copy assigned and never read |
+| [KQC-E379](#kqc-e379--a---bus-actor-that-cannot-be-written) | A `--bus-actor` that cannot be written |
 
 ### KQC-E301 — Library not found
 
@@ -5286,6 +5289,65 @@ acme.policy.toml:6: error[KQC-E377]: unknown effect "forbid" (allow, deny, host,
 ```
 
 **Fix.** Correct the file at the line given.
+
+### KQC-E378 — A field of a `var` copy assigned and never read
+
+A `var` parameter of a struct or of a tuple is the function's own copy (spec 7.2 rules 2
+and 7): a field assigned through it changes the copy, not what the caller holds. A
+function that assigns a field of such a parameter and never reads the parameter loses what
+it wrote. A field named in the value it is given (`total.ok = total.ok + 1`, as
+`total.ok += 1`) is no reading of the parameter, nor is a local variable of an inner block
+that bears its name.
+
+**Messages**
+- `A field of the var parameter 'NAME' is assigned, and 'NAME' is never read: a struct is copied, the caller's is not changed; return the struct and let the caller assign it, or make 'TYPE' a class`
+- `An element of the var parameter 'NAME' is assigned, and 'NAME' is never read: a tuple is copied, the caller's is not changed; return the tuple and let the caller assign it`
+
+**Example**
+```koloq no-check
+program example
+
+struct Status { ok : int32, fail : int32 }
+
+fn add_status(var total : struct Status, ok : bool) {
+    if ok { total.ok += 1 } else { total.fail += 1 }
+}
+```
+```text
+example.kq:6:13: error[KQC-E378]: A field of the var parameter 'total' is assigned, and 'total' is never read: a struct is copied, the caller's is not changed; return the struct and let the caller assign it, or make 'Status' a class
+```
+
+**Fix.** Return the struct and let the caller assign it
+(`fn add_status(total : struct Status, ok : bool) -> struct Status`, then
+`total = add_status(total, true)`), or declare `Status` as a class: an instance is shared by
+the function and its caller.
+
+### KQC-E379 — A `--bus-actor` that cannot be written
+
+A name `kqc --bus-actor NAME:KIND:CLASS` gives for the program's `bus_data` record
+([`kqo.md`](../../format/kqo.md) §5), which `lang.vm.bus_names()` reads (chapter 144), and
+which kqc cannot write: a value of another form, a name or a kind that holds a separator of
+what the VM gives (tab, line feed, comma, NUL), a name given twice, a class the program and
+its libraries do not have, a class that is no actor, or an actor interface given for a
+class. A class of the program counts whether it is exported or not. `koloq build` passes the
+`[[bus.actor]]` elements of the manifest so, before the configuration schemas read the code:
+a class the program does not have is refused here, before its `KAM-E102`. Nothing is linked.
+
+**Messages**
+- `--bus-actor VALUE: expected NAME:KIND:CLASS`
+- `--bus-actor VALUE: a name or a kind holds a tab, a line feed, a comma or a NUL`
+- `--bus-actor VALUE: the name NAME is already declared`
+- `--bus-actor VALUE: the program has no class CLASS`
+- `--bus-actor VALUE: CLASS is not an actor class`
+- `--bus-actor VALUE: CLASS is an interface, not an actor class`
+
+**Example**
+```text
+error[KQC-E379]: --bus-actor shop.carts:group:Cart: app.Cart is an interface, not an actor class
+```
+
+**Fix.** Name the actor class that implements the interface (`shop.carts:group:Holder`),
+relative to the package's module or qualified, once per name.
 
 ## I.12 Unsupported constructs (KQC-E900)
 

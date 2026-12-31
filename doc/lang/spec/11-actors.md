@@ -440,8 +440,15 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    `self.scheduleOnce(name, delayMs)` a single one; `cancelTimer(name)`,
    `cancelAllTimers()` and `hasTimer(name)` manage them. The name is a string literal.
    A firing calls `onTimer(name)`, as a message. A timer armed in `onStop()` is ignored.
-   An armed periodic timer keeps the program alive. *(tested by `core/actor_timers`,
-   `core/actor_timers_errors`, `vmlang/264_onstop_timer_ignored`)*
+   `cancelTimer` and `cancelAllTimers` stop the deadlines to come: a firing already due
+   when they run is a message sent, which still runs (once, for a periodic timer: see
+   below); `hasTimer` is false from the cancel on. An armed periodic timer keeps the program alive. A periodic timer keeps the grid it was
+   armed on, and has at most one firing in the mailbox: while one waits there, the periods
+   that come due add none, so the periods an actor slower than its period misses fire once,
+   and a message waits behind that one firing at most. A timer never fires before its
+   deadline; how soon after it is the system's (its wake-ups). *(tested by `core/actor_timers`,
+   `core/actor_timers_errors`, `vmlang/264_onstop_timer_ignored`,
+   `vmlang/403_timers_periodic_late_once_queued`, `vmlang/406_timers_cancel_leaves_the_queued_firing`)*
 5a. **Delays and instants.** A delay is an `int64` of milliseconds: `intervalMs`,
    `initialDelay` and `delayMs` reach some 292 million years, past what a deadline holds,
    where a timer saturates (it never fires); a delay of 0 or less fires as soon as the
@@ -449,11 +456,16 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    `atMs`, milliseconds since 1970-01-01 00:00:00 UTC: the instant becomes a delay when the
    timer is armed, so a later change of the wall clock does not move it, and an instant
    already past fires at once; timers due together fire in the order of their instants,
-   whatever order they were armed in. Its name is a string literal too. The instant of a text
+   whatever order they were armed in and however long the actor takes between the two
+   armings: an instant already past is in the mailbox when `scheduleAt` returns, and a
+   firing waiting there never runs before one due earlier. An instant already past has
+   fired when `scheduleAt` returns: `cancelTimer` does not stop it, and `hasTimer` is false.
+   Its name is a string literal too. The instant of a text
    comes from `datetime.instant` (`"tomorrow 09:00 Europe/Paris"`), the next instant of a
    calendar event from `datetime.CalendarEvent.next_after`; a recurring event is armed
    again in `onTimer` (`self.scheduleAt("report", event.next_after(now))`), the VM keeps no
-   calendar. *(tested by `vmlang/386_timers_int64_and_at`, `vmlang/401_timers_at_past_in_instant_order`)*
+   calendar. *(tested by `vmlang/386_timers_int64_and_at`, `vmlang/401_timers_at_past_in_instant_order`,
+   `vmlang/402_timers_at_past_armed_slowly`)*
 6. **Stopping from outside.** `lang.actor.stop(a)` stops the actor `a` from any code
    that holds its reference, `main` included, and returns `false` when `a` is already
    stopped or already asked to stop, else `true`. It does not wait for the running
@@ -585,6 +597,13 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    through it raises `ActorUnreachableException` at once: whether it was handled is not known,
    and it is not sent again; the reference stays valid, and its next call goes by the link open
    then to the same node. *(tested by `modules/net.link/reconnect`)*
+   A reference made by `net.link.remote_raising<I, E>` raises `E`, a class that derives from
+   `ActorUnreachableException`, wherever it would raise `ActorUnreachableException`: no link to
+   the actor's node, the link lost while the call waits, the node answering that the actor is not
+   there. The system makes `E` without its `init`, sets `message`, `target` and `detail`, and
+   `handled` when `E` has a field of that name of an enum type: `1` nothing of the call was
+   handled, `2` the message left and may have been handled. The first class given for an identity
+   and epoch stays; a later one is ignored. *(tested by `modules/net.link/unreachable_class`)*
 
 ## 11.9 Actor references
 
@@ -892,7 +911,7 @@ not know its subscribers, and waits for none of them.
    method never runs. `await` and `async` of the method are refused (`KQC-E297`), and so is
    a stream's method called on `self`, which would run at once: it is opened through a
    reference (`var me = self()`). *(tested by `regression/streams__never_read`,
-   `…__awaited`, `…__opened_on_self`)*
+   `…__awaited`, `…__opened_on_self`, `…__started_at_the_first_read`)*
 3. **Reading.** `for await var v in s` reads the values in the order they were given, until
    the end (6.4 rule 6). An exception of the method reaches the reader at the read that
    follows the values given before it. `within ms` bounds each wait for a value: past it,

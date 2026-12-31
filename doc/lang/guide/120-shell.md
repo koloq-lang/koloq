@@ -274,15 +274,54 @@ a familiar UNIX shell editing experience.
 | Key Binding | Action |
 |---|---|
 | `Left` / `Right` | Move cursor backward / forward by one character |
-| `Home` / `End` | Jump to beginning / end of the line |
+| `Home` / `Ctrl-A` | Jump to the beginning of the line |
+| `End` / `Ctrl-E` | Jump to the end of the line |
 | `Up` / `Down` | Browse previous / next command history |
 | `Backspace` | Delete the character before the cursor |
+| `Ctrl-K` | Erase from the cursor to the end of the line |
+| `Ctrl-U` | Erase from the beginning of the line to the cursor |
+| `Ctrl-W` | Erase the word before the cursor (words are separated by blanks) |
+| `Ctrl-D` | On an empty input, end it; else delete the character under the cursor |
+| `Ctrl-R` | Search the command history backwards (below) |
 | `Tab` | Trigger auto-completion (a plain list of the proposals) |
 | `Enter` | Submit command line for execution |
 | `Ctrl-C` | Print `^C`, cancel the current input line and call `Shell.on_interrupt` |
 
+In an input of several lines, "the line" is the one the cursor is on. What `Ctrl-K`,
+`Ctrl-U` and `Ctrl-W` erase is not kept: there is no `Ctrl-Y`. Any other `Ctrl` or `Alt`
+key does nothing.
+
+The editor draws the input again as it changes, over as many rows as it takes: a line wider
+than the terminal goes on the next row, and `Left` and `Backspace` cross rows and lines. An
+input taller than the terminal shows the rows around the cursor, without colors, and is
+written whole once submitted.
+
+What is typed or pasted ahead, while a command runs or in the same paste as an `Enter`, is
+not lost: each line is read in turn, by the next `read_line` or by whatever reads the
+standard input first.
+
 Without a terminal (input from a pipe or a file), the end of the input ends `run()` with
-the status of the last command.
+the status of the last command. At a terminal, `Ctrl-D` on an empty input does the same:
+`read_line` raises `shell.ExitRequestedException` for both. On a continuation line still
+empty, `Ctrl-D` returns the input as it is; on any other line it deletes the character under
+the cursor, and at the end of the line it does nothing.
+
+### Searching the History
+
+`Ctrl-R` shows ``(reverse-i-search)`':`` in place of the line. Each character typed goes into
+the text searched, and the newest command containing it is shown; `Backspace` shortens the
+text. The label reads `(failed reverse-i-search)` when no command matches.
+
+| Key | Effect on the search |
+|---|---|
+| `Ctrl-R` | Go to an older command that matches |
+| `Enter` | Run the command shown |
+| `Left`, `Right`, `Home`, `End` and the other editing keys | Keep the command shown, then act on it |
+| `Ctrl-G` or `Escape` | Give up: the line and the cursor come back as they were |
+| `Ctrl-C` | Cancel the input line, as at the prompt |
+
+The search reads `history`: `Shell` fills it, and a program that uses a `LineReader` on its
+own appends each line it wants to find again with `reader.history.append(line)`.
 
 `sh.reader.history` is a `shell.History(max_entries = 1000, file_path = "")`: every line
 `eval` runs is appended to it (not twice in a row), and with a `file_path` it is loaded

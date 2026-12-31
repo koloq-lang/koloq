@@ -61,7 +61,10 @@
 #define KQVM_NATIVE_ID_SERIALIZE_IMAGE_MERGE 0x160Fu
 #define KQVM_NATIVE_ID_SERIALIZE_IMAGE_REACHED 0x1610u
 
-#define KQVM_SERIALIZE_FORMAT_VERSION 2u
+#define KQVM_SERIALIZE_FORMAT_VERSION 1u
+/* In place of an enum member's index: a `#flags` value that is no member, written as the count
+ * of its members and their indices (doc/format/serialize.md, section 4). */
+#define KQVM_SERIALIZE_ENUM_SET 0xFFFFFFFFu
 #define KQVM_SERIALIZE_MAX_DEPTH 64
 /* An image is an actor's whole state: deeper, as far as the C stack allows. */
 #define IMG_MAX_DEPTH 1024
@@ -972,7 +975,27 @@ static void enc_ref(kqvm_encoder_t* enc, uint64_t ref, kqvm_type_id_t type_id, i
     }
 }
 
-/* The index of an enum's value among its members. */
+/* The members that name the `#flags` value `v`, in the declaration's order: each one whose bits
+ * are all in `v` and that adds a bit. Their count, their indices written when `out` is given, the
+ * bits they hold in `covered`. */
+static uint32_t enc_flags_members(const kqvm_type_desc_t* d, uint32_t v, kqvm_sbuf_t* out, uint32_t* covered) {
+    uint32_t n = 0;
+    *covered = 0;
+    for (uint32_t i = 0; i < d->enum_member_count; i++) {
+        uint32_t m = (uint32_t)d->enum_members[i].value;
+        if ((m & ~v) == 0 && (m & ~*covered) != 0) {
+            *covered |= m;
+            n++;
+            if (out != NULL) {
+                kqvm_sbuf_u32(out, i);
+            }
+        }
+    }
+    return n;
+}
+
+/* An enum's value: the index of the member that has it, else, for a `#flags` enum, the set of
+ * the members that name its bits. */
 static void enc_enum(kqvm_encoder_t* enc, const kqvm_type_desc_t* d, int32_t v) {
     for (uint32_t i = 0; i < d->enum_member_count; i++) {
         if (d->enum_members[i].value == v) {
@@ -980,7 +1003,23 @@ static void enc_enum(kqvm_encoder_t* enc, const kqvm_type_desc_t* d, int32_t v) 
             return;
         }
     }
-    enc_fail(enc, "an enum value that is none of its members");
+    if (!d->is_flags) {
+        enc_fail(enc, "an enum value that is none of its members");
+        return;
+    }
+    uint32_t covered = 0;
+    uint32_t n = enc_flags_members(d, (uint32_t)v, NULL, &covered);
+    if (covered != (uint32_t)v) {
+        const char* name = kqvm_rtti_string(enc->cpu->rtti, d->name_idx);
+        char why[256];
+        snprintf(why, sizeof why, "the value %d of the enum %s has bits (%d) that no member can name", (int)v,
+                 name != NULL ? name : "?", (int)((uint32_t)v & ~covered));
+        enc_fail(enc, why);
+        return;
+    }
+    kqvm_sbuf_u32(&enc->out, KQVM_SERIALIZE_ENUM_SET);
+    kqvm_sbuf_u32(&enc->out, n);
+    enc_flags_members(d, (uint32_t)v, &enc->out, &covered);
 }
 
 /* One of a map's entries' keys or values: a VM value with its tag (map_layout.h). */
@@ -3161,6 +3200,7 @@ typedef struct {
     int64_t* offsets;          /* per field: its offset here, -1 when dropped */
     kqvm_type_id_t* local_types;
     int needs_init;            /* a field here the stream does not give: run the initialisers */
+    kqvm_type_id_t tuple;      /* a tuple: this program's type of that name, once looked for */
 } kqvm_sz_stype_t;
 
 typedef struct {
@@ -3880,6 +3920,41 @@ static void dec_array(kqvm_decoder_t* dec, const kqvm_sz_shape_t* sh, kqvm_type_
     }
 }
 
+/* This program's tuple of the canonical name the stream gives its type `t` (`tuple<string,bool>`),
+ * 0 when it has none: a tuple has no name of its own, each program numbers it in the order it meets
+ * it. A stream that is no link's frame nor image gives no name. */
+static kqvm_type_id_t dec_local_tuple(kqvm_decoder_t* dec, uint32_t t) {
+    kqvm_sz_stype_t* st = &dec->types[t];
+    if (st->tuple != 0 || st->name == NULL || st->name[0] == '\0') {
+        return st->tuple;
+    }
+    const kqvm_rtti_table_t* table = dec->cpu->rtti;
+    size_t committed = KQVM_RTTI_COMMITTED(table);
+    for (size_t idx = 0; idx < committed && st->tuple == 0; idx++) {
+        const kqvm_type_desc_t* d = &table->entries[idx];
+        kqvm_type_id_t id = (kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + idx);
+        if (d->kind == KQVM_TDK_TUPLE && !d->retired && d->field_count == st->count && dec_same_name(dec, id, st->name)) {
+            st->tuple = id;
+        }
+    }
+    return st->tuple;
+}
+
+/* This program's first array of maps of any key and value types, 0 when it has none: an array
+ * declared `array<map<K, V>>` holds its program's `map#N`, never the untyped map a shape names,
+ * and each of its maps reads the types of its entries from the stream. */
+static kqvm_type_id_t dec_local_map_array(kqvm_decoder_t* dec) {
+    const kqvm_rtti_table_t* table = dec->cpu->rtti;
+    size_t committed = KQVM_RTTI_COMMITTED(table);
+    for (size_t idx = 0; idx < committed; idx++) {
+        const kqvm_type_desc_t* d = &table->entries[idx];
+        if (d->kind == KQVM_TDK_ARRAY && d->fixed_size == 0 && !d->retired && kqvm_sz_is_map(dec->cpu, d->element_type_id)) {
+            return (kqvm_type_id_t)(KQVM_USER_TYPE_ID_START + idx);
+        }
+    }
+    return 0;
+}
+
 /* This program's type for a value the stream writes with shape `s` where nothing types it
  * statically (a map's key or value); 0 when it has none. */
 static kqvm_type_id_t dec_local_of_shape(kqvm_decoder_t* dec, uint32_t s, int depth) {
@@ -3893,10 +3968,14 @@ static kqvm_type_id_t dec_local_of_shape(kqvm_decoder_t* dec, uint32_t s, int de
     if (sh->code == SH_ARRAY && sh->fixed == 0 && depth < KQVM_SERIALIZE_MAX_DEPTH) {
         kqvm_type_id_t elem = dec_local_of_shape(dec, sh->elem, depth + 1);
         kqvm_type_id_t arr = 0;
-        return elem != 0 && kqvm_find_dynamic_array_type(dec->cpu->rtti, elem, &arr) ? arr : 0;
+        if (elem != 0 && kqvm_find_dynamic_array_type(dec->cpu->rtti, elem, &arr)) {
+            return arr;
+        }
+        return dec->shapes[sh->elem].code == SH_MAP ? dec_local_map_array(dec) : 0;
     }
-    if (sh->code == SH_TYPE && dec->types[sh->index].kind != SZ_TUPLE) {
-        return dec_local_named(dec, dec->types[sh->index].name);
+    if (sh->code == SH_TYPE) {
+        return dec->types[sh->index].kind == SZ_TUPLE ? dec_local_tuple(dec, sh->index)
+                                                      : dec_local_named(dec, dec->types[sh->index].name);
     }
     if (sh->code == SH_ACTOR) {
         return dec_local_named(dec, sh->name);
@@ -3916,6 +3995,11 @@ static kqvm_val_t dec_map_value(kqvm_decoder_t* dec, uint64_t cell, int keep, kq
         return v;
     }
     kqvm_type_id_t local = keep ? dec_local_of_shape(dec, s, 0) : 0;
+    /* a shape that names no type by itself -- a tuple, an array of a fixed size, an array of these --
+     * is read as the type declared for it */
+    if (keep && local == 0 && declared != 0 && dec_shape_is(dec, s, declared, 0)) {
+        local = kqvm_rtti_true_type_id(dec->cpu->rtti, declared);
+    }
     if (keep && declared != 0 && dec->shapes[s].code == SH_TYPE && dec->types[dec->shapes[s].index].kind == SZ_VARIANT) {
         /* a variant the map's type declares (its companion tuple): its arms are matched by shape */
         const kqvm_type_desc_t* dd = kqvm_rtti_get_true(dec->cpu->rtti, declared);
@@ -3954,6 +4038,11 @@ static kqvm_val_t dec_map_value(kqvm_decoder_t* dec, uint64_t cell, int keep, kq
         v = kqvm_val_decode(local, kqvm_mem_ptr(dec->cpu->mem, cell));
     } else {
         v = kqvm_val_address(local, kqvm_sz_load_ref(dec->cpu, cell));
+        /* A map held as a value is tagged untyped, as the program holds its own: a register
+         * tagged with the pointer type of its header is not one the map's natives can read. */
+        if (v.as.u64 != 0 && kqvm_sz_is_map(dec->cpu, local)) {
+            v.tag = KQVM_TYPE_OBJREF;
+        }
     }
     return v;
 }
@@ -4088,6 +4177,60 @@ static void imgd_function_value(kqvm_decoder_t* dec, uint64_t addr) {
     }
 }
 
+/* An enum's value: one member by its name, or the set of a `#flags` value, the OR of the values
+ * this program gives the members it names. Read and dropped when `addr` is 0. */
+static void dec_enum(kqvm_decoder_t* dec, const kqvm_sz_stype_t* st, kqvm_type_id_t local, uint64_t addr) {
+    kqvm_cpu_t* cpu = dec->cpu;
+    uint32_t index = kqvm_sread_u32(&dec->r);
+    int set = index == KQVM_SERIALIZE_ENUM_SET;
+    uint32_t n = set ? dec_count(dec, 4) : 1;
+    if (!dec_ok(dec)) {
+        return;
+    }
+    const kqvm_type_desc_t* d = addr != 0 ? kqvm_rtti_get_true(cpu->rtti, local) : NULL;
+    if (set && d != NULL && !d->is_flags) {
+        dec->where_type = st->name;
+        dec->where_field = NULL;
+        dec_fail(dec, "its type is not the same here: a set of members, and the enum is not #flags");
+        return;
+    }
+    int32_t v = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        if (set) {
+            index = kqvm_sread_u32(&dec->r);
+        }
+        if (!dec_ok(dec)) {
+            return;
+        }
+        if (addr == 0) {
+            continue;
+        }
+        if (index >= st->count || st->names[index] == NULL) {
+            dec_fail(dec, "a corrupt enum value");
+            return;
+        }
+        uint32_t i = 0;
+        for (; d != NULL && i < d->enum_member_count; i++) {
+            const char* own = kqvm_rtti_string(cpu->rtti, d->enum_members[i].name_idx);
+            if (own != NULL && strcmp(own, st->names[index]) == 0) {
+                break;
+            }
+        }
+        if (d == NULL || i == d->enum_member_count) {
+            dec->where_type = st->name;
+            dec->where_field = st->names[index];
+            dec_fail(dec, "this member is not known here");
+            return;
+        }
+        v |= d->enum_members[i].value;
+    }
+    if (addr != 0) {
+        kqvm_mem_global_lock(cpu->mem, addr);
+        memcpy(kqvm_mem_ptr(cpu->mem, addr), &v, 4);
+        kqvm_mem_global_unlock(cpu->mem, addr);
+    }
+}
+
 static void dec_value(kqvm_decoder_t* dec, uint32_t s, kqvm_type_id_t local, uint64_t addr, int depth) {
     if (!dec_ok(dec)) {
         return;
@@ -4194,31 +4337,9 @@ static void dec_value(kqvm_decoder_t* dec, uint32_t s, kqvm_type_id_t local, uin
             }
             return;
         }
-        case SZ_ENUM: {
-            uint32_t index = kqvm_sread_u32(&dec->r);
-            if (!dec_ok(dec) || addr == 0) {
-                return;
-            }
-            if (index >= st->count || st->names[index] == NULL) {
-                dec_fail(dec, "a corrupt enum value");
-                return;
-            }
-            const kqvm_type_desc_t* d = kqvm_rtti_get_true(cpu->rtti, local);
-            for (uint32_t i = 0; d != NULL && i < d->enum_member_count; i++) {
-                const char* own = kqvm_rtti_string(cpu->rtti, d->enum_members[i].name_idx);
-                if (own != NULL && strcmp(own, st->names[index]) == 0) {
-                    int32_t v = d->enum_members[i].value;
-                    kqvm_mem_global_lock(cpu->mem, addr);
-                    memcpy(kqvm_mem_ptr(cpu->mem, addr), &v, 4);
-                    kqvm_mem_global_unlock(cpu->mem, addr);
-                    return;
-                }
-            }
-            dec->where_type = st->name;
-            dec->where_field = st->names[index];
-            dec_fail(dec, "this member is not known here");
+        case SZ_ENUM:
+            dec_enum(dec, st, local, addr);
             return;
-        }
         case SZ_VARIANT: {
             uint32_t arm = kqvm_sread_u32(&dec->r);
             if (!dec_ok(dec)) {
@@ -7596,8 +7717,8 @@ int kqvm_frame_values_write(kqvm_cpu_t* cpu, const kqvm_val_t* vals, uint32_t n,
     return ok;
 }
 
-int kqvm_frame_values_read(kqvm_cpu_t* cpu, uint64_t link, const uint8_t* bytes, size_t len, uint32_t n, kqvm_val_t* vals,
-                          char* why, size_t why_size) {
+int kqvm_frame_values_read(kqvm_cpu_t* cpu, uint64_t link, const uint8_t* bytes, size_t len, uint32_t n,
+                          const kqvm_type_id_t* declared, kqvm_val_t* vals, char* why, size_t why_size) {
     for (uint32_t k = 0; k < n; k++) {
         vals[k] = kqvm_val_none();
     }
@@ -7631,7 +7752,7 @@ int kqvm_frame_values_read(kqvm_cpu_t* cpu, uint64_t link, const uint8_t* bytes,
             kqvm_sz_store_ref(cpu, cell, 0);
             uint32_t from = im->fill_count;
             for (uint32_t k = 0; k < n && dec_ok(dec); k++) {
-                vals[k] = dec_map_value(dec, cell, 1, 0, 0);
+                vals[k] = dec_map_value(dec, cell, 1, declared != NULL ? declared[k] : 0, 0);
             }
             imgd_drain(dec, from);
             if (dec_ok(dec) && dec->r.pos != dec->r.len) {
@@ -7708,8 +7829,9 @@ int kqvm_frame_values_write(kqvm_cpu_t* cpu, const kqvm_val_t* vals, uint32_t n,
     return 0;
 }
 
-int kqvm_frame_values_read(kqvm_cpu_t* cpu, uint64_t link, const uint8_t* bytes, size_t len, uint32_t n, kqvm_val_t* vals,
-                          char* why, size_t why_size) {
+int kqvm_frame_values_read(kqvm_cpu_t* cpu, uint64_t link, const uint8_t* bytes, size_t len, uint32_t n,
+                          const kqvm_type_id_t* declared, kqvm_val_t* vals, char* why, size_t why_size) {
+    (void)declared;
     (void)cpu;
     (void)link;
     (void)bytes;

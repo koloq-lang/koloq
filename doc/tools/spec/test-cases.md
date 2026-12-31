@@ -125,8 +125,9 @@ compiled (the native tools of `KOLOQ_STD_BIN`).
 | `env`, `env_unset` | variables set, and removed, for the run (removed first: a case may remove a variable and set it) |
 | `files` | files placed in the case's run directory (`<work>/run`, emptied before each run): `{ "<destination>" = "<source>" }`, the source relative to the suite; a destination under `bin/` puts the program in `bin/` too, as an installed program whose `runtime/` sits beside it |
 | `stdin` | the run's standard input, written then closed (default: none, closed at once) |
+| `stdin_open` | `true`, without `stdin`: a standard input nothing is written to and that stays open while the program runs -- a program that reads it waits (with `stdin`, it has no effect) |
 | `cwd` | the run's directory, relative to the run directory (default: the programs directory) |
-| `timeout` | seconds; a run over it is `TIMEOUT`. Default: the runner's run timeout (`koloq-sweep --run-timeout`, 30 seconds), which implicit cases get too |
+| `timeout` | seconds; a run over it is `TIMEOUT`. Default: the runner's run timeout (`koloq-sweep --run-timeout`, 30 seconds), which implicit cases get too. `koloq-sweep --min-timeout <s>` raises a shorter `timeout` to `<s>`, for a `--vm` that does more than run the program (the gate's leaks step, whose limit would otherwise count the time of `leaks`) |
 
 Besides its `env`, an explicit case's run, its steps before the program (§3.4) and its
 server (§3.5) get `KOLOQ_CHECK_VM` and `KOLOQ_CHECK_LIB`: the absolute paths of the virtual

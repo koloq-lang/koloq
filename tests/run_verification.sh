@@ -26,6 +26,9 @@
 #   5c. playground         -- the playground's page in a headless Chrome: its examples print what
 #                             the native VM prints (playground/check.sh); N2 and N3, where Chrome
 #                             and emcc are
+#   5d. terminal           -- shell.LineReader's keys typed in a pseudo-terminal with expect
+#                             (tests/lang/modules/shell/run_tty.sh); N2 and N3, macOS and Linux,
+#                             where expect is
 #   6. ThreadSanitizer     -- the VM's cases, its language programs and the threaded
 #                             modules on bin/kqvm_tsan (macOS and Linux; N3 only)
 #   7. Modules off         -- the VM built with each module of kqvm_config.h off (N3 only)
@@ -86,7 +89,7 @@ cd "$REPO" || exit 1
 # The steps of the gate, by the names KQ_GATE_STEPS takes: `form` (the checks of form that
 # run_checks.sh runs at N2 and N3), then the numbered steps below. `--steps` prints them: the
 # parts of an N3 split over several machines (tests/n3_parts.sh) are checked against them.
-GATE_STEPS_ALL="form 1 2 3 3b 3c 3d 4 5 5b 5c 6 7"
+GATE_STEPS_ALL="form 1 2 3 3b 3c 3d 4 5 5b 5c 5d 6 7"
 if [ "${1:-}" = "--steps" ]; then
     echo "$GATE_STEPS_ALL"
     exit 0
@@ -155,11 +158,11 @@ make_kept() {
     return 1
 }
 # KOLOQ_SWEEP_RESULTS=<absolute dir>: keep each sweep's koloq-sweep results there (rel.json,
-# gc.json, asan.json, compact.json): the raw results a signing
-# dossier attaches beside the counts of the run.
+# gc.json, asan.json, compact.json) and its whole output (sweep-*.out): the raw results a
+# signing dossier attaches beside the counts of the run.
 keep_sweeps() {
     [ -n "${KOLOQ_SWEEP_RESULTS:-}" ] || return 0
-    mkdir -p "$KOLOQ_SWEEP_RESULTS" && cp "$WORK"/*.json "$KOLOQ_SWEEP_RESULTS"/ 2>/dev/null || true
+    mkdir -p "$KOLOQ_SWEEP_RESULTS" && cp "$WORK"/*.json "$WORK"/sweep-*.out "$KOLOQ_SWEEP_RESULTS"/ 2>/dev/null || true
 }
 trap 'keep_sweeps; rm -rf "$WORK"' EXIT
 
@@ -350,17 +353,27 @@ KQSWEEP="${KOLOQ_STD_BIN:-}/koloq-sweep"
 if [ ! -x "$KQSWEEP" ]; then
     echo "   FAILED: no koloq-sweep in KOLOQ_STD_BIN ($KQSWEEP): build/build.sh all"
 fi
-# Each sweep gives a line against its baseline. None at all is a sweep that stopped: it
-# compared nothing, which must not read as "no failure reported" (a silent pass).
+# Each sweep gives its counts and a line against its baseline (tests/lib/sweep.sh): one
+# missing is a sweep that stopped or an output the gate could not read -- it compared nothing,
+# which must not read as "no failure reported" (a silent pass). The whole output is kept in
+# $WORK/sweep-<name>.out, read as bytes.
+source "$HERE/lib/sweep.sh"
+# The reading itself, checked on this machine's sed, tr and grep before it reads the sweeps:
+# BSD sed (macOS) read an expression of GNU sed as nothing, and every sweep "gave no result".
+bash "$HERE/gate/check_sweep_lines.sh"
 run_sweep() {
     local label="$1"
     shift
-    local lines
-    lines="$("$@" 2>&1 | grep -E "^Total: |vs baseline|^  [^ ]+: [A-Z_a-z]+ -> " | cut -c1-240)"
-    if [ -z "$lines" ]; then
-        echo "$label FAILED: the sweep gave no result (koloq-sweep stopped)"
-    else
-        echo "$lines" | sed "s/^/$label /"
+    local raw="$WORK/sweep-$(echo "$label" | tr -dc 'a-z').out"
+    "$@" > "$raw" 2>&1
+    local shown
+    shown="$(kq_sweep_lines "$label" "$raw")"
+    echo "$shown"
+    # A sweep the gate could not read whole: its output kept where the CI takes the artifact of a
+    # failed part from (run_checks-*.log under TMPDIR).
+    if grep -a -q -E "FAILED|note: " <<<"$shown"; then
+        local kept="${TMPDIR:-/tmp}/run_checks-$(basename "$raw" .out)-$(date +%Y%m%d-%H%M%S).log"
+        cp "$raw" "$kept" && echo "$label   whole output kept: $kept"
     fi
 }
 if due c compiler stdcore std sweep; then
@@ -518,7 +531,7 @@ else
             make_kept asan -j8 -C vm bin/kqvm_asan || echo "  (bin/kqvm_asan build: FAILED)"
         fi
         tests/vm/cases/leaks/run.sh "$WORK/leaks" | cut -c1-300
-        echo "                                 (expected: 0 leak(s), and no case named before it)"
+        echo "                                 (expected: 0 leak(s), 0 run(s) with no report, and no case named before it)"
     fi
 fi
 step_time "leaks"
@@ -571,6 +584,38 @@ else
     echo "                                 (expected: 0 that differ)"
 fi
 step_time "playground"
+
+echo "=== 5d. terminal (shell.LineReader's keys typed in a pseudo-terminal by expect) ==="
+# The sweeps give their programs no terminal: tests/lang/modules/shell/run_tty.sh runs a program
+# in one and types the keys. A case that fails fails the step, named by the script. N2 and N3
+# only (a few seconds); macOS and Linux. Without expect it says it is skipped. At N2 it counts
+# every change not pushed.
+tty_due() {
+    if [ "$LEVEL" = n2 ] && [ -n "${KQ_N2_FULL_LIST:-}" ] && [ -f "$KQ_N2_FULL_LIST" ]; then
+        local AREAS=" $(kq_change_areas <"$KQ_N2_FULL_LIST" | tr '\n' ' ') "
+        concerns c compiler std:shell std:term
+        return
+    fi
+    due c compiler std:shell std:term
+}
+if ! wanted 5d; then
+    elsewhere
+elif [ "$LEVEL" = n0 ] || [ "$LEVEL" = n1 ]; then
+    echo "   (level $LEVEL: skipped -- the terminal step runs at N2 and N3)"
+elif ! tty_due; then
+    skipped "neither the C VM, the compiler, std/shell, std/term nor the terminal cases changed"
+elif ! command -v expect >/dev/null 2>&1; then
+    echo "   tty: skipped: expect not installed"
+else
+    if tests/lang/modules/shell/run_tty.sh >"$WORK/tty.out" 2>&1; then
+        tail -3 "$WORK/tty.out" | cut -c1-300
+    else
+        grep -a -E "FAIL|run_tty" "$WORK/tty.out" | cut -c1-300 | tail -10
+        echo "   tty: FAILED -- the case above (tests/lang/modules/shell/run_tty.sh)"
+    fi
+    echo "                                 (expected: every case passed)"
+fi
+step_time "terminal"
 
 echo "=== 6. tsan (the VM's cases, vm/lang, the threaded modules and the DAP sessions) ==="
 # A data race fails the step, named with its case and the place TSan gives, and so does a case

@@ -46,12 +46,29 @@ int kqvm_trace_cast = 0;
 int kqvm_trace_actors = 0;
 int kqvm_trace_gc = 0;
 
+/* Sets *p to 1 and says whether it was 0: atomic, under MSVC too (no __atomic_* there). */
+#if defined(_MSC_VER)
+#include <intrin.h>
+static int kqvm_take_once(volatile long* p) {
+    return _InterlockedExchange(p, 1) == 0;
+}
+#else
+static int kqvm_take_once(volatile long* p) {
+    return __atomic_exchange_n(p, 1, __ATOMIC_ACQ_REL) == 0;
+}
+#endif
+
 int kqvm_vm_init(kqvm_vm_t* vm, kqvm_cpu_t* cpu, const kqvm_prog_t* prog) {
-    /* the trace switches, before any worker reads them (they run messages this VM posts) */
-    kqvm_trace_load = getenv("KQVM_TRACE_LOAD") != NULL;
-    kqvm_trace_cast = getenv("KQVM_TRACE_CAST") != NULL;
-    kqvm_trace_actors = getenv("KQVM_TRACE_ACTORS") != NULL;
-    kqvm_trace_gc = getenv("KQVM_TRACE_GC") != NULL;
+    /* the trace switches, read by the first VM only, before any worker reads them (they run
+     * messages this VM posts): a later VM rewrote them while the workers of a previous registry
+     * still read them, a race under TSan (test_vm_actors_supervision on macOS). */
+    static volatile long trace_read = 0;
+    if (kqvm_take_once(&trace_read)) {
+        kqvm_trace_load = getenv("KQVM_TRACE_LOAD") != NULL;
+        kqvm_trace_cast = getenv("KQVM_TRACE_CAST") != NULL;
+        kqvm_trace_actors = getenv("KQVM_TRACE_ACTORS") != NULL;
+        kqvm_trace_gc = getenv("KQVM_TRACE_GC") != NULL;
+    }
     if (!kqvm_vm_init_common(vm, cpu, prog, 1024)) return 0;
     vm->fn = &prog->fns[prog->entry];
     vm->base = vm->stack;
@@ -84,12 +101,18 @@ static int kqvm_vm_stack_each(kqvm_cpu_t* cpu, kqvm_vm_frame_sink_t frame, kqvm_
 static int kqvm_vm_init_common(kqvm_vm_t* vm, kqvm_cpu_t* cpu, const kqvm_prog_t* prog, size_t call_cap) {
     memset(vm, 0, sizeof *vm);
     cpu->vm = vm;                                     /* the natives that run Koloq code find this VM */
-    kqvm_nested_find_hook = kqvm_vm_nested_find;
-    kqvm_nested_find_in_hook = kqvm_vm_nested_find_in;
-    kqvm_nested_call_hook = kqvm_vm_nested_call;
-    kqvm_vm_frames_hook = kqvm_vm_frames_now;
-    kqvm_vm_stack_each_hook = kqvm_vm_stack_each;
-    kqvm_vm_handled_hook = kqvm_vm_handled_signals;
+    /* The runtime's hooks into this file, set by the first VM only (the program's, before any
+     * message runs): an actor's VM is set up by the thread that spawns it while the other workers
+     * read these -- written again at each spawn, even with the same values, they raced (TSan:
+     * kqvm_vm_before_await reading kqvm_nested_call_hook). */
+    if (kqvm_vm_handled_hook == NULL) {
+        kqvm_nested_find_hook = kqvm_vm_nested_find;
+        kqvm_nested_find_in_hook = kqvm_vm_nested_find_in;
+        kqvm_nested_call_hook = kqvm_vm_nested_call;
+        kqvm_vm_frames_hook = kqvm_vm_frames_now;
+        kqvm_vm_stack_each_hook = kqvm_vm_stack_each;
+        kqvm_vm_handled_hook = kqvm_vm_handled_signals;
+    }
     /* the synthetic root of a message: one slot, the result; its code is the sentinel */
     vm->sentinel_word = KQVM_ABC(KQVM_OP_HALT, 0, 0, 0);
     vm->root_fn.code = &vm->sentinel_word;
@@ -1001,8 +1024,8 @@ static const kqvm_vm_secondary_t* kqvm_vm_secondary(kqvm_vm_t* vm, uint32_t vt, 
     return &table->secondaries[table->secondary_count - 1u];
 }
 
-const kqvm_fn_t* kqvm_vm_method_through(kqvm_vm_t* vm, uint64_t start, kqvm_type_id_t named, uint32_t rank) {
-    uint64_t vt = KQVM_VTABLE_INDEX1(kqvm_vm_object_vtable_word(vm, start));
+/* The function rank `rank` of the type `named` runs in the class of table `vt` (its index + 1). */
+static const kqvm_fn_t* kqvm_vm_method_through_table(kqvm_vm_t* vm, uint64_t vt, kqvm_type_id_t named, uint32_t rank) {
     if (vt == 0 || vt > vm->vtable_count) return NULL;
     kqvm_vm_vtable_t* table = &vm->vtables[vt - 1];
     uint32_t sub;
@@ -1015,6 +1038,25 @@ const kqvm_fn_t* kqvm_vm_method_through(kqvm_vm_t* vm, uint64_t start, kqvm_type
     }
     const kqvm_vm_secondary_t* sec = kqvm_vm_secondary(vm, (uint32_t)(vt - 1), sub - 8u);
     return sec != NULL && rank < sec->count ? sec->fns[rank] : NULL;
+}
+
+const kqvm_fn_t* kqvm_vm_method_through(kqvm_vm_t* vm, uint64_t start, kqvm_type_id_t named, uint32_t rank) {
+    return kqvm_vm_method_through_table(vm, KQVM_VTABLE_INDEX1(kqvm_vm_object_vtable_word(vm, start)), named, rank);
+}
+
+const kqvm_fn_t* kqvm_vm_class_method(kqvm_vm_t* vm, kqvm_type_id_t class_id, uint64_t method_id) {
+    if ((method_id & KQVM_METHOD_SLOT_BIT) && (method_id & KQVM_METHOD_VIA_BIT)) {
+        return kqvm_vm_method_through_table(vm, kqvm_vm_vtable_index(vm, class_id), KQVM_METHOD_VIA_TYPE(method_id),
+                                           KQVM_METHOD_VIA_RANK(method_id));
+    }
+    if (method_id & KQVM_METHOD_SLOT_BIT) {
+        uint64_t slot = method_id & ~KQVM_METHOD_SLOT_BIT;
+        uint64_t vt = kqvm_vm_vtable_index(vm, class_id);
+        if (vt == 0 || slot >= vm->vtables[vt - 1].count) return NULL;
+        return vm->vtables[vt - 1].fns[slot];
+    }
+    if ((method_id & KQVM_FNREF_BIT) == 0) method_id = KQVM_FNREF(0, (uint32_t)method_id);   /* a function index the linker bound */
+    return kqvm_vm_resolve_fnref(vm, method_id);
 }
 
 /* ---- the collector's roots -------------------------------------------------
@@ -1214,7 +1256,11 @@ static int kqvm_vm_stack_walk(kqvm_cpu_t* cpu, kqvm_gc_stack_sink_t sink, void* 
         if (end != NULL && (above_end == NULL || end > above_end)) above_end = end;
     }
     if (vm->fn != NULL && vm->base != NULL) {
-        kqvm_vm_frame_t f = { vm->base, vm->fn, vm->pc };
+        /* the walk reads liveness at the instruction before `pc`, the one executing; between two
+         * instructions (COMPACT_IF_DUE) `pc` is the one about to run, whose locals are the live
+         * ones -- the one before it may be a call whose result no local holds yet, or, after a
+         * jump, any instruction of the function */
+        kqvm_vm_frame_t f = { vm->base, vm->fn, vm->between_instructions ? vm->pc + 1 : vm->pc };
         kqvm_vm_walk_frame(vm, &f, UINT32_MAX, UINT32_MAX, sink, ctx);
     }
     for (uint32_t k = 0; k < KQVM_REG_SLOTS; k++) {                     /* EXC and the parked exceptions */
@@ -2123,7 +2169,9 @@ kqvm_status_t kqvm_vm_run(kqvm_vm_t* vm, uint64_t max_steps) {
     if (cpu->compact_stress_due && cpu->nested_call_depth == 0 && !cpu->gc_suspended) {              \
         SYNC();                                                                                      \
         cpu->compact_stress_due = 0;                                                                 \
+        vm->between_instructions = 1;                                                                \
         kqvm_gc_compact(cpu, NULL, NULL);                                                             \
+        vm->between_instructions = 0;                                                                \
     }                                                                                                \
 } while (0)
 #else
@@ -2139,14 +2187,19 @@ kqvm_status_t kqvm_vm_run(kqvm_vm_t* vm, uint64_t max_steps) {
  * (`var c = big` in a loop: the third compaction of the loop, each at the same `aown`, faulted -- 340 under a
  * small heap). */
 #define RETRY_OK() (vm->compact_retry_pc = NULL)
+/* The fault it ends with keeps `heap_exhausted` as the failure left it: set, the launcher names
+ * an out of heap (KQVM-E302), not a "fault at opcode" (E304); clear (a pure native that failed
+ * otherwise), the fault it is. A site whose failure is an out of heap the flag does not show (a
+ * copy under suspension: KQVM_ARRCOPY_HEAP) signals it first (kqvm_cpu_signal_heap_exhausted). */
 #define COMPACT_RETRY_OR_FAULT(words) do {                                                           \
     const uint32_t* retry_at_ = pc - (words);                                                        \
+    const uint8_t out_of_heap_ = cpu->heap_exhausted;                                                \
     if (cpu->gc_suspended || cpu->nested_call_depth > 0) FAULT();                                    \
     if (vm->compact_retry_pc == retry_at_) { if (++vm->compact_retry_count > 2) FAULT(); }           \
     else { vm->compact_retry_pc = retry_at_; vm->compact_retry_count = 1; }                          \
     SYNC();                                                                                          \
     cpu->heap_exhausted = 0; cpu->has_pending_yield = 0;                                             \
-    if (!kqvm_gc_compact(cpu, NULL, NULL)) FAULT();                                                   \
+    if (!kqvm_gc_compact(cpu, NULL, NULL)) { cpu->heap_exhausted = out_of_heap_; FAULT(); }           \
     base = vm->base; fn = vm->fn; mod = kqvm_vm_module_of(vm, fn);                                   \
     pc = retry_at_;                                                                                  \
     NEXT();                                                                                          \
@@ -3111,7 +3164,7 @@ L_AOWN: {
             st = kqvm_copy_arrays_in_value(cpu, (uint8_t*)(&RA + 1), (kqvm_type_id_t)RA.tag);
             cpu->gc_suspended--;
         }
-        if (st == KQVM_ARRCOPY_HEAP) COMPACT_RETRY_OR_FAULT(1);        /* the fields copied so far are copied again: a copy of a copy */
+        if (st == KQVM_ARRCOPY_HEAP) { kqvm_cpu_signal_heap_exhausted(cpu); COMPACT_RETRY_OR_FAULT(1); }   /* the fields copied so far are copied again: a copy of a copy */
         if (st == KQVM_ARRCOPY_TOO_DEEP) THROW_NAMED("koloq_clone_exception", AOWN_TOO_DEEP);
         if (st != KQVM_ARRCOPY_OK) FAULT();
     } else if (RA.v.u != 0 && kqvm_vm_may_hold_array(vm, RA.tag)) {
@@ -3134,7 +3187,7 @@ L_AOWN: {
                 st = kqvm_copy_arrays_in_elements(cpu, RA.v.u);
                 cpu->gc_suspended--;
             }
-            if (st == KQVM_ARRCOPY_HEAP) COMPACT_RETRY_OR_FAULT(1);    /* on the copy already in R[A]: its elements still shared, copied again */
+            if (st == KQVM_ARRCOPY_HEAP) { kqvm_cpu_signal_heap_exhausted(cpu); COMPACT_RETRY_OR_FAULT(1); }   /* on the copy already in R[A]: its elements still shared, copied again */
             if (st == KQVM_ARRCOPY_TOO_DEEP) THROW_NAMED("koloq_clone_exception", AOWN_TOO_DEEP);
             if (st != KQVM_ARRCOPY_OK) FAULT();
         }
@@ -3489,6 +3542,7 @@ B_ACALLW: {
         cpu->post_own_ms = kqvm_runtime_config_remote_timeout_ms();
     }
     cpu->post_delay_ms = kqvm_cpu_call_limit_ms(cpu, cpu->post_own_ms);
+    cpu->refused_proxy = 0;
     int posted = kqvm_vm_actor_post(vm, RA.v.u, m, &RA + 1, n, KQVM_ACTOR_MSG_WAIT, &correlation, &callee_timeout_ms, &cycle,
                                    NULL);
     cpu->post_delay_ms = 0;
@@ -3543,6 +3597,7 @@ B_ACALLWW: {                                   /* as actor_call_wait, at most R[
     kqvm_wait_cycle_t cycle;
     cpu->post_own_ms = within_ms;
     cpu->post_delay_ms = kqvm_cpu_call_limit_ms(cpu, within_ms);
+    cpu->refused_proxy = 0;
     cpu->post_within = 1;
     int posted = kqvm_vm_actor_post(vm, RA.v.u, m, &RA + 1, n, KQVM_ACTOR_MSG_WAIT, &correlation, &callee_timeout_ms, &cycle,
                                    NULL);

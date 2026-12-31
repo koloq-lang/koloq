@@ -88,7 +88,7 @@ typedef struct kqvm_link {
     kqvm_link_lost_fn on_lost;
     void* on_lost_arg;
     int told;                    /* the watcher was told */
-    int closing;                 /* `close` here: CLOSE written, the peer's end of the stream waited for */
+    int closing;                 /* `close` here: CLOSE written, the peer's close waited for (link_failed) */
     int threads;                 /* the readers and the writer still running */
     int released;                /* the connections closed */
     uint64_t control_written_ns; /* when a frame was last written on the control lane, under `mutex` */
@@ -277,11 +277,18 @@ static long lane_read_once(kqvm_link_lane_t* ln, void* buf, size_t cap) {
     return pal_socket_recv(ln->conn.fd, buf, cap);
 }
 
-/* Some bytes of the lane, waiting `deadline_ns` at most (0: no limit, until `*stop`). A count, 0
- * at the end of the stream, -1 on a failure, -2 when the time is up. */
-static long lane_read(kqvm_link_lane_t* ln, void* buf, size_t cap, uint64_t deadline_ns, const int* stop) {
+/* Some bytes of the lane, waiting `deadline_ns` at most (0: no limit), or until the link `l` is
+ * lost (NULL during the handshake). A count, 0 at the end of the stream or once `l` is lost, -1 on a
+ * failure, -2 when the time is up. The loss is looked at between two waits: on Windows, a socket
+ * shut here (link_lose) does not wake a WSAPoll, and a reader would wait for its peer forever. */
+static long lane_read(kqvm_link_lane_t* ln, void* buf, size_t cap, uint64_t deadline_ns, kqvm_link_t* l) {
     for (;;) {
-        if (stop != NULL && *stop) return 0;
+        if (l != NULL) {
+            pal_mutex_lock(l->mutex);
+            int open = l->open;
+            pal_mutex_unlock(l->mutex);
+            if (!open) return 0;
+        }
         int ready = 1;
         if (ln->conn.tls == NULL || g_tls_ops->pending(ln->conn.tls) == 0) {
             int64_t slice = KQVM_LINK_WAIT_SLICE_MS;
@@ -414,6 +421,21 @@ static void link_lose(kqvm_link_t* l, int status, const char* reason) {
     pal_mutex_lock(g_links_mutex);   /* `close` waits for it */
     pal_cond_broadcast(g_links_cond);
     pal_mutex_unlock(g_links_mutex);
+}
+
+/* A lane that failed (`why`): the link lost -- unless `close` began here. Then the peer closing
+ * after this node's CLOSE is the close this node asked for, whichever of the link's threads meets
+ * it first: a reader at the end of the stream, or a write -- the ACK of a frame given out just
+ * before the CLOSE, a HEARTBEAT, a frame -- on a connection the peer has closed. */
+static void link_failed(kqvm_link_t* l, const char* why) {
+    pal_mutex_lock(l->mutex);
+    int closing = l->closing;
+    pal_mutex_unlock(l->mutex);
+    if (closing) {
+        link_lose(l, KQVM_LINK_CLOSED, "closed by this node");
+    } else {
+        link_lose(l, KQVM_LINK_LOST, why);
+    }
 }
 
 /* ---- The readers --------------------------------------------------------------------------- */
@@ -761,7 +783,7 @@ static void link_writer(void* raw) {
             out_drop_acked(l);   /* `e` may be gone now: the pass goes on from its number */
             if (!ok) {
                 pal_mutex_unlock(l->mutex);
-                link_lose(l, KQVM_LINK_LOST, "the data lane failed");
+                link_failed(l, "the data lane failed");
                 pal_mutex_lock(l->mutex);
                 break;
             }
@@ -781,7 +803,6 @@ static void link_reader(void* raw) {
     kqvm_link_lane_t* ln = &l->lanes[lane - 1];
     uint8_t chunk[KQVM_LINK_READ_CHUNK];
     char why[KQVM_LINK_REASON_MAX];
-    int status = KQVM_LINK_LOST;
     int ok = lane_deliver(l, lane, why, sizeof why);   /* what came with the handshake */
     /* the control lane's reader keeps the link alive: it writes a HEARTBEAT when nothing was
      * written there for g_heartbeat_ms, and loses the link when nothing was read for g_silent_ms */
@@ -799,7 +820,7 @@ static void link_reader(void* raw) {
             uint64_t beat_at = written_ns + (uint64_t)beat_ms * 1000000u;
             if (beat_ms != 0 && (deadline_ns == 0 || beat_at < deadline_ns)) deadline_ns = beat_at;
         }
-        long n = lane_read(ln, chunk, sizeof chunk, deadline_ns, NULL);
+        long n = lane_read(ln, chunk, sizeof chunk, deadline_ns, l);
         pal_mutex_lock(l->mutex);
         int open = l->open;
         pal_mutex_unlock(l->mutex);
@@ -837,18 +858,8 @@ static void link_reader(void* raw) {
         }
         ok = lane_deliver(l, lane, why, sizeof why);
     }
-    if (ok == -1) status = KQVM_LINK_CLOSED;
-    if (ok == 0) {
-        pal_mutex_lock(l->mutex);
-        int closing = l->closing;
-        pal_mutex_unlock(l->mutex);
-        if (closing) {
-            /* the peer closed after this node's CLOSE: the close this node asked for */
-            status = KQVM_LINK_CLOSED;
-            snprintf(why, sizeof why, "closed by this node");
-        }
-    }
-    if (ok != 1) link_lose(l, status, why);
+    if (ok == -1) link_lose(l, KQVM_LINK_CLOSED, why);   /* the peer's CLOSE */
+    if (ok == 0) link_failed(l, why);
     link_thread_end(l);
 }
 
@@ -1312,7 +1323,7 @@ int kqvm_link_send(uint64_t link, const uint8_t* bytes, size_t len) {
     if (open && !ok) {
         char why[KQVM_LINK_REASON_MAX];
         snprintf(why, sizeof why, "the %s lane failed", lane_name(lane));
-        link_lose(l, KQVM_LINK_LOST, why);
+        link_failed(l, why);
     }
     return ok;
 }

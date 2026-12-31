@@ -37,7 +37,9 @@ ones: the program compiles and does something else.
 9. **A condition is a `bool`.** `if n { }` with an integer `n` does not compile; write
     `if n != 0 { }`.
 10. **A struct that holds an array is copied deeply on assignment.** **Silent** if you
-    expect sharing: after `var b = a`, `b.items.append(2)` leaves `a.items` unchanged. A
+    expect sharing: after `var b = a`, `b.items.append(2)` leaves `a.items` unchanged.
+    A parameter is the exception: a struct given to a `var` parameter shares its arrays,
+    so `s.items.append(2)` in the function reaches the caller. A
     class instance is shared by reference. Choose a class when several places must see
     the same data, and mind the cost of copying big structs in loops.
 11. **Without `virtual`, there is no dynamic dispatch.** **Silent.** A method redefined in

@@ -18,12 +18,282 @@ What the next published build brings, gathered here until it is cut.
   named a directory of the store. A path that is absolute, leaves the repository, goes through
   a symbolic link or holds `&` or `?` is refused, status 1; so is one whose package came from its
   source mirror, when the store does not have it. Spec koloq 5.3 rule 5.
+
+- **A program on a pseudo-terminal** (`process`): `Command.start_pty(cols, rows)` starts a
+  program whose standard input, output and error are a terminal this program holds the other
+  side of, which a full-screen program needs (it reads the terminal's size, switches it to raw
+  mode, draws with escape sequences); pipes gave it none of that. The `Pty` it returns writes
+  what is typed (`write`, `write_text`; byte 3 is Ctrl-C), changes the size (`resize`, which the
+  program is told), and stops the program with its process group (`terminate`, `kill`,
+  `close` to hang up). `Pty.output()` gives the reading side as an object of its own, a
+  `PtyReader`: `read` gives the terminal's bytes as an `array<uint8>` and waits without holding
+  a thread of the VM, so an actor given the reader by `mov` reads while the one that keeps the
+  `Pty` writes. The end of the output is an empty read, once the program has ended and what it
+  wrote has been read: the same under Linux, macOS and Windows. `process.pty_available()` tells
+  whether the system has one (under Windows, from Windows 10 1809: the pseudo-console).
+  `TERM` is left to the caller. `wait`, `wait_timeout` and `terminate` read the output while
+  they wait and keep it for the reader, which gives it first: a program whose output nobody
+  reads still ends (unread, it would wait for room, and under macOS 27 its exit waits until
+  its terminal is emptied). Guide 74.5, the `process` demo.
+
+  The VM has seven natives more (`proc_pty_start` to `proc_pty_available`, `0x1011`-`0x1017`):
+  a program that uses them does not load on an earlier VM.
+
+- **Windows: `Child.kill()` leaves running what a Koloq child started**, as under macOS and
+  Linux: a server that a child program had started with `process` died with that child. A
+  process a Koloq program starts now has a job of its own, outside its parent's, as it has a
+  process group of its own under POSIX; the commands of a killed shell still end with it.
+  **An application already installed with `kqapp` must be installed again**: until then it
+  keeps its launcher, and the old behaviour for what it starts.
+
+## 1.0.0-rc.3+b38
+
+The third release candidate, the one the Koloq Actor Mesh (KAM) builds on at its tier 0: a
+program knows the names its package declares on the bus (`lang.vm.bus_names()`, the
+`bus_data` record), `koloq add bus-actor` publishes an actor class without an editor, `koloq
+build` refuses a `factory` the package does not export, a node lost is told to whoever watches
+its actors (`net.link.declare_lost`, the `[membership]` keys of `runtime.toml`), and VS Code
+has its step in the tutorial and its appendix in the guide. Same format revision as b37 (f9),
+the ABI `1+f9;1.0.0-rc.3`: what b37 built runs on b38, what b38 builds does not run on b37.
+**The links are not compatible**: nodes of b38 and of b35 to b37 no longer understand each
+other; update every node of a mesh together.
+
+- **Koloq in VS Code, in the tutorial and in the guide**: the tutorial's step 14, *Working in
+  VS Code*, walks a small project, `tally`, from its creation to its profile without leaving
+  the editor; Appendix O of the guide, *Koloq in VS Code*, is the reference of the extension
+  `koloq.koloq-vscode`: each part, the command it runs, the setting that changes it, and how
+  to point it at the toolchain (`koloq.cliPath`). *Where to go next* becomes step 15.
+- **A map that crosses a link can be used**: a `map<K,V>` returned by a call to an actor of
+  another node, or held as a value of such a map, ended the program at its first use with
+  `KQVM-E304`. The VM now tags the map it reads from the link as it tags
+  a program's own.
+- **An array of maps crosses a link as the value of a map**: a call to an actor of another
+  node that answered a `map<string, array<map<string, int32>>>` failed with
+  `RemoteFailureException: the reply cannot be read`, as did any map holding arrays of maps
+  read from a link. The VM looked for an array of the untyped map, which no program declares; it now
+  takes the program's array of maps, each map reading its entries' types from the link. The
+  frame is unchanged. No rebuild needed.
+- **A copy still out of heap after a compaction says `out of heap`**: a value copied whole
+  (`var kept = f()` of an `array<array<uint8>>` that fills half the heap) that found no room
+  after its compactions stopped with `KQVM-E304 fault at opcode 0xC6`. It now stops with
+  `KQVM-E302 out of heap ... retry with a larger --heap-size`, as on its first attempt. No
+  rebuild needed.
+- **A receive no longer stops the program out of heap on a fragmented heap**: `recv`, `peek`
+  and `recv_from` of a socket, and the receives of TLS, stopped with `KQVM-E302` when no free
+  block held the bytes received, however much of the heap was free (102 KiB of 1 MiB live, the
+  largest free block 15 KiB for 16 KiB asked). The heap is compacted for them, as for a file
+  read. No rebuild needed.
+- **A link closed here says `closed by this node`, every time**: now and then, `close()`
+  ended in `lost` with `the control lane failed` (status lost, not closed). The ACK of a frame
+  read just before the CLOSE could still be written once the peer had closed in answer, and
+  its failure was told as a loss. Once `close` has begun, a lane failing on either side of
+  the link (read or write) is the close this node asked for. No rebuild needed.
+- **A program that ends while a stopped actor's blocking call is still under way no longer
+  crashes**: `lang.actor.stop` of an actor in `time.sleep`, or in a blocking read or accept,
+  abandons the call, which goes on by itself. When it ended while the program did, it delivered
+  into the runtime already freed: a segmentation fault at the exit. While such a call is left,
+  the VM now ends the process without freeing what the call still uses, as for `os.exit`.
+- **The enums of a `.kqd` keep what they are once it is loaded**: the VM imported a type the
+  program does not name itself without its `#flags` mark nor its members. Such a `#flags`
+  enum was reported as `ENUM` by `lang.rtti`, not `FLAGS_ENUM`, and `serialize` refused every
+  value of an enum of the library (`an enum value that is none of its members`). Both are
+  imported now. No rebuild needed.
+- **`serialize` writes a `#flags` value that combines members**: `Access.READ | Access.EXEC`
+  was refused with `an enum value that is none of its members`. It is written as the names of
+  its members and read back, in streams and in images.
+- **The `serialize` stream's format is version 1** (`serialize.FORMAT_VERSION`), before 1.0.0.
+  A stream an earlier build wrote (version 2) is refused with `format version 2, not 1`: write
+  it again. Programs that exchange streams, nodes included, are updated together.
+- **The listing of a program that reads a stream assembles again**: kqc holds every stream
+  in a `future` alone (type 18), and `koloq-dis` lists it so, but `kqa` refused `stream_next`
+  on such a handle (`KQA-E222`). `stream_next` and `stream_next_within` now read a `future`
+  alone too, the value untyped, read with a modifier as the result of `future_wait`; a
+  `future<T>` is still refused.
+- **An exported generic `typealias` is part of a library's API**: it had no entry in the API
+  index, so changing it went unseen by the frozen references. The index now lists it (`generic
+  typealias 1`) with the fingerprint of its text, and a unit that uses it records it with the
+  APIs it was compiled against. Rebuild a library that exports one for its index to list it.
+- **An array of a fixed size crosses to an actor of another node**, as a parameter or a result,
+  alone or inside another array, as between two actors of one program: the call ended in
+  `ArrivalRefusedException` (`the call was refused on the actor's node`), and a method
+  returning one in `RemoteFailureException` (`the reply cannot be read`). The node that reads a
+  call or its reply reads each value whose bytes name no type as the type the method's signature
+  declares. As the value of a `map` parameter, an array of a fixed size is still refused.
+- **Declaring something after a generic no longer changes its API fingerprint**: the text a
+  library keeps of a generic declaration ran up to the next declaration, blank lines and the
+  place of its comments included, and the fingerprint in the API index hashes that text, so a
+  declaration added after a generic reported it as changed. The text now ends with the
+  declaration itself. The fingerprint of nearly every generic differs once from the one an
+  earlier build wrote, with no change of its API.
+- **A stream's method starts at the first read of its stream, as the spec says (11.15)**: kqc
+  wrote no result type in the record of a method returning `stream<T>`, so the VM never knew
+  that the call opened a stream and sent it at once. The method ran as soon as the stream was
+  opened, before any read, and `_ = a.items(5)` ran it too. kqc now writes the stream's type,
+  as KQA does, and the call is held until the first read. A class of a `.kqd` had the same
+  fault in the VM: its stream types were imported as plain futures; they stay streams.
+  Rebuild the programs and libraries that open streams.
+- **An actor whose `all_responses` or `first_response` reached its time limit waits rightly
+  afterwards**: on a worker, such an actor could resume its next wait -- an awaited call, a
+  future -- before its reply, at the next reply any other actor received or as its own time
+  limit was delivered late, and go on with a wrong value. And after an ordinary awaited
+  call in the same actor, the limit raised `call timed out after 0 ms` in place of
+  `all_responses: timed out waiting for futures`, and left the next such await of the actor
+  in the state of the first. Each wake now ends the wait it was meant for, and no other.
+- **`shell.LineReader` draws an input of several lines, or wider than the terminal, where it
+  is**: the cursor and the text were misplaced once the input had a second line or went past
+  the right edge, and `Left` and `Right` counted a double-width character as one column.
+- **`shell.LineReader` has `Ctrl-A`, `Ctrl-E`, `Ctrl-K`, `Ctrl-U` and `Ctrl-W`**, as in
+  readline, on the line the cursor is on. `Home` and `End` now go to the beginning and the
+  end of that line, not of the whole input. Any other `Ctrl` or `Alt` key, and an escape
+  sequence the editor has no use for, add nothing: they were inserted as control characters.
+- **What is typed ahead at a terminal is no longer lost**: entering and leaving raw mode
+  discarded the input not read yet, so lines pasted together, or typed while a command ran,
+  vanished at the next `LineReader.read_line`. It now stays for the next read, of
+  `term.read_key`, `term.read_password` or the standard input. This is the VM's doing: it
+  takes a VM of this build.
+- **Under Linux, a line typed ahead in raw mode ends for the standard input**: when lines
+  were pasted at a `shell.LineReader` prompt, a following `io.read_line` got the next line
+  without its end and waited for another Enter. Raw mode now keeps the terminal's
+  translation of Enter's carriage return into a newline, so `term.read_key` gives `"\n"` as
+  the `text` of `Enter`, where it gave `"\r"` (its `key` and `ch` are unchanged).
+- **A tuple crosses from one node to another**: a call to an actor of another node that returned
+  a tuple -- alone, or in an array -- ended in `RemoteFailureException` (`the reply cannot be
+  read`), and a call that gave one as an argument was refused on the actor's node. The node that
+  reads the message now finds its own type by what the tuple is made of (`tuple<string,bool>`),
+  as it is numbered differently in each program.
+- **A capture of an actor parked on an `await` no longer races with what ends the wait**: a
+  reply or a time limit landing while the VM looked at the actor, or held it to write its image,
+  wrote the fields and the register the capture was reading.
+- **`lang.actor.stop` ends every wait of the actor it stops**: a stop that landed while the
+  actor's message was about to wait, or on an actor in an `await ... within` of
+  `all_responses` or `first_response`, left it waiting for its reply or its time limit; one
+  that landed as a `time.sleep` or a read was starting could instead end the program with the
+  fault of that native. The stop read the actor's wait while the actor wrote it.
+- **A call that leaves out an argument whose default is a map takes the default when the function
+  comes from a library**: `texts : map<string, string> = {}` (or `{"a": "b"}`) on a function or a
+  method of a library, called by an importer without that argument, failed with `KQC-E260`
+  (`No matching function for call`): the library's metadata did not carry the map, so the
+  importer saw a parameter without a default. It now writes it as a list of `(key, value)`
+  tuples (the metadata format gets no new code), and the call builds a new map of the
+  parameter's type from it. Within one module the default already worked. **A library has to be
+  built again** for its map defaults to be used by its importers; built again, the API
+  fingerprint of each such function holds its default, so a binary built against the library
+  built by an earlier build is refused by it and is compiled again (no standard library
+  function has such a parameter).
+- **`net.link.remote_raising<I, E>`: the library that makes a reference chooses the class of an
+  unreachable actor.** A call through a reference it makes raises `E`, a class that derives from
+  `ActorUnreachableException`, where it raised `ActorUnreachableException`: no link to the node,
+  the link lost while the call waits, the actor not on the node. A `catch` of
+  `ActorUnreachableException` still takes it. The system sets its `message`, `target`, `detail`,
+  and a field `handled` of an enum type when it has one (`1` nothing handled, `2` it may have
+  been); the first class given for an identity stays. A send pays nothing for it.
+- **`os.exit` while a thread waits in a read of a pipe no longer reads the table of open files
+  unguarded**: when an actor waited in such a read, the flush of the program's files went on
+  without the lock, and a file opened or closed at that moment could make it flush a stream
+  already closed. The flush now takes a lock of its own, never held across a read.
+- **`lang.actor.stop` no longer risks skipping `onStop`**: when the actor's worker took the
+  stop request while the caller was still recording it, the interruption meant for the
+  stopped message could fall on `onStop` itself, which then did not run to its end.
+- **`net.websocket`: a `receive(timeout_ms)` that runs out in the middle of a message no longer
+  loses it**: the start of the message was dropped and the connection closed, which cut a client
+  waiting in short slices over a slow link. What had arrived is now kept, the connection stays
+  open (`is_open()` is `true`) and the next `receive` returns the message whole. A program that
+  counted on the closing to drop a peer stopped in the middle of a message calls `close()`
+  itself. `WebSocket` has new private fields, added after the others: its frozen layout grows.
+- **A call to an actor of another node finds its method when the two programs do not number
+  their types alike**: the fingerprint by which a call names its method's signature hashed the
+  names the registry gives the types of its parameters and of its result, and a type without a
+  name of its own -- an array, a pointer, a tuple, a variant -- is named there by its rank in
+  its binary (`array#2`). Two programs compiled apart that met their arrays in another order
+  did not agree, and a call that takes or returns an `array<string>` ended in
+  `UnknownMessageException` (`the actor's node knows no such method`); between two runs of one
+  program, or by chance, the ranks were the same. The fingerprint now names such a type by what
+  it is made of (`array<string>`, `tuple<string,bool>`, the specification 14.2 rule 4), the
+  same in every program. **The fingerprint of a method whose signature has such a type, or an
+  alias of a primitive, is no longer the one earlier builds computed**: a node of this build
+  and a node of an earlier one do not find each other's such methods (they did only when
+  their ranks agreed); the fingerprints of the other methods and the frames' layout are
+  unchanged.
+- **`os.exit` ends the process even while a thread waits for input**: called from an actor while
+  `main` waited in `io.read_line` (or from `main` while an actor did, or read a pipe), the
+  process stayed until the input came, and took the line typed next as an answer. The exit now
+  flushes only what was written: standard output, error output and the files written to. A
+  program's test case can hold its standard input open (`stdin_open = true` in `cases.toml`).
+- **`shell.LineReader` takes Ctrl-D and Ctrl-R at a terminal**: both were inserted in the line
+  as characters, so a prompt could not be left with Ctrl-D. Ctrl-D on an empty input now ends it
+  as the end of a redirected input does (`read_line` raises `ExitRequestedException`, and
+  `Shell.run` returns the last command's status); on a line that is not empty it deletes the
+  character under the cursor. Ctrl-R searches the history backwards, as in readline: Enter runs
+  the command found, Ctrl-G or Escape gives the line back.
+- **`sys.user_name()` gives the account the process runs as, what `id -un` prints**: under
+  Linux and macOS it gave the session's login name first (`getlogin()`), so in a session opened
+  from a root context, or after a `su`, it gave `root` where `id -un` gives the user, and a
+  program that took it for its principal was refused. It now reads the user database's entry
+  for the effective uid, and throws `SysException` when there is none, without falling back on
+  `USER`, `LOGNAME` or `getlogin()`. Under Windows it was already the process token's account;
+  it no longer falls back on `USERNAME` either.
+- **`lang.rtti.type_info<T>()`** gives the `TypeInfo` of a type argument, without a value: in a
+  generic, the name of the type its parameter stands for, an actor interface included, where
+  `type_of` on a nil reference says `Actor`.
+- **A call with a reply sent to an actor that is running no longer reads that actor's VM**: to
+  know whether an `async` call opens a stream, the sender looked the method up in the receiver's
+  own tables of virtual methods, on its own thread, while the receiver's worker was adding to
+  them (the first object of a class, the first call through an interface). ThreadSanitizer saw
+  the data race (`kqvm_vm_vtable_index`, `kqvm_vm_method_through`); under load the sender could
+  read a table just freed, or build one twice. The sender now finds the method from the
+  receiver's class in its own VM. The hooks the runtime calls into the VM are also set once, by
+  the program's VM, not written again at each spawn.
+- **`fs.mkdir_all(path)` throws when a file stands where the directory goes**, as `mkdir -p`
+  does: under Linux and macOS it accepted any existing entry as the directory, so
+  `fs.mkdir_all("taken")` over a file named `taken` returned without an error and created
+  nothing. It now throws `FsException` (`… file exists (EEXIST)`, as `mkdir -p` says); a
+  directory that exists already, or a symbolic link to one, is still accepted. A file in the
+  place of a parent (`taken/sub`, `… not a directory (ENOTDIR)`), and the form with a `mode`,
+  already threw.
+- **`koloq-sweep --min-timeout <s>`**: the shortest time a case's own `timeout` gives its run, for
+  a `--vm` that does more than run the program, such as a memory checker. The gate's leaks step
+  passes it: a case limited to 5 s was killed while `leaks` was still reading it on a slow Mac,
+  and failed for want of a report.
+- **A `try` or a `match` every path of which returns no longer makes kqvm refuse the program**:
+  a `return` in a `try`/`finally` placed in a `try`/`catch`, a `return` in each branch of a
+  `match` placed in a `try`, or a `finally` that throws there, compiled to a jump past the
+  function's last word, which kqvm's load-time verifier refused (`KQVM-E105 … V-J1`, then
+  `KQVM-E100`). kqc now knows that such a `try` or `match` ends its paths and adds no jump
+  after it.
+- **A red test names its cases and its values**: `koloq test` shows, before the end of a red
+  test program's outputs, the `[FAIL]` and `[ERROR]` lines of its whole standard output (the first
+  20, then `… and <n> more`) and the summary of the `test` module's runner, where a long output hid
+  them (spec `koloq` 6.13 rule 11). A failed `test.assert_eq` or `assert_ne` shows both values and
+  their type when the type has a text, a string quoted with its invisible characters escaped and
+  cut past 200 characters: `assert_eq failed: got 5, expected 4 (int32)`; for another type, its
+  name (`values of struct Pair`).
+- **A function that assigns a field of a `var` struct parameter and never reads it is refused**
+  (`KQC-E378`): the parameter is the function's own copy, so `fn add_status(var total : struct
+  Status, …) { total.ok += 1 }` changed nothing for its caller, without a word. The message says
+  what to write: return the struct and let the caller assign it, or make the type a class (spec
+  7.2 rule 7). A tuple parameter is checked the same way.
+- **`koloq build` refuses a factory the package does not export**: the `factory` of an anchored
+  "on-demand" or "actor-pool" name (and a `prepare`) must be a function the package exports, of
+  the signature the schema gives; one its sources declare without `export` was told "not a
+  function of the package", and is now refused as such, with `KAM-E102`. Each message of a
+  factory names the package and says the signature expected: `factory: make is not a function
+  of the package app, expected fn (string) -> app.Holder`, `… make is a function the package app
+  does not export, expected export fn (string) -> app.Holder`, `… make of the package app is
+  fn () -> app.Holder, not fn (string) -> app.Holder` (spec `koloq` 2.19 rule 8).
+  `koloq add bus-actor` refuses it the same way, and no longer writes a second function of
+  its name.
 - **`koloq add bus-actor <Class> --name <name> --kind <kind>` publishes an actor class on the
   bus without an editor**: it writes the `[[bus.actor]]` element in `koloq.toml` and, for an
   anchored "on-demand" or "actor-pool", a factory of the right signature in the file of the
   class; it first checks the result as `koloq build` does, against the package's code read from
   its sources, and refuses what the build would refuse, with its KAM-E codes (spec `koloq`
   6.3.1).
+- **An operation on a certificate no longer makes a TLS session's read fail**: OpenSSL keeps its
+  errors on a queue of the thread, and `SSL_get_error` read one that `Certificate.from_pem` had
+  left there (its DER attempt) as the read's own, so a read that should have waited for its time
+  limit failed at once, "the TLS session is closed, or the connection was lost" -- for any actor
+  on that thread. The queue is now emptied before each handshake, read, write and shutdown of a
+  session, and after every native of `crypto` and `crypto.x509`.
 - **A node that ends while one of its links is being lost ends with its own code**: the links are
   closed and their threads ended before the actors, their registry and their schedulers are given
   back, where they were closed last. A loss or a frame read in between was told to an actor of a
@@ -48,7 +318,16 @@ What the next published build brings, gathered here until it is cut.
 - **`scheduleAt` instants already past fire in their own order**: two timers whose instants are
   past when armed fire the oldest first, where they fired in the order they were armed. An
   instant a few milliseconds ahead when computed, past by the time the actor arms it, no longer
-  comes before an older one.
+  comes before an older one. The order holds however slowly the actor arms them: one armed, then
+  200 ms of work in the same message, then an older one, ran the first one first on a slow or
+  loaded machine (under TSan); an instant already past is now in the mailbox when `scheduleAt`
+  returns, and a firing waiting there never runs before one due earlier.
+- **A periodic timer slower than its actor no longer delays its messages without bound**: an
+  `onTimer` that takes longer than the period piled one firing per period into the mailbox, and
+  the actor's other messages waited behind all of them (with a period of 10 ms and an `onTimer`
+  of 15 ms, 2 s of wait after 4 s; with 1 ms and 2 ms, 4 s). A periodic timer now has at most one
+  firing waiting in the mailbox, which stands for the periods missed: a message waits behind one
+  firing at most (29 ms and 4 ms in the same runs).
 - **`kqvm-confine` on Windows keeps the grant of a directory it reads**, and
   `kqvm-confine --revoke <dir>` takes it back. A `--read` directory and `kqvm`'s are read through a
   capability of the directory's own, granted once by an ACE and kept, rather than an ACE for each
@@ -177,7 +456,9 @@ What the next published build brings, gathered here until it is cut.
   `package_name()`, `package_version()` and `bus_names()` read what `koloq build` writes into
   the program -- its package, and each `[[bus.actor]]` of its manifest with its kind and the
   actor interfaces its class implements, in a new `bus_data` record of the `.kqx` metadata
-  (`kqc --bus-actor`). A program built without them reads `""` and no names.
+  (`kqc --bus-actor`). A program built without them reads `""` and no names. A `--bus-actor` kqc
+  cannot write is refused with `KQC-E379`; the VM refuses a `bus_data` whose name, kind or
+  contract holds a tab, a line feed, a comma or a NUL (KQVM-E008).
 - **`lang.actor.remaining_ms()`**: the milliseconds left before the deadline of the call the
   current message belongs to, next to `cancelled()`: `0` once it has passed, `-1` without a
   deadline. A call from another node brings its deadline (the time limit of its `await`), and

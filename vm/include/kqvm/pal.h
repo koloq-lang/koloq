@@ -558,10 +558,11 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
 int pal_process_wait(pal_process_t* p, int32_t* out_code);  /* blocks; 1/0 */
 int pal_process_poll(pal_process_t* p, int32_t* out_code);  /* 1 ended, 0 running, -1 error */
 
-/* Forcibly ends the child and what it started: SIGKILL to its process group on
- * POSIX (its own group, unless its stdin is a terminal), TerminateJobObject of
+/* Forcibly ends the child and what it started in its group: SIGKILL to its process
+ * group on POSIX (its own group, unless its stdin is a terminal), TerminateJobObject of
  * its own job on Windows (TerminateProcess of the child alone when it could not
- * join a job), so a command a shell started dies with it. 1/0. */
+ * join a job), so a command a shell started dies with it. A process a child VM started
+ * with pal_process_spawn has a group, or a job, of its own: it goes on. 1/0. */
 int pal_process_kill(pal_process_t* p);
 
 /* Sends `os_signum` (from pal_signal_os_number). Windows has no signals for
@@ -593,6 +594,61 @@ int pal_process_end_signal(const pal_process_t* p);
 /* Releases the record; does not stop the child. NULL is ignored. */
 void pal_process_free(pal_process_t* p);
 
+/* ---- Pseudo-terminals -----------------------------------------------------------
+ * For `process`: a child whose three standard streams are a terminal this process holds
+ * the other side of -- what a full-screen program needs to run. POSIX: posix_openpt, and
+ * the child leads a session of its own with the terminal as its controlling terminal
+ * (setsid, TIOCSCTTY), hence a process group of its own. Windows: a pseudo-console
+ * (CreatePseudoConsole, Windows 10 1809), looked up when first asked for.
+ *
+ * The terminal's output ends once the child has ended and what it wrote has been read:
+ * the same on every system, where the systems differ (Linux ends it when the last process
+ * holding the terminal closes it, macOS drops what is unread then, a pseudo-console never
+ * ends it by itself). What the child left running is cut off from then on.
+ *
+ * One thread may read (pal_pty_read, pal_pty_ready) while another writes, resizes or hangs
+ * up: a hang-up ends the calls under way within a few tens of milliseconds, and the system's
+ * handles are closed once the last of them has returned. */
+typedef struct pal_pty pal_pty_t;
+
+/* Whether this system has pseudo-terminals. */
+int pal_pty_available(void);
+
+/* Starts `spec`'s program on a new pseudo-terminal of `cols` x `rows`; spec->stdio and
+ * spec->new_group are not read. The child's record, and the terminal in *out_pty; NULL when
+ * it could not be started (errno / the system's last error says why). */
+pal_process_t* pal_pty_spawn(const pal_spawn_spec_t* spec, int cols, int rows, pal_pty_t** out_pty);
+
+/* Reads what the child wrote: waits for it, then the bytes read (> 0); 0 at the end of the
+ * terminal's output or once hung up. */
+long pal_pty_read(pal_pty_t* t, void* buf, size_t len);
+
+/* Whether pal_pty_read returns at once (bytes are waiting, or the output has ended), after
+ * waiting `timeout_ms` at most. */
+int pal_pty_ready(pal_pty_t* t, int64_t timeout_ms);
+
+/* Reads what the child wrote and nobody has read yet, waiting `timeout_ms` at most (one
+ * slice) for it, and keeps it: the next pal_pty_read gives it first, in order. For a wait on
+ * the child: a child whose output nobody reads goes on -- past the terminal's buffer it
+ * waits for room on every system, and macOS ends it only once its terminal was emptied.
+ * Nothing is kept once hung up. Never fails: what it cannot keep stays on the terminal. */
+void pal_pty_keep(pal_pty_t* t, int64_t timeout_ms);
+
+/* Writes all of `data` as the terminal's input, waiting for room. 1, or 0 when it could not
+ * all be written: hung up, or the child ended without reading it (errno). */
+int pal_pty_write_all(pal_pty_t* t, const void* data, size_t len);
+
+/* Changes the terminal's size; the child is told (SIGWINCH on POSIX). 1/0. */
+int pal_pty_resize(pal_pty_t* t, int cols, int rows);
+
+/* Hangs the terminal up: its session gets SIGHUP on POSIX, the processes attached to the
+ * pseudo-console are ended on Windows. Reads then return 0, writes and resizes fail. */
+void pal_pty_hangup(pal_pty_t* t);
+
+/* Hangs up if not done, and releases the record. To be called before pal_process_free of
+ * its child, with no call under way. NULL is ignored. */
+void pal_pty_free(pal_pty_t* t);
+
 /* ---- Terminal ------------------------------------------------------------------
  * For `term`. On POSIX these are isatty, ioctl(TIOCGWINSZ), termios
  * and select. On Windows the console
@@ -617,14 +673,22 @@ int pal_term_is_utf8(void);
 
 /* Raw mode on stdin: no line buffering, no echo, no signal keys; keystrokes
  * arrive as bytes, cursor and function keys as ANSI escape sequences (on
- * Windows that takes ENABLE_VIRTUAL_TERMINAL_INPUT). Returns the previous
+ * Windows that takes ENABLE_VIRTUAL_TERMINAL_INPUT). On POSIX the CR-to-NL
+ * translation stays as it was, so that input left unread is whole lines for
+ * the next reader in cooked mode. Returns the previous
  * state to hand back to pal_term_raw_exit, or NULL when stdin is not a
  * terminal or the mode cannot be changed. */
 typedef struct pal_term_mode pal_term_mode_t;
 pal_term_mode_t* pal_term_raw_enter(void);
 
-/* Restores the state `saved` recorded and releases it. 1 on success. */
-int pal_term_raw_exit(pal_term_mode_t* saved);
+/* Restores the state `saved` recorded and releases it. 1 on success. Input not
+ * read yet stays for the next read, unless `discard` is set; entering raw mode
+ * never discards it. */
+int pal_term_raw_exit(pal_term_mode_t* saved, int discard);
+
+/* The smallest `cap` pal_term_read takes, so what reading one key asks for: one
+ * byte, and on Windows one character with room for a surrogate pair. */
+size_t pal_term_read_min(void);
 
 /* Reads what stdin has, at most `cap` bytes, waiting at most `timeout_ms`
  * (negative: no limit). Returns the byte count, 0 on timeout, -1 at end of

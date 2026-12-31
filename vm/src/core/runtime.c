@@ -90,7 +90,8 @@ void kqvm_cpu_init(kqvm_cpu_t* cpu, kqvm_mem_t* mem, const kqvm_rtti_table_t* rt
 }
 
 
-void kqvm_cpu_request_yield(kqvm_cpu_t* cpu) {
+void kqvm_cpu_request_yield(kqvm_cpu_t* cpu, uint64_t wake_id) {
+    cpu->self_actor->wait_wake_id = wake_id;
     cpu->has_pending_yield = 1;
 }
 
@@ -128,6 +129,7 @@ static void kqvm_blocking_job_run(void* raw) {
     if (det) {
         kqvm_det_external_end();
     }
+    kqvm_background_work_add(-1); /* last: the end of the program may free everything from here */
 }
 
 /* A blocking call of root (or of an actor inside a nested call) under the deterministic mode: on a
@@ -156,6 +158,7 @@ static void kqvm_det_blocking_job_run(void* raw) {
     job->faulted = faulted;
     job->cause = cause;
     job->done = 1;            /* the waiter frees the job from here: not touched again */
+    reg->reply_generation++;
     pal_cond_broadcast(reg->reply_cond);
     pal_mutex_unlock(reg->mutex);
     /* the waiter ends the outside wait once it has seen `done`: ended here, a step between its
@@ -187,11 +190,13 @@ static int kqvm_cpu_blocking_run_det(kqvm_cpu_t* cpu, int has_reply, size_t repl
     for (;;) {
         pal_mutex_lock(reg->mutex);
         int done = job->done;
+        uint64_t seen = reg->reply_generation;
         pal_mutex_unlock(reg->mutex);
         if (done) {
             break;
         }
-        kqvm_det_wait(reg, 0);
+        /* the job may end before the wait begins: `seen` keeps its broadcast from being missed */
+        kqvm_det_wait_since(reg, 0, seen);
     }
     kqvm_det_external_end();
     kqvm_val_t value = job->value;
@@ -218,7 +223,6 @@ int kqvm_cpu_blocking_resume(kqvm_cpu_t* cpu, uint32_t native_id) {
         return 0;
     }
     self->await_active = 0;
-    self->blocking_correlation_id = 0;
     if (self->await_reply_delta != KQVM_BLOCKING_NO_REPLY) {
         kqvm_native_write_stack(cpu, self->await_reply_delta, cpu->pending_wait_native_value);
     }
@@ -290,12 +294,13 @@ int kqvm_cpu_blocking_start(kqvm_cpu_t* cpu, uint32_t native_id, int has_reply, 
     self->await_active = 1;
     self->await_native_id = native_id;
     self->await_reply_delta = has_reply ? reply_delta : KQVM_BLOCKING_NO_REPLY;
-    self->blocking_correlation_id = corr;
 
     if (kqvm_det_on()) {
         kqvm_det_external_begin();
     }
+    kqvm_background_work_add(1);
     if (!pal_thread_create_detached(kqvm_blocking_job_run, job)) {
+        kqvm_background_work_add(-1);
         if (kqvm_det_on()) {
             kqvm_det_external_end();
         }
@@ -324,7 +329,7 @@ int kqvm_cpu_blocking_start(kqvm_cpu_t* cpu, uint32_t native_id, int has_reply, 
         }
         return 1;
     }
-    kqvm_cpu_request_yield(cpu);
+    kqvm_cpu_request_yield(cpu, corr);
     return 1;
 }
 
@@ -356,7 +361,6 @@ int kqvm_cpu_sleep_virtual(kqvm_cpu_t* cpu, uint32_t native_id, int64_t ns) {
     self->await_active = 1;
     self->await_native_id = native_id;
     self->await_reply_delta = KQVM_BLOCKING_NO_REPLY;
-    self->blocking_correlation_id = corr;
     if (!kqvm_timer_manager_arm_native_done(reg->timers, corr, deadline)) {
         self->await_active = 0;
         cpu->fault_opcode = KQVM_OP_CALLN;
@@ -369,7 +373,7 @@ int kqvm_cpu_sleep_virtual(kqvm_cpu_t* cpu, uint32_t native_id, int64_t ns) {
         self->await_active = 0; /* due already: nothing to wait for */
         return 1;
     }
-    kqvm_cpu_request_yield(cpu);
+    kqvm_cpu_request_yield(cpu, corr);
     return 1;
 }
 

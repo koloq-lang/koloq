@@ -282,14 +282,17 @@ int pal_sys_disk_usage(const char* path, int64_t* out_total, int64_t* out_free, 
 }
 
 size_t pal_sys_user_name(char* buf, size_t buf_cap) {
-    /* The logged-on user's name (GetUserNameW), else USERNAME. */
+    /* The name of the account the process runs as: GetUserNameW reads the
+     * calling thread's token, which is the process's token (the VM does not
+     * impersonate), so a `runas` process gives the account it runs as, not the
+     * desktop's. Not USERNAME, which anyone may set: a failure gives 0, and
+     * sys.user_name() throws. */
     wchar_t name[256 + 1];
     DWORD len = (DWORD)(sizeof(name) / sizeof(name[0]));
     if (GetUserNameW(name, &len)) {
         return pal_win32_narrow_into(name, buf, buf_cap);
     }
-    const wchar_t* env = _wgetenv(L"USERNAME");
-    return (env != NULL) ? pal_win32_narrow_into(env, buf, buf_cap) : 0;
+    return 0;
 }
 
 size_t pal_tz_windows_key(char* buf, size_t buf_cap) {
@@ -2983,7 +2986,83 @@ int pal_win32_term_events(DWORD pid, HANDLE* term_ev, HANDLE* ready_ev) {
     return ok;
 }
 
-pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]) {
+/* The pseudo-console's functions (Windows 10 1809), looked up once: a VM built with an older
+ * SDK compiles, and one run on an older system answers that it has none. */
+#ifndef PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
+#define PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE 0x00020016
+#endif
+typedef HRESULT (WINAPI *pal_win32_pcon_create_fn)(COORD size, HANDLE in, HANDLE out, DWORD flags, void** hpc);
+typedef HRESULT (WINAPI *pal_win32_pcon_resize_fn)(void* hpc, COORD size);
+typedef void (WINAPI *pal_win32_pcon_close_fn)(void* hpc);
+static INIT_ONCE g_pal_pcon_once = INIT_ONCE_STATIC_INIT;
+static pal_win32_pcon_create_fn g_pal_pcon_create = NULL;
+static pal_win32_pcon_resize_fn g_pal_pcon_resize = NULL;
+static pal_win32_pcon_close_fn g_pal_pcon_close = NULL;
+
+static BOOL CALLBACK pal_win32_pcon_lookup(PINIT_ONCE once, PVOID param, PVOID* context) {
+    (void)once;
+    (void)param;
+    (void)context;
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (k32 != NULL) {
+        /* function pointer to function pointer through memcpy, without the pedantic cast */
+        FARPROC found[3];
+        found[0] = GetProcAddress(k32, "CreatePseudoConsole");
+        found[1] = GetProcAddress(k32, "ResizePseudoConsole");
+        found[2] = GetProcAddress(k32, "ClosePseudoConsole");
+        pal_win32_pcon_create_fn create = NULL;
+        pal_win32_pcon_resize_fn resize = NULL;
+        pal_win32_pcon_close_fn close_fn = NULL;
+        memcpy(&create, &found[0], sizeof(create));
+        memcpy(&resize, &found[1], sizeof(resize));
+        memcpy(&close_fn, &found[2], sizeof(close_fn));
+        if (create != NULL && resize != NULL && close_fn != NULL) {
+            g_pal_pcon_create = create;
+            g_pal_pcon_resize = resize;
+            g_pal_pcon_close = close_fn;
+        }
+    }
+    return TRUE;
+}
+
+int pal_pty_available(void) {
+    InitOnceExecuteOnce(&g_pal_pcon_once, pal_win32_pcon_lookup, NULL, NULL);
+    return g_pal_pcon_create != NULL;
+}
+
+/* Whether this process is in a job that lets its children leave it when they are created
+ * with CREATE_BREAKAWAY_FROM_JOB: the one pal_win32_process_spawn makes, or the launcher's
+ * (koloq_launcher_win32.c). A job that does not allow it -- kqvm-confine's, a CI runner's --
+ * keeps them, and asking would fail the creation (ERROR_ACCESS_DENIED). */
+static int pal_win32_job_may_be_left(void) {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+    return QueryInformationJobObject(NULL, JobObjectExtendedLimitInformation, &limits, sizeof(limits), NULL)
+        && (limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_BREAKAWAY_OK) != 0;
+}
+
+/* CreateProcessW for a child: when this process's job may be left, out of it. A job around
+ * that one may still refuse (ERROR_ACCESS_DENIED): the child is then created in the jobs of
+ * this process, as when none may be left. `cmd` is given again as it was: CreateProcessW may
+ * write in it. */
+static BOOL pal_win32_create_child(const wchar_t* app, wchar_t* cmd, BOOL inherit, DWORD flags, wchar_t* env,
+                                   const wchar_t* cwd, STARTUPINFOW* si, PROCESS_INFORMATION* pi) {
+    if (pal_win32_job_may_be_left()) {
+        wchar_t* copy = _wcsdup(cmd);
+        BOOL ok = copy != NULL
+            && CreateProcessW(app, copy, NULL, NULL, inherit, flags | CREATE_BREAKAWAY_FROM_JOB, env, cwd, si, pi);
+        DWORD err = (copy != NULL) ? GetLastError() : ERROR_NOT_ENOUGH_MEMORY;
+        free(copy);
+        if (ok || err != ERROR_ACCESS_DENIED) {
+            SetLastError(err);
+            return ok;
+        }
+    }
+    return CreateProcessW(app, cmd, NULL, NULL, inherit, flags, env, cwd, si, pi);
+}
+
+/* pal_process_spawn, and pal_pty_spawn's with `hpc` not NULL: the pseudo-console the child
+ * is attached to, which gives it its three standard streams (spec->stdio is then not read). */
+static pal_process_t* pal_win32_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3], void* hpc) {
     HANDLE child[3] = {NULL, NULL, NULL};
     HANDLE parent[3] = {NULL, NULL, NULL};
     pal_process_t* proc = NULL;
@@ -3000,6 +3079,10 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
 
     for (int i = 0; i < 3; i++) {
         parent_fds[i] = -1;
+        if (hpc != NULL) {
+            child[i] = INVALID_HANDLE_VALUE;   /* no stream of ours: the pseudo-console's */
+            continue;
+        }
         child[i] = pal_win32_child_stream(i, spec->stdio[i], &parent[i]);
         if (child[i] == NULL) {
             goto done;
@@ -3082,15 +3165,20 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
     }
     list_n += pal_win32_inheritable_sockets(list + list_n, PAL_WIN32_INHERIT_MAX);
     SIZE_T attr_size = 0;
-    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+    DWORD attr_count = (hpc != NULL) ? 2 : 1;
+    InitializeProcThreadAttributeList(NULL, attr_count, 0, &attr_size);
     attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size);
-    if (attrs == NULL || !InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size)) {
+    if (attrs == NULL || !InitializeProcThreadAttributeList(attrs, attr_count, 0, &attr_size)) {
         free(attrs);
         attrs = NULL;
         goto done;
     }
     if (list_n > 0 &&
         !UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list, list_n * sizeof(HANDLE), NULL, NULL)) {
+        goto done;
+    }
+    if (hpc != NULL &&
+        !UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, hpc, sizeof(void*), NULL, NULL)) {
         goto done;
     }
 
@@ -3101,17 +3189,34 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
     si.StartupInfo.hStdInput = (child[0] == INVALID_HANDLE_VALUE) ? NULL : child[0];
     si.StartupInfo.hStdOutput = (child[1] == INVALID_HANDLE_VALUE) ? NULL : child[1];
     si.StartupInfo.hStdError = (child[2] == INVALID_HANDLE_VALUE) ? NULL : child[2];
+    if (hpc != NULL) {
+        /* Standard handles that are said to be given, and are none: the child then takes
+         * the pseudo-console's. Left unsaid, it would be handed the values of this
+         * process's own handles, a redirected output among them, and write there or
+         * nowhere instead of to its terminal. */
+        si.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+        si.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+        si.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
+    }
     si.lpAttributeList = attrs;
     PROCESS_INFORMATION pi;
-    /* Suspended until it is in its own job, so that everything it starts is born in
-     * the job too: a kill ends the whole tree, as the POSIX process group does --
-     * otherwise `cmd /c "sleep 3 & echo late"` would leave its child running
-     * with the pipe held open. No KILL_ON_JOB_CLOSE: the VM's exit kills nothing,
-     * as on POSIX. Its own process group too, as on POSIX: a SIGINT reaches it alone, as a
-     * CTRL_BREAK_EVENT (pal_process_signal), and the console's Ctrl+C does not. */
+    /* Suspended until it is in its own job, so that what it starts is born in the job
+     * too: a kill ends it with the child, as the POSIX process group does -- otherwise
+     * `cmd /c "sleep 3 & echo late"` would leave its child running with the pipe held
+     * open. The job is the child's group: when this process is itself in a job of that
+     * kind (a VM started it), its child leaves that one, as a POSIX child leaves its
+     * parent's group for its own, and a kill of this process does not reach it. No
+     * KILL_ON_JOB_CLOSE: the VM's exit kills nothing, as on POSIX. Its own process group
+     * too, as on POSIX: a SIGINT reaches it alone, as a CTRL_BREAK_EVENT
+     * (pal_process_signal), and the console's Ctrl+C does not. */
     DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP;
+    if (hpc != NULL) {
+        /* On a pseudo-console the child is alone on its console already, and a new process
+         * group would make it deaf to the Ctrl+C typed there (byte 3 written to it). */
+        flags &= ~(DWORD)CREATE_NEW_PROCESS_GROUP;
+    }
     const wchar_t* app = (wapp[0] != L'\0') ? wapp : NULL;   /* NULL: CreateProcessW searches */
-    if (!CreateProcessW(app, wcmd, NULL, NULL, list_n > 0, flags, wenv, wcwd, &si.StartupInfo, &pi)) {
+    if (!pal_win32_create_child(app, wcmd, list_n > 0, flags, wenv, wcwd, &si.StartupInfo, &pi)) {
         /* Not found by CreateProcessW's own search, which keeps its order (the system
          * directories before PATH) and adds `.exe` alone: the PATH with the extensions of
          * PATHEXT, as a shell looks (`npm` is `npm.cmd`). */
@@ -3137,11 +3242,19 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
             }
             app = wfound;
         }
-        if (!CreateProcessW(app, wcmd, NULL, NULL, list_n > 0, flags, wenv, wcwd, &si.StartupInfo, &pi)) {
+        if (!pal_win32_create_child(app, wcmd, list_n > 0, flags, wenv, wcwd, &si.StartupInfo, &pi)) {
             goto done;
         }
     }
     HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (job != NULL) {
+        /* What the child starts may leave the job by asking to (CREATE_BREAKAWAY_FROM_JOB),
+         * as a child VM does for its own children; a shell does not ask. */
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+        memset(&limits, 0, sizeof(limits));
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        (void)SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+    }
     if (job != NULL && !AssignProcessToJobObject(job, pi.hProcess)) {
         CloseHandle(job);   /* the VM's own job forbids it: the child alone, as before */
         job = NULL;
@@ -3223,6 +3336,10 @@ done:
     return ok ? proc : NULL;
 }
 
+pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]) {
+    return pal_win32_process_spawn(spec, parent_fds, NULL);
+}
+
 /* The child has ended with `code`: keep the code and close its handle. The VM
  * keeps a record of every child until it exits; on POSIX a reaped child holds
  * nothing of the system's, here an open handle would stay -- one handle per
@@ -3266,7 +3383,7 @@ static int pal_win32_ask_stop(pal_process_t* p) {
     return 1;
 }
 
-/* The child and everything it started (its job), else the child alone, ended with
+/* The child and what it started in its job, else the child alone, ended with
  * PAL_WIN32_STOP_CODE; `sig` is the signal it stands for (9 or 15), which the status gives
  * (pal_process_end_signal) unless the child had already ended by itself. */
 static int pal_win32_process_terminate(pal_process_t* p, int sig) {
@@ -3376,6 +3493,398 @@ void pal_process_free(pal_process_t* p) {
     }
 }
 
+/* ---- Pseudo-terminals ----------------------------------------------------------------- */
+/* How long a call waits before it looks again at a hang-up and at the child's end. */
+#define PAL_WIN32_PTY_SLICE_MS 50
+
+struct pal_pty {
+    void* hpc;        /* the pseudo-console; closed by pal_win32_pty_close_console */
+    HANDLE in_wr;     /* what is written here is the console's input; NULL once closed */
+    int out_fd;       /* the console's output: the read end of an overlapped pipe, as a
+                       * child's output is (pal_win32_overlapped_pipe); -1 once closed */
+    HANDLE child;     /* a handle of the child of our own, to learn of its end without
+                       * touching its record (pal_process_wait closes the record's) */
+    SRWLOCK lock;     /* the fields below, the closing of the handles, and every use of hpc */
+    int console_closed;   /* ClosePseudoConsole was asked: hpc is no longer to be used */
+    int hung_up;      /* pal_pty_hangup was called */
+    int busy;         /* calls under way on in_wr or out_fd */
+    int ended;        /* the end of the output was read */
+    SRWLOCK take_lock;    /* every read of `out_fd`, and the four fields below: what a wait
+                           * kept (pal_pty_keep) goes out before what follows */
+    unsigned char* kept;  /* what pal_pty_keep read and no pal_pty_read has given yet */
+    size_t kept_off;      /* the first byte not given */
+    size_t kept_len;      /* the end of what was kept */
+    size_t kept_cap;
+};
+
+static DWORD WINAPI pal_win32_pty_close_thread(LPVOID hpc) {
+    g_pal_pcon_close(hpc);
+    return 0;
+}
+
+/* Closes the pseudo-console, once: the console host writes what it still had to say, then
+ * closes its end of the output pipe -- the end of the output, which a pseudo-console never
+ * gives by itself -- and the processes still attached are ended. On its own thread:
+ * before Windows 11 24H2 ClosePseudoConsole returns only once the output is read to its
+ * end, which is the work of the caller's own thread. */
+static void pal_win32_pty_close_console(pal_pty_t* t) {
+    void* hpc = NULL;
+    AcquireSRWLockExclusive(&t->lock);
+    if (!t->console_closed) {
+        t->console_closed = 1;
+        hpc = t->hpc;
+    }
+    ReleaseSRWLockExclusive(&t->lock);
+    if (hpc != NULL) {
+        HANDLE th = CreateThread(NULL, 0, pal_win32_pty_close_thread, hpc, 0, NULL);
+        if (th != NULL) {
+            CloseHandle(th);
+        }
+        /* else the console stays until this process ends: nothing here may wait for it */
+    }
+}
+
+/* Caller holds t->lock. */
+static void pal_win32_pty_close_locked(pal_pty_t* t) {
+    if (t->in_wr != NULL) {
+        CloseHandle(t->in_wr);
+        t->in_wr = NULL;
+    }
+    if (t->out_fd >= 0) {
+        pal_fd_close(t->out_fd);
+        t->out_fd = -1;
+    }
+}
+
+static int pal_win32_pty_enter(pal_pty_t* t) {
+    AcquireSRWLockExclusive(&t->lock);
+    int ok = !t->hung_up;
+    if (ok) {
+        t->busy++;
+    }
+    ReleaseSRWLockExclusive(&t->lock);
+    return ok;
+}
+
+static void pal_win32_pty_leave(pal_pty_t* t) {
+    AcquireSRWLockExclusive(&t->lock);
+    t->busy--;
+    if (t->hung_up && t->busy == 0) {
+        pal_win32_pty_close_locked(t);
+    }
+    ReleaseSRWLockExclusive(&t->lock);
+}
+
+static int pal_win32_pty_hung_up(pal_pty_t* t) {
+    AcquireSRWLockShared(&t->lock);
+    int r = t->hung_up;
+    ReleaseSRWLockShared(&t->lock);
+    return r;
+}
+
+/* Waits `ms` at most for the output: 1 when a read returns at once. Once the child has
+ * ended the pseudo-console is closed, which brings the end of the output after what the
+ * child wrote. */
+static int pal_win32_pty_wait(pal_pty_t* t, int64_t ms) {
+    if (pal_fd_ready(t->out_fd, ms)) {
+        return 1;
+    }
+    if (WaitForSingleObject(t->child, 0) != WAIT_TIMEOUT) {
+        pal_win32_pty_close_console(t);
+    }
+    return 0;
+}
+
+/* Caller holds t->take_lock. What a wait kept, given first: the count, 0 when none is kept. */
+static long pal_win32_pty_take_locked(pal_pty_t* t, void* buf, size_t len) {
+    size_t have = t->kept_len - t->kept_off;
+    if (have == 0) {
+        return 0;
+    }
+    size_t n = have < len ? have : len;
+    memcpy(buf, t->kept + t->kept_off, n);
+    t->kept_off += n;
+    if (t->kept_off == t->kept_len) {
+        t->kept_off = 0;
+        t->kept_len = 0;
+    }
+    return (long)n;
+}
+
+static int pal_win32_pty_has_kept(pal_pty_t* t) {
+    AcquireSRWLockShared(&t->take_lock);
+    int r = t->kept_len > t->kept_off;
+    ReleaseSRWLockShared(&t->take_lock);
+    return r;
+}
+
+long pal_pty_read(pal_pty_t* t, void* buf, size_t len) {
+    if (len == 0 || !pal_win32_pty_enter(t)) {
+        return 0;
+    }
+    long n = 0;
+    while (!pal_win32_pty_hung_up(t)) {
+        AcquireSRWLockExclusive(&t->take_lock);
+        n = pal_win32_pty_take_locked(t, buf, len);
+        ReleaseSRWLockExclusive(&t->take_lock);
+        if (n > 0 || t->ended) {
+            break;
+        }
+        if (pal_win32_pty_wait(t, PAL_WIN32_PTY_SLICE_MS)) {
+            /* What is there may have gone to a wait meanwhile: then it was kept, and the
+             * next turn gives it. The pipe is read here only while it has bytes, or ended. */
+            AcquireSRWLockExclusive(&t->take_lock);
+            n = pal_win32_pty_take_locked(t, buf, len);
+            if (n == 0 && !t->ended && pal_fd_ready(t->out_fd, 0)) {
+                n = pal_fd_read(t->out_fd, buf, len);
+                if (n <= 0) {
+                    n = 0;
+                    t->ended = 1;
+                }
+            }
+            ReleaseSRWLockExclusive(&t->take_lock);
+            if (n > 0 || t->ended) {
+                break;
+            }
+        }
+    }
+    pal_win32_pty_leave(t);
+    return n;
+}
+
+int pal_pty_ready(pal_pty_t* t, int64_t timeout_ms) {
+    if (!pal_win32_pty_enter(t)) {
+        return 1;   /* hung up: a read returns 0 at once */
+    }
+    ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(timeout_ms < 0 ? 0 : timeout_ms);
+    int ready;
+    for (;;) {
+        if (t->ended || pal_win32_pty_hung_up(t) || pal_win32_pty_has_kept(t)) {
+            ready = 1;
+            break;
+        }
+        ULONGLONG now = GetTickCount64();
+        int64_t left = now >= deadline ? 0 : (int64_t)(deadline - now);
+        if (pal_win32_pty_wait(t, left < PAL_WIN32_PTY_SLICE_MS ? left : PAL_WIN32_PTY_SLICE_MS)) {
+            ready = 1;
+            break;
+        }
+        if (GetTickCount64() >= deadline) {
+            ready = 0;
+            break;
+        }
+    }
+    pal_win32_pty_leave(t);
+    return ready;
+}
+
+int pal_pty_write_all(pal_pty_t* t, const void* data, size_t len) {
+    if (!pal_win32_pty_enter(t)) {
+        SetLastError(ERROR_BROKEN_PIPE);
+        return 0;
+    }
+    const char* p = (const char*)data;
+    int ok = 1;
+    DWORD cause = 0;
+    while (len > 0) {
+        DWORD chunk = (len > 65536) ? 65536 : (DWORD)len;
+        DWORD wrote = 0;
+        if (!WriteFile(t->in_wr, p, chunk, &wrote, NULL) || wrote == 0) {
+            ok = 0;
+            cause = GetLastError();
+            if (cause == 0) {
+                cause = ERROR_BROKEN_PIPE;
+            }
+            break;
+        }
+        p += wrote;
+        len -= wrote;
+    }
+    pal_win32_pty_leave(t);
+    if (!ok) {
+        SetLastError(cause);
+    }
+    return ok;
+}
+
+/* The most one pal_pty_keep reads: past it, it returns, and the wait looks at the child. */
+#define PAL_WIN32_PTY_KEEP_MAX (1024 * 1024)
+
+void pal_pty_keep(pal_pty_t* t, int64_t timeout_ms) {
+    int64_t ms = timeout_ms < 0 ? 0 : (timeout_ms > PAL_WIN32_PTY_SLICE_MS ? PAL_WIN32_PTY_SLICE_MS : timeout_ms);
+    if (!pal_win32_pty_enter(t)) {
+        Sleep((DWORD)ms);
+        return;
+    }
+    if (!t->ended && pal_fd_ready(t->out_fd, ms)) {
+        size_t got = 0;
+        AcquireSRWLockExclusive(&t->take_lock);
+        while (got < PAL_WIN32_PTY_KEEP_MAX && !t->ended && pal_fd_ready(t->out_fd, 0)) {
+            if (t->kept_cap - t->kept_len < 4096) {
+                size_t cap = t->kept_cap == 0 ? 65536 : t->kept_cap * 2;
+                unsigned char* grown = (unsigned char*)realloc(t->kept, cap);
+                if (grown == NULL) {
+                    break;   /* no memory to keep more: the child waits, as it would unread */
+                }
+                t->kept = grown;
+                t->kept_cap = cap;
+            }
+            long n = pal_fd_read(t->out_fd, t->kept + t->kept_len, t->kept_cap - t->kept_len);
+            if (n <= 0) {
+                t->ended = 1;   /* the end, given by a read after what was kept */
+                break;
+            }
+            t->kept_len += (size_t)n;
+            got += (size_t)n;
+        }
+        ReleaseSRWLockExclusive(&t->take_lock);
+    }
+    pal_win32_pty_leave(t);
+}
+
+int pal_pty_resize(pal_pty_t* t, int cols, int rows) {
+    if (cols < 1 || rows < 1 || cols > 32767 || rows > 32767) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    COORD size;
+    size.X = (SHORT)cols;
+    size.Y = (SHORT)rows;
+    int ok = 0;
+    DWORD cause = ERROR_BROKEN_PIPE;
+    AcquireSRWLockExclusive(&t->lock);   /* never while the console is being closed */
+    if (!t->hung_up && !t->console_closed) {
+        HRESULT hr = g_pal_pcon_resize(t->hpc, size);
+        ok = SUCCEEDED(hr);
+        cause = ok ? 0 : (DWORD)(hr & 0xFFFF);
+    }
+    ReleaseSRWLockExclusive(&t->lock);
+    if (!ok) {
+        SetLastError(cause);
+    }
+    return ok;
+}
+
+void pal_pty_hangup(pal_pty_t* t) {
+    pal_win32_pty_close_console(t);
+    AcquireSRWLockExclusive(&t->lock);
+    t->hung_up = 1;
+    if (t->busy == 0) {
+        pal_win32_pty_close_locked(t);
+    }
+    ReleaseSRWLockExclusive(&t->lock);
+}
+
+void pal_pty_free(pal_pty_t* t) {
+    if (t != NULL) {
+        /* Our ends first: with nobody left to read its output, the console's close cannot
+         * wait for a reader. */
+        AcquireSRWLockExclusive(&t->lock);
+        pal_win32_pty_close_locked(t);
+        ReleaseSRWLockExclusive(&t->lock);
+        pal_win32_pty_close_console(t);
+        CloseHandle(t->child);
+        free(t->kept);
+        free(t);
+    }
+}
+
+pal_process_t* pal_pty_spawn(const pal_spawn_spec_t* spec, int cols, int rows, pal_pty_t** out_pty) {
+    *out_pty = NULL;
+    if (!pal_pty_available()) {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return NULL;
+    }
+    if (cols < 1 || rows < 1 || cols > 32767 || rows > 32767) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    pal_pty_t* t = (pal_pty_t*)calloc(1, sizeof(pal_pty_t));
+    if (t == NULL) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    InitializeSRWLock(&t->lock);
+    InitializeSRWLock(&t->take_lock);
+    t->out_fd = -1;
+    HANDLE in_rd = NULL, in_wr = NULL, out_rd = NULL, out_wr = NULL;
+    void* hpc = NULL;
+    pal_process_t* proc = NULL;
+    DWORD cause = 0;
+    /* None of the four ends is inheritable: the console host is handed its two by
+     * CreatePseudoConsole, and no child of ours may hold the others. */
+    if (!CreatePipe(&in_rd, &in_wr, NULL, 0)) {
+        cause = GetLastError();
+        goto fail;
+    }
+    if (!pal_win32_overlapped_pipe(&out_rd, &out_wr, NULL)) {
+        cause = GetLastError();
+        goto fail;
+    }
+    COORD size;
+    size.X = (SHORT)cols;
+    size.Y = (SHORT)rows;
+    HRESULT hr = g_pal_pcon_create(size, in_rd, out_wr, 0, &hpc);
+    if (FAILED(hr)) {
+        hpc = NULL;
+        cause = (DWORD)(hr & 0xFFFF);
+        goto fail;
+    }
+    /* The console host has its own copies: ours go, or the output would never end. */
+    CloseHandle(in_rd);
+    in_rd = NULL;
+    CloseHandle(out_wr);
+    out_wr = NULL;
+
+    int parent_fds[3];
+    proc = pal_win32_process_spawn(spec, parent_fds, hpc);
+    if (proc == NULL) {
+        cause = GetLastError();
+        goto fail;
+    }
+    if (!DuplicateHandle(GetCurrentProcess(), proc->h, GetCurrentProcess(), &t->child, SYNCHRONIZE, FALSE, 0)) {
+        cause = GetLastError();
+        pal_process_kill(proc);
+        pal_process_free(proc);
+        proc = NULL;
+        goto fail;
+    }
+    t->out_fd = _open_osfhandle((intptr_t)out_rd, _O_RDONLY | _O_BINARY);
+    if (t->out_fd < 0) {
+        cause = ERROR_TOO_MANY_OPEN_FILES;
+        CloseHandle(t->child);
+        pal_process_kill(proc);
+        pal_process_free(proc);
+        proc = NULL;
+        goto fail;
+    }
+    t->hpc = hpc;
+    t->in_wr = in_wr;
+    *out_pty = t;
+    return proc;
+
+fail:
+    if (in_rd != NULL) {
+        CloseHandle(in_rd);
+    }
+    if (in_wr != NULL) {
+        CloseHandle(in_wr);
+    }
+    if (out_wr != NULL) {
+        CloseHandle(out_wr);
+    }
+    if (out_rd != NULL) {
+        pal_win32_ovl_forget(out_rd);
+        CloseHandle(out_rd);
+    }
+    if (hpc != NULL) {
+        g_pal_pcon_close(hpc);   /* its output pipe is closed above: nothing to wait for */
+    }
+    free(t);
+    SetLastError(cause);
+    return NULL;
+}
+
 /* ---- Terminal ------------------------------------------------------------------------ */
 int pal_term_is_atty(int fd) {
     HANDLE h = pal_win32_osfhandle(fd);
@@ -3434,13 +3943,15 @@ pal_term_mode_t* pal_term_raw_enter(void) {
     if (saved->has_out) {
         SetConsoleMode(out, saved->out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN);
     }
-    FlushConsoleInputBuffer(in); /* TCSAFLUSH: pending input is discarded */
     return saved;
 }
 
-int pal_term_raw_exit(pal_term_mode_t* saved) {
+int pal_term_raw_exit(pal_term_mode_t* saved, int discard) {
     if (saved == NULL) {
         return 0;
+    }
+    if (discard) {
+        FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
     }
     int ok = SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), saved->in_mode) != 0;
     if (saved->has_out) {
@@ -3448,6 +3959,10 @@ int pal_term_raw_exit(pal_term_mode_t* saved) {
     }
     free(saved);
     return ok;
+}
+
+size_t pal_term_read_min(void) {
+    return 6; /* two UTF-16 units, see pal_win32_read_console */
 }
 
 /* Milliseconds left before `deadline` (GetTickCount64 time), INFINITE when

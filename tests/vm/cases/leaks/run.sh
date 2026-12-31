@@ -8,7 +8,12 @@
 # is named, with the functions that allocated what leaked. A process with no report (it
 # did not end, or leaks could not read it) fails too. The counts end the output:
 #
-#   leaks: 147 runs of 126 cases, 0 exceptions used, 0 leaks
+#   leaks: 147 runs of 126 cases, 0 exception(s) used, 0 leak(s), 0 run(s) with no report
+#
+# A case's own `timeout` is raised to the step's (--min-timeout): it bounds the program's run,
+# and here would also count the time of the checker, which a slow or loaded machine takes past
+# a few seconds; the process was then killed before it had a report. The sweeps of
+# tests/vm/cases run without the checker and keep the case's limit.
 #
 # Run from the repository's root, with the development environment (koloq-sweep, kqc).
 # Elsewhere, or on macOS without `leaks`, the step says it is skipped.
@@ -29,7 +34,7 @@ if [ "$(uname -s)" = Linux ]; then
     reports="$work/lsan"
     rm -rf "$reports"
     mkdir -p "$reports"
-    "${KOLOQ_STD_BIN:-}/koloq-sweep" --suite tests/vm/cases --vm "$asan" --run-timeout 300 \
+    "${KOLOQ_STD_BIN:-}/koloq-sweep" --suite tests/vm/cases --vm "$asan" --run-timeout 300 --min-timeout 300 \
         --env "ASAN_OPTIONS=detect_leaks=1" --env "LSAN_OPTIONS=log_path=$reports/report" \
         --build-dir "$work/swb" -o "$work/leaks.json" > "$work/kqsweep.out" 2>&1
     cases="$(grep -c '^id = ' tests/vm/cases/programs/cases.toml)"
@@ -54,7 +59,7 @@ reports="$work/reports"
 rm -rf "$reports"
 mkdir -p "$reports"
 KQ_LEAKS_KQVM="$kqvm" KQ_LEAKS_DIR="$reports" "${KOLOQ_STD_BIN:-}/koloq-sweep" --suite tests/vm/cases \
-    --vm "$here/kqvm.sh" --run-timeout 300 --build-dir "$work/swb" -o "$work/leaks.json" \
+    --vm "$here/kqvm.sh" --run-timeout 300 --min-timeout 300 --build-dir "$work/swb" -o "$work/leaks.json" \
     > "$work/kqsweep.out" 2>&1
 cases="$(grep -c '^id = ' tests/vm/cases/programs/cases.toml)"
 
@@ -82,7 +87,7 @@ awk -v allowed="$here/allowed.txt" -v cases="$cases" '
         runs++
         if (!summary) {
             printf "leaks: FAILED: %s: no leaks report (the process did not end, or leaks could not read it): %s\n", c, argv
-            bad++
+            bad++; missing++
         } else if (count > 0) {
             refused = ""
             for (fn in fns) {
@@ -109,7 +114,7 @@ awk -v allowed="$here/allowed.txt" -v cases="$cases" '
         finish()
         n = 0
         for (k in ok) if (!(k in used)) { printf "leaks: an exception that accepted nothing (remove it): %s\n", text[k] } else n++
-        printf "leaks: %d runs of %d cases, %d exception(s) used, %d leak(s)\n", runs, cases, n, leaked + 0
+        printf "leaks: %d runs of %d cases, %d exception(s) used, %d leak(s), %d run(s) with no report\n", runs, cases, n, leaked + 0, missing + 0
         exit bad > 0
     }
 ' "$reports"/run.*

@@ -195,6 +195,7 @@ static void job_resolve(kqvm_io_job_t* job, kqvm_val_t value, int faulted, pal_o
         kqvm_actor_registry_resolve_native_reply(job->reg, job->correlation_id, value, cause.kind, cause.code);
     }
     free(job);
+    kqvm_background_work_add(-1);
 }
 
 static void job_abort(kqvm_io_job_t* job, int reason) {
@@ -491,10 +492,10 @@ int kqvm_cpu_io_start(kqvm_cpu_t* cpu, uint32_t native_id, int has_reply, size_t
     self->await_active = 1;
     self->await_native_id = native_id;
     self->await_reply_delta = has_reply ? reply_delta : KQVM_BLOCKING_NO_REPLY;
-    self->blocking_correlation_id = corr;
+    kqvm_background_work_add(1);
     if (!reactor_submit(job)) {
+        kqvm_background_work_add(-1);
         self->await_active = 0;
-        self->blocking_correlation_id = 0;
         free(job);
         int faulted = 0;
         (void)ops->abort(cpu, ctx, KQVM_IO_ABORT_CLOSED, &faulted);
@@ -512,6 +513,6 @@ int kqvm_cpu_io_start(kqvm_cpu_t* cpu, uint32_t native_id, int has_reply, size_t
         }
         return 1;
     }
-    kqvm_cpu_request_yield(cpu);
+    kqvm_cpu_request_yield(cpu, corr);
     return 1;
 }

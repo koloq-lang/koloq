@@ -5,7 +5,7 @@
  * node of the greater identity, refused for another node, a lane taken for the other, another
  * link named on the data lane, another version; a frame read and given out, a frame on the
  * wrong lane, CLOSE from the peer, a lane closed by the peer, `close` here (CLOSE written, both
- * connections shut), each loss told once; the data lane: frames given out whole and in the order
+ * connections shut), a write failing after this node's CLOSE still its close, each loss told once; the data lane: frames given out whole and in the order
  * of their numbers, in chunks, acknowledged, refused past the largest message, a number twice or a
  * chunk out of its rank losing the link; frames posted, numbered, written whole or in chunks with
  * the small ones between, kept to their ACK, a full queue refusing at once; a HEARTBEAT written on
@@ -20,6 +20,10 @@
 #include "kqvm/link.h"
 #include "kqvm/pal.h"
 #include "test_socketpair.h"
+
+#ifndef _WIN32
+#include <sys/socket.h>
+#endif
 
 static int failures = 0;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; printf("  FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -461,6 +465,53 @@ static void test_frames_and_losses(void) {
     CHECK(!kqvm_link_is_open(h), "lost unwatched");
 }
 
+#ifndef _WIN32
+/* A write of the link failing after its CLOSE while its readers see no end yet -- the order in
+ * which an ACK written just after the CLOSE meets the peer's close (net.link's link_counts, now
+ * and then). The writing side of the link's own control end is shut to make that write fail on
+ * every system: a peer shutting only its reading side fails the write on Linux, but macOS still
+ * accepts it on a Unix socket. */
+typedef struct {
+    pairs_t* p;
+    uint64_t h;
+    long first_len;
+    int sent;
+} half_closer_t;
+
+static void half_closer_run(void* raw) {
+    half_closer_t* c = (half_closer_t*)raw;
+    uint8_t first[64];
+    c->first_len = pal_socket_recv(c->p->control[1], first, sizeof first);
+    (void)shutdown(c->p->control[0], SHUT_WR);
+    kqvm_frame_buf_t f;
+    kqvm_frame_buf_init(&f);
+    kqvm_frame_write_ack(&f, 0);
+    c->sent = kqvm_link_send(c->h, f.data, f.len);
+    kqvm_frame_buf_free(&f);
+    pal_socket_shutdown(c->p->control[1]);
+    pal_socket_shutdown(c->p->data[1]);
+}
+
+static void test_write_after_close(void) {
+    printf("a write failing after this node's CLOSE: closed by this node\n");
+    pairs_t p;
+    uint64_t h = open_link(&p);
+    half_closer_t c = {&p, h, 0, -1};
+    pal_thread_t* t = pal_thread_create(half_closer_run, &c);
+    kqvm_link_close(h);
+    pal_thread_join(t);
+    CHECK(c.first_len == 5, "CLOSE read: %ld", c.first_len);
+    CHECK(c.sent == 0, "the write after the peer's close failed");
+    CHECK(wait_for(&g_lost_count, 1), "lost, told");
+    CHECK(g_lost_status == KQVM_LINK_CLOSED, "closed, status %d", g_lost_status);
+    char reason[KQVM_LINK_REASON_MAX];
+    CHECK(kqvm_link_reason(h, reason, sizeof reason) && strcmp(reason, "closed by this node") == 0, "why: %s", reason);
+    pal_sleep_ms(100);
+    CHECK(g_lost_count == 1, "told once: %d", g_lost_count);
+    pairs_close_peer(&p);
+}
+#endif
+
 /* Waits for the link's queue to hold `frames` frames, 5 s at most. */
 static int wait_queued(uint64_t h, size_t frames) {
     for (int i = 0; i < 250; i++) {
@@ -570,36 +621,30 @@ static void test_going_out(void) {
     send_ack(p.control[1], 1);
     CHECK(wait_queued(h, 0), "off the queue at its ACK");
 
-    /* a large one and a small one: the small one goes between the large one's chunks */
+    /* a large one, alone: written in chunks, its content whole */
+    size_t len = 0;
+    uint8_t* large = data_frame(KQVM_FRAME_MESSAGE, 2, "large", 150000, &len);
     CHECK(post(h, "large", 150000, &number) == KQVM_LINK_POST_QUEUED && number == 2, "the large one queued");
-    CHECK(post(h, "small", 5, &number) == KQVM_LINK_POST_QUEUED && number == 3, "the small one queued");
-    uint8_t kinds[8];
-    uint64_t numbers[8];
-    int count = 0;
-    size_t large_bytes = 0;
-    while (count < 8) {
+    size_t got = 0;
+    uint32_t rank = 0;
+    int last = 0;
+    while (!last) {
         n = read_frame(p.data[1], b, sizeof b);
-        if (n == 0) break;
-        kinds[count] = b[4];
-        numbers[count] = u64_at(b + 5);
-        count++;
-        if (b[4] == KQVM_FRAME_CHUNK) {
-            kqvm_frame_chunk_t c;
-            CHECK(kqvm_frame_read_chunk(b + 5, n - 5, &c) == KQVM_FRAME_OK, "a chunk");
-            large_bytes += c.len;
-            if (c.last) break;
-        }
+        kqvm_frame_chunk_t c;
+        if (n == 0 || b[4] != KQVM_FRAME_CHUNK || kqvm_frame_read_chunk(b + 5, n - 5, &c) != KQVM_FRAME_OK) break;
+        if (c.frame != 2 || c.rank != rank || (rank == 0 && c.kind != KQVM_FRAME_MESSAGE) || got + c.len > len - 5 ||
+            memcmp(c.bytes, large + 5 + got, c.len) != 0) break;
+        got += c.len;
+        rank++;
+        last = c.last;
     }
-    CHECK(count == 4 && kinds[0] == KQVM_FRAME_CHUNK && numbers[0] == 2 && kinds[1] == KQVM_FRAME_MESSAGE &&
-          numbers[1] == 3 && kinds[2] == KQVM_FRAME_CHUNK && kinds[3] == KQVM_FRAME_CHUNK,
-          "a chunk of the large one, the small one, the large one's other chunks (%d frames)", count);
-    CHECK(large_bytes == 8 + 150000, "the large one's content, all of it: %zu", large_bytes);
-    CHECK(wait_queued(h, 2), "both kept");
-    send_ack(p.control[1], 3);
-    CHECK(wait_queued(h, 0), "both off the queue at the ACK of the greater");
+    CHECK(last && rank == 3 && got == len - 5, "three chunks, the content whole: %u chunks, %zu bytes", (unsigned)rank, got);
+    free(large);
+    CHECK(wait_queued(h, 1), "kept until its ACK");
+    send_ack(p.control[1], 2);
+    CHECK(wait_queued(h, 0), "off the queue at its ACK");
 
     /* not a frame of the data lane, or too large: refused */
-    size_t len = 0;
     uint8_t* odd = data_frame(KQVM_FRAME_ACK, 0, "", 0, &len);
     CHECK(kqvm_link_post(h, odd, len, NULL) == KQVM_LINK_POST_INVALID, "an ACK is not posted");
     CHECK(post(h, "too large", KQVM_LINK_MESSAGE_MAX, NULL) == KQVM_LINK_POST_INVALID, "a message too large is not posted");
@@ -632,6 +677,151 @@ static void test_going_out(void) {
     pairs_close_peer(&p);
     CHECK(wait_for(&g_lost_count, 1), "lost");
     CHECK(post(h, "late", 4, NULL) == KQVM_LINK_POST_NOT_OPEN, "nothing posted once lost");
+}
+
+/* ---- A link whose data writer the test holds ------------------------------------------------- */
+
+/* The link's writer runs on its own: a test that must post a frame while another is being written
+ * holds that writer. It does so from the lanes' TLS operations (kqvm_link_tls_ops_t), here plain
+ * reads and writes of the socket, but for a write of the data lane, which stops while the gate is
+ * shut. */
+typedef struct {
+    pal_socket_t fd;
+    int is_data;
+} gated_lane_t;
+
+static int g_gate_shut = 0;       /* under g_mutex */
+static int g_gate_reached = 0;    /* a write of the data lane stopped at the shut gate */
+static int g_gate_freed = 0;      /* the lanes' sessions freed: the link calls no operation any more */
+
+static long gated_read(void* tls, void* buf, size_t cap) {
+    gated_lane_t* ln = (gated_lane_t*)tls;
+    if (pal_socket_wait(ln->fd, 0, 0) == 0) return -2;   /* non-blocking under TLS */
+    return pal_socket_recv(ln->fd, buf, cap);
+}
+
+static long gated_write(void* tls, const void* buf, size_t len) {
+    gated_lane_t* ln = (gated_lane_t*)tls;
+    if (ln->is_data) {
+        uint64_t until = pal_time_monotonic_ns() + 5000000000u;
+        pal_mutex_lock(g_mutex);
+        if (g_gate_shut) {
+            g_gate_reached = 1;
+            pal_cond_broadcast(g_cond);
+        }
+        while (g_gate_shut) {
+            if (!pal_cond_timedwait(g_cond, g_mutex, until)) break;
+        }
+        pal_mutex_unlock(g_mutex);
+    }
+    if (pal_socket_wait(ln->fd, 1, 0) == 0) return -2;
+    return pal_socket_send(ln->fd, buf, len);
+}
+
+static int gated_pending(void* tls) {
+    (void)tls;
+    return 0;
+}
+
+static int gated_peer(void* tls, uint8_t out[32]) {
+    (void)tls;
+    memset(out, 0x5A, 32);   /* the same certificate on both lanes */
+    return 1;
+}
+
+static kqvm_link_node_check_t gated_peer_node(void* tls, const char* node) {
+    (void)tls;
+    (void)node;
+    return KQVM_LINK_NODE_NAMED;
+}
+
+static void gated_free(void* tls) {
+    (void)tls;
+    pal_mutex_lock(g_mutex);
+    g_gate_freed++;
+    pal_cond_broadcast(g_cond);
+    pal_mutex_unlock(g_mutex);
+}
+
+static const kqvm_link_tls_ops_t g_gated_ops = {gated_read, gated_write, gated_pending,
+                                                gated_peer, gated_peer_node, gated_free};
+
+static void gate_set(int shut) {
+    pal_mutex_lock(g_mutex);
+    g_gate_shut = shut;
+    g_gate_reached = 0;
+    pal_cond_broadcast(g_cond);
+    pal_mutex_unlock(g_mutex);
+}
+
+/* A link as open_link's, its data writer held by gate_set(1). */
+static uint64_t open_gated_link(pairs_t* p) {
+    static gated_lane_t control, data;
+    pairs_open(p);
+    peer_t q;
+    peer_init(&q, p, "node-b");
+    control.fd = p->control[0];
+    control.is_data = 0;
+    data.fd = p->data[0];
+    data.is_data = 1;
+    kqvm_link_set_tls_ops(&g_gated_ops);
+    pal_thread_t* t = pal_thread_create(peer_run, &q);
+    kqvm_link_conn_t c = {p->control[0], &control};
+    kqvm_link_conn_t d = {p->data[0], &data};
+    int status = -1;
+    char reason[KQVM_LINK_REASON_MAX];
+    uint64_t h = kqvm_link_open("node-b", c, d, reason, sizeof reason, &status);
+    pal_thread_join(t);
+    CHECK(h != 0 && status == KQVM_LINK_OK, "the link opens: %s", reason);
+    reset_seen();
+    CHECK(kqvm_link_watch(h, on_lost, NULL), "watched");
+    return h;
+}
+
+static void test_interleaving(void) {
+    printf("the data lane going out: a small frame between a large one's chunks\n");
+    pairs_t p;
+    uint64_t h = open_gated_link(&p);
+    uint64_t number = 0;
+    uint8_t b[KQVM_LINK_MAX_FRAME];
+    size_t n = 0;
+    /* the small one goes between the chunks of the large one: posted while the writer is held in
+     * the first of them, where the writer then finds it */
+    gate_set(1);
+    CHECK(post(h, "large", 150000, &number) == KQVM_LINK_POST_QUEUED && number == 1, "the large one queued");
+    CHECK(wait_for(&g_gate_reached, 1), "the writer is writing the large one");
+    CHECK(post(h, "small", 5, &number) == KQVM_LINK_POST_QUEUED && number == 2, "the small one queued");
+    gate_set(0);
+    uint8_t kinds[8];
+    uint64_t numbers[8];
+    int count = 0;
+    size_t large_bytes = 0;
+    while (count < 8) {
+        n = read_frame(p.data[1], b, sizeof b);
+        if (n == 0) break;
+        kinds[count] = b[4];
+        numbers[count] = u64_at(b + 5);
+        count++;
+        if (b[4] == KQVM_FRAME_CHUNK) {
+            kqvm_frame_chunk_t c;
+            CHECK(kqvm_frame_read_chunk(b + 5, n - 5, &c) == KQVM_FRAME_OK, "a chunk");
+            large_bytes += c.len;
+            if (c.last) break;
+        }
+    }
+    CHECK(count == 4 && kinds[0] == KQVM_FRAME_CHUNK && numbers[0] == 1 && kinds[1] == KQVM_FRAME_MESSAGE &&
+          numbers[1] == 2 && kinds[2] == KQVM_FRAME_CHUNK && kinds[3] == KQVM_FRAME_CHUNK,
+          "a chunk of the large one, the small one, the large one's other chunks (%d frames)", count);
+    CHECK(large_bytes == 8 + 150000, "the large one's content, all of it: %zu", large_bytes);
+    CHECK(wait_queued(h, 2), "both kept");
+    send_ack(p.control[1], 2);
+    CHECK(wait_queued(h, 0), "both off the queue at the ACK of the greater");
+    closer_t cl;
+    close_answered(h, &p, &cl);
+    pairs_close_peer(&p);
+    /* no TLS operations again, as before this test: once the link's threads are done with them */
+    CHECK(wait_for(&g_gate_freed, 2), "both sessions freed");
+    kqvm_link_set_tls_ops(NULL);
 }
 
 /* A peer silent past the delay loses its link; one that writes a HEARTBEAT keeps it; the link's
@@ -721,8 +911,12 @@ int main(void) {
     test_handshake();
     test_refusals();
     test_frames_and_losses();
+#ifndef _WIN32
+    test_write_after_close();
+#endif
     test_coming_in();
     test_going_out();
+    test_interleaving();
     test_liveness();
     test_shutdown();
     if (failures == 0) {
