@@ -22,6 +22,7 @@
 #include <ws2tcpip.h>
 #include <afunix.h>
 #include <windows.h>
+#include <iphlpapi.h> /* GetIfTable2, for pal_sys_net_counters */
 #include <sddl.h>     /* ConvertSidToStringSidA, for pal_socket_peer_identity */
 #include <shellapi.h> /* CommandLineToArgvW (pal_main_args) */
 #include <winioctl.h> /* FSCTL_GET_REPARSE_POINT, for pal_fs_readlink */
@@ -47,6 +48,7 @@
 #pragma comment(lib, "ntdll.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "iphlpapi.lib")
 
 /* ---- UTF-8 -> UTF-16 --------------------------------------------------------
  * Returns a malloc'd, NUL-terminated wide copy of `utf8`, or NULL. The caller
@@ -329,6 +331,101 @@ int64_t pal_sys_user_id(void) {
 
 int64_t pal_sys_process_id(void) {
     return (int64_t)GetCurrentProcessId();
+}
+
+/* ---- sys module: load and network counters ----------------------------------
+ * Each says why it failed in `err` (pal.h): `what`, then the system's text for
+ * `code` (in the system's language). */
+static int pal_win32_sys_fail(char* err, size_t err_cap, const char* what, DWORD code) {
+    wchar_t* text = NULL;
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                                 FORMAT_MESSAGE_IGNORE_INSERTS,
+                             NULL, code, 0, (LPWSTR)&text, 0, NULL);
+    char reason[256];
+    size_t len = 0;
+    if (n > 0 && text != NULL) {
+        while (n > 0 && (text[n - 1] == L'\r' || text[n - 1] == L'\n' || text[n - 1] == L' ' || text[n - 1] == L'.')) {
+            text[--n] = L'\0';
+        }
+        len = pal_win32_narrow_into(text, reason, sizeof(reason) - 1);
+    }
+    if (text != NULL) {
+        LocalFree(text);
+    }
+    reason[len] = '\0';
+    if (len > 0) {
+        snprintf(err, err_cap, "%s: %s", what, reason);
+    } else {
+        snprintf(err, err_cap, "%s: error %lu", what, (unsigned long)code);
+    }
+    return 0;
+}
+
+int pal_sys_load_average(double out[3], char* err, size_t err_cap) {
+    /* Windows keeps no run-queue average; cpu_times is what stands for it. */
+    (void)out;
+    snprintf(err, err_cap, "the load average is not available on Windows");
+    return 0;
+}
+
+static uint64_t pal_win32_filetime_u64(FILETIME ft) {
+    return ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+}
+
+int pal_sys_cpu_times(int64_t out[3], char* err, size_t err_cap) {
+    /* GetSystemTimes, in 100 ns, summed over every CPU; its kernel time
+     * includes the idle time, taken out of `system`. */
+    FILETIME idle_ft, kernel_ft, user_ft;
+    if (!GetSystemTimes(&idle_ft, &kernel_ft, &user_ft)) {
+        return pal_win32_sys_fail(err, err_cap, "GetSystemTimes", GetLastError());
+    }
+    uint64_t idle = pal_win32_filetime_u64(idle_ft);
+    uint64_t kernel = pal_win32_filetime_u64(kernel_ft);
+    uint64_t user = pal_win32_filetime_u64(user_ft);
+    out[0] = (int64_t)(user / 10000ULL);
+    out[1] = (int64_t)((kernel >= idle ? kernel - idle : 0) / 10000ULL);
+    out[2] = (int64_t)(idle / 10000ULL);
+    return 1;
+}
+
+int pal_sys_net_counters(pal_net_counters_t** out, uint32_t* out_count, char* err, size_t err_cap) {
+    /* GetIfTable2's rows, named by their alias ("Ethernet", "Wi-Fi"), 64-bit
+     * counters. A filter interface (a lightweight filter driver bound to an
+     * adapter) repeats the counters of its adapter: left out. */
+    PMIB_IF_TABLE2 table = NULL;
+    DWORD rc = GetIfTable2(&table);
+    if (rc != NO_ERROR) {
+        return pal_win32_sys_fail(err, err_cap, "GetIfTable2", rc);
+    }
+    pal_net_counters_t* rows = NULL;
+    uint32_t count = 0;
+    if (table->NumEntries > 0) {
+        rows = (pal_net_counters_t*)pal_alloc((size_t)table->NumEntries * sizeof(pal_net_counters_t));
+        if (rows == NULL) {
+            FreeMibTable(table);
+            snprintf(err, err_cap, "out of memory");
+            return 0;
+        }
+    }
+    for (ULONG i = 0; i < table->NumEntries; i++) {
+        const MIB_IF_ROW2* r = &table->Table[i];
+        if (r->InterfaceAndOperStatusFlags.FilterInterface) {
+            continue;
+        }
+        pal_net_counters_t* row = &rows[count++];
+        memset(row, 0, sizeof(*row));
+        size_t len = pal_win32_narrow_into(r->Alias, row->name, sizeof(row->name) - 1);
+        row->name[len] = '\0';
+        row->loopback = r->Type == IF_TYPE_SOFTWARE_LOOPBACK;
+        row->bytes_received = (int64_t)r->InOctets;
+        row->bytes_sent = (int64_t)r->OutOctets;
+        row->packets_received = (int64_t)(r->InUcastPkts + r->InNUcastPkts);
+        row->packets_sent = (int64_t)(r->OutUcastPkts + r->OutNUcastPkts);
+    }
+    FreeMibTable(table);
+    *out = rows;
+    *out_count = count;
+    return 1;
 }
 
 /* ---- OS signals ---------------------------------------------------------------

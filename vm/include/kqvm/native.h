@@ -115,7 +115,7 @@ int kqvm_native_dispatch_os(kqvm_cpu_t* cpu, uint32_t native_id);
 
 #if KQVM_ENABLE_SYS
 #define KQVM_NATIVE_ID_SYS_MIN 0x0410u
-#define KQVM_NATIVE_ID_SYS_MAX 0x041Bu
+#define KQVM_NATIVE_ID_SYS_MAX 0x041Eu
 int kqvm_native_dispatch_sys(kqvm_cpu_t* cpu, uint32_t native_id);
 #endif
 

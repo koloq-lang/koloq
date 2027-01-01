@@ -58,9 +58,12 @@ used_by = ["app"]
    `package = []`.
 2. Packages are sorted by name, then by version text. Each table has, in this order:
    - `name`;
-   - `version`: the version chosen (a tag's, a pseudo-version, or a path package's own);
+   - `version`: the version chosen (a tag's, a pseudo-version, or a path package's own,
+     also by `&by=path`);
    - `source`: `path+<dir>` (relative to the project root, with `/`),
-     `git+<url>?tag|rev|branch=<value>[&subdir=<dir>]`, or `kqp+<url or file>` for a
+     `git+<url>?tag|rev|branch=<value>[&subdir=<dir>]`,
+     `git+<url>?rev=<commit>[&subdir=<dir>]&by=path` for a package a git package names by
+     `path` (5.3 rule 5), or `kqp+<url or file>` for a
      dependency named by `kqp` (2.4). A package from the index is recorded with the git
      source of its index entry, even when a build takes a `.kqp` of it (9.5 rule 2):
      which one depends on the toolchain, not on the graph;
