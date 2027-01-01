@@ -33,7 +33,7 @@
 0x0001–0x0027  math            0x0B01–0x0B08  hash              0x1401–0x1408  compress
 0x0201–0x021C  io, io.file     0x0C01–0x0C19  lang.rtti         0x1501–0x1511  lang.reflect
 0x0402–0x0405  time            0x0D01–0x0D08  lang.gc           0x1600–0x1603  serialize
-0x0410–0x041B  sys             0x0E01         net (resolve)     0x1701–0x170D  lang.ffi
+0x0410–0x041E  sys             0x0E01         net (resolve)     0x1701–0x170D  lang.ffi
 0x0501–0x0507  actor           0x0E10–0x0E2A  net.socket        0x1801–0x1803  datetime/tz
    (except 0x0503: root)       0x0F01–0x0F63  crypto.*          0x1901–0x1907  term
 0x0510–0x0519  root (map)      0x1001–0x1017  process           0x1A01–0x1A1B  net.tls
@@ -43,7 +43,7 @@
 0x0801–0x0802  random
 0x0901–0x0907  os
 0x0A01–0x0A1E  fs  (of which 0x0A13–0x0A16: fs.watch)
-0x1D01–0x1D10  net.link
+0x1D01–0x1D15  net.link
 0x1F01–0x1F02  lang.vm
 0x2001–0x200A  metrics, metrics.health
 ```
@@ -863,7 +863,7 @@ Range `0x0901`–`0x0907`, `src/native/os_natives.c`.
 
 ## 14.19 `sys`
 
-Range `0x0410`–`0x041B`, `src/native/sys_natives.c`. Stateless. Everything goes through
+Range `0x0410`–`0x041E`, `src/native/sys_natives.c`. Stateless. Everything goes through
 `pal_sys_*` primitives of the PAL (`pal_posix.c`, `pal_win32.c`).
 
 | id | name | role |
@@ -880,9 +880,22 @@ Range `0x0410`–`0x041B`, `src/native/sys_natives.c`. Stateless. Everything goe
 | `0x0419` | `SYS_HOSTNAME` | host name |
 | `0x041A` | `SYS_PROCESS_ID` | pid |
 | `0x041B` | `SYS_PAGE_SIZE` | page size |
+| `0x041C` | `SYS_LOAD_AVERAGE` | load average over 1, 5, 15 min (`array<float64>`) |
+| `0x041D` | `SYS_CPU_TIMES` | CPU time since boot: user, system, idle in ms (`array<int64>`) |
+| `0x041E` | `SYS_NET_COUNTERS_ALL` | every network interface in one reading (`array<struct NetCounters>`) |
 
-An unavailable value is `-1` (number) or `""` (string). Memory follows separate paths
-in the PAL: `sysctl` and Mach on macOS, `sysconf` and `/proc` on Linux.
+From `0x0410` to `0x041B`, an unavailable value is `-1` (number) or `""` (string). Memory
+follows separate paths in the PAL: `sysctl` and Mach on macOS, `sysconf` and `/proc` on
+Linux.
+
+`0x041C`–`0x041E` are not soft: a failure raises `sys.SysException` with the system's
+reason as its message (`/proc/net/dev: Permission denied`; on Windows, `the load average
+is not available on Windows`), so that an empty network table is an answer, not a failure.
+`SYS_NET_COUNTERS_ALL` builds the structs natively, its fields found by name (`name`,
+`loopback`, `bytes_received`, `bytes_sent`, `packets_received`, `packets_sent`). The PAL
+reads `/proc/loadavg`, `/proc/stat` and `/proc/net/dev` on Linux; `getloadavg`,
+`host_statistics(HOST_CPU_LOAD_INFO)` and `sysctl NET_RT_IFLIST2` on macOS;
+`GetSystemTimes` and `GetIfTable2` on Windows.
 
 ## 14.20 `signal`
 
@@ -1306,7 +1319,7 @@ executable (`kqvm_bind_libraries`).
 
 ## 14.30 `net.link`
 
-Range `0x1D01`–`0x1D10`, `src/native/link_natives.c`, over `src/core/link.c` (the links) and
+Range `0x1D01`–`0x1D15`, `src/native/link_natives.c`, over `src/core/link.c` (the links) and
 `src/core/rt_remote.c` (the identities). Class `process` of the mask (`kqvm.md` 7.1); an isolated
 copy refuses the whole family. Only in a node: `kqvm --host` with its identity (`--node`), or a
 participant, a program that gave itself one (`LINK_PARTICIPATE`); elsewhere `LINK_ADOPT`,
@@ -1330,6 +1343,11 @@ participant, a program that gave itself one (`LINK_PARTICIPATE`); elsewhere `LIN
 | `0x1D0E` | `LINK_PARTICIPATE` | `(name) -> int32`: `0` the program holds links under `name` from now on; `1` a participant already; `2` `--node` gave it another identity; `3` the name empty, holding a NUL or a U+001F, or longer than 255 bytes |
 | `0x1D0F` | `LINK_IDENTITY` | `(package, namespace) -> int32`: what this program writes as the package and the namespace of its messages' caller, once; `0` given; `1` given already; `3` a part longer than 255 bytes, or holding a NUL or a U+001F |
 | `0x1D10` | `LINK_REMOTE_RAISING` | `<I, E>(h, url, epoch, probe, raises) -> I`: as `LINK_REMOTE`, and a call through the proxy whose actor cannot be reached raises `E`, a class from `ActorUnreachableException`; the first class given for a proxy stays; throws `LinkException`, also when `E` is not from `ActorUnreachableException` |
+| `0x1D11` | `LINK_HOLD` | `(reference) -> int32`: the reference marked as held for the calling actor, told by its `__on_held(notice)`; the first holder of a proxy stays while it lives; `0` marked, or an actor of this node; `1` not a node; `2` the reference nil or forgotten, no `__on_held`, or out of memory |
+| `0x1D12` | `LINK_HELD_TEXT` | `(notice, what) -> string`: what the notice of an identity held says, its URL (`what` `0`) or the node its reference went to (`1`); `""` for a notice unknown |
+| `0x1D13` | `LINK_HELD_EPOCH` | `(notice) -> uint64`: the epoch of the identity the notice names, and the notice given back (read last); `0` for a notice unknown |
+| `0x1D14` | `LINK_DELIVER` | `(url, h, epoch) -> int64`: the calls held for `url` sent by the link `h`, in order, for the actor at `epoch`, and its references held going there; how many are still held; `-1` not a node; `-2` the link not open; `-3` the identity empty or too long |
+| `0x1D15` | `LINK_FAIL` | `(url, reason) -> int64`: the calls held for `url` failed, as unreachable (`1`) or as a stale reference (`2`); how many; `-1` not a node; `-3` the identity empty or too long; `-4` another reason |
 
 - `LINK_PARTICIPATE` claims the state by a compare-and-swap (`kqvm_link_participate`,
   `src/core/link.c`): two actors that call it at once, one wins, the other is told `1`. The

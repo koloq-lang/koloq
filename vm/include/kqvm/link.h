@@ -177,6 +177,8 @@ int kqvm_link_post(uint64_t link, uint8_t* frame, size_t len, uint64_t* number);
 
 /* The bound of the queues of the links opened after it (KQVM_LINK_QUEUE_DEFAULT until set). */
 void kqvm_link_set_queue_limit(size_t bytes);
+/* That bound, as it is now: what the calls held for a node are bounded by too (remote.h). */
+size_t kqvm_link_queue_limit(void);
 
 /* The liveness of the links: a HEARTBEAT is written on the control lane when nothing was written
  * there for `heartbeat_ms`, and a link whose control lane read nothing for `silent_ms` is lost --
@@ -186,6 +188,11 @@ void kqvm_link_set_heartbeat(uint32_t heartbeat_ms, uint32_t silent_ms);
 
 /* What the link's queue holds: its bytes and its frames, written or not, not yet acknowledged. */
 int kqvm_link_queued(uint64_t link, size_t* bytes, size_t* frames);
+
+/* The greatest number of a frame of `link`'s data lane its peer acknowledged: that frame and every
+ * one before it were given out there, and what the peer answered them at once on the control lane
+ * (a NOT-HERE, a REFUSAL) was read here before the ACK. 0 for none, or an unknown link. */
+uint64_t kqvm_link_acked(uint64_t link);
 
 /* CLOSE written on the control lane, then both connections shut: the link is lost, KQVM_LINK_CLOSED. */
 void kqvm_link_close(uint64_t link);

@@ -686,6 +686,7 @@ void kqvm_actor_release_if_stopped(kqvm_actor_registry_t* reg, kqvm_actor_t* act
     if (kqvm_actor_dispatch_scheduler(reg, actor) == NULL && actor->state == KQVM_ACTOR_STOPPED &&
         actor->cpu.status != KQVM_STATUS_YIELDED) {
         kqvm_actor_release_heap(actor);
+        kqvm_remote_holder_gone(actor->id);
     }
 }
 

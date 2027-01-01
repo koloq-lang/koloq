@@ -191,9 +191,13 @@ DEVENV_OK=1
 LICENSES_OK=1
 MARKS_OK=1
 RELEASE_OK=1
+SWEEPLINES_OK=1
+SNAPSHOT_OK=1
+STDMODULES_OK=1
 # The checks of form -- the version constants, the development environment's script, every
-# file licensed, no new mark of history, the release script on a stand-in origin and gh -- at N2 and N3 (and D): a commit cannot push past them,
-# and N0 and N1 test what the code does.
+# file licensed, no new mark of history, the release script on a stand-in origin and gh, how the
+# gate reads a sweep's output, the order of the standard library's modules -- at N2 and N3 (and
+# D): a commit cannot push past them, and N0 and N1 test what the code does.
 # A part of a split N3 makes them when its KQ_GATE_STEPS names `form`.
 FORM_HERE=1
 if [ -n "${KQ_GATE_STEPS:-}" ]; then
@@ -205,6 +209,9 @@ if [ "$FORM_HERE" = 1 ] && { [ "$LEVEL" = n2 ] || { [ "$LEVEL" = n3 ] && [ -z "$
     bash tests/license/check_licenses.sh || LICENSES_OK=0
     bash tests/marks/check_marks.sh || MARKS_OK=0
     bash tests/release/check_release.sh || RELEASE_OK=0
+    bash tests/gate/check_sweep_lines.sh || SWEEPLINES_OK=0
+    bash tests/lib/check_snapshot.sh || SNAPSHOT_OK=0
+    bash tests/build/check_stdlib_modules.sh || STDMODULES_OK=0
 fi
 # At N3 the gate runs side by side with the native suite: its steps read the C VM, the installed
 # tools and their own builds, never what the suite makes, and a whole N3 took the sum of the
@@ -289,7 +296,8 @@ elif [ "$SUITE" -eq 0 ]; then echo "native suite: PASSED"; else echo "native sui
 # The gate prints counts next to what is expected: a line that does not hold
 # its expected counts is what failed.
 # A sweep's changed case ("  <id>: PASS -> FAULT") is a failure line too: it names what moved.
-FAILURES='KO|FAILED|ko=[1-9]|[1-9][0-9]* change\(s\)|DIFFERS|: [A-Z_]+ -> [A-Z_]+'
+source "$HERE/lib/sweep.sh"
+FAILURES="$KQ_GATE_FAILURES"
 GATE=0
 if grep -a -E -q "$FAILURES" "$WORK/gate.out"; then
     echo "gate: FAILED"
@@ -314,6 +322,18 @@ if [ "$LICENSES_OK" -eq 0 ]; then
 fi
 if [ "$RELEASE_OK" -eq 0 ]; then
     echo "release: FAILED -- tests/release/check_release.sh names the case"
+    GATE=1
+fi
+if [ "$SWEEPLINES_OK" -eq 0 ]; then
+    echo "sweep lines: FAILED -- tests/gate/check_sweep_lines.sh names the case"
+    GATE=1
+fi
+if [ "$SNAPSHOT_OK" -eq 0 ]; then
+    echo "snapshot: FAILED -- tests/lib/check_snapshot.sh names the case"
+    GATE=1
+fi
+if [ "$STDMODULES_OK" -eq 0 ]; then
+    echo "stdlib modules: FAILED -- tests/build/check_stdlib_modules.sh names the case"
     GATE=1
 fi
 if [ "$MARKS_OK" -eq 0 ]; then

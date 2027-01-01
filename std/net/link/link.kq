@@ -21,6 +21,9 @@ An actor of the node is reached from the others by its identity (`bind`), and an
 another node through a reference `remote` makes: a call through it is a message on the link.
 An actor that left the node for another is said so (`moved`): a call that comes for it is sent
 back to the node that has it now.
+A runtime that moves actors itself keeps the calls that find none (`Holder`): a reference it marks
+holds its calls instead of refusing them, and `deliver` sends them to the actor's new place, or
+`fail` fails them.
 @since 1.0
 #/
 module net.link
@@ -69,6 +72,21 @@ fn __moved(url : string, node : string) -> int32
 
 #native(function="link_declare_lost", id=0x1D0D)
 fn __declare_lost(node : string, cause : string) -> int32
+
+#native(function="link_hold", id=0x1D11)
+fn __hold_reference(reference : root.Actor) -> int32
+
+#native(function="link_held_text", id=0x1D12)
+fn __held_text(notice : int64, what : int32) -> string
+
+#native(function="link_held_epoch", id=0x1D13)
+fn __held_epoch(notice : int64) -> uint64
+
+#native(function="link_deliver", id=0x1D14)
+fn __deliver(url : string, handle : int64, epoch : uint64) -> int64
+
+#native(function="link_fail", id=0x1D15)
+fn __fail(url : string, reason : int32) -> int64
 
 #native(function="link_participate", id=0x1D0E)
 fn __participate(name : string) -> int32
@@ -359,6 +377,141 @@ export fn moved(url : string, node : string) {
     if r != 0 {
         throw __link_error("the move of '" + url + "' cannot be noted: out of memory")
     }
+}
+
+// --- Calls held ---------------------------------------------------------------
+
+/#
+Who is told of the calls held, and marks the references that hold theirs. A runtime that moves
+actors between nodes spawns one, subscribes to `held`, and marks the references it hands out
+(`hold`). A call through a marked reference that would be refused because nothing reaches its
+actor -- no link is open to its node, or the node answers that the actor is not there and names
+no node this one is linked to -- is held instead: its message is kept as written, and its `await`
+goes on waiting. The holder then says where the actor is (`deliver`) or that it is nowhere
+(`fail`).
+
+From the first call held for an identity until `deliver` or `fail`, every call to that identity
+is held behind the others -- through any reference to its URL, marked or not, at any epoch, and
+whatever link opens meanwhile --: the calls leave in the order they were made, those without a
+reply too. An `await` held ends at its time limit as any other,
+or when it is cancelled, and its message is taken back. The messages held for one node are
+bounded in bytes as the queue of a link is: past the bound, the call throws
+`LinkSaturatedException` whatever its form, and nothing of it is kept; a call that left and is
+answered past the bound that its actor is not there throws it too when it waits, and is dropped
+and counted when it does not.
+
+A call that left when its link is lost is never held: it may have been handled, and it throws at
+once, as through any reference. A holder that stopped holds nothing more: the calls held for it
+throw `ActorUnreachableException`, nothing of them handled, the calls through the references it
+marked throw as through any other, and another holder may mark them.
+@since 1.0
+#/
+export actor class Holder extends root.Actor {
+    /#
+    The first call was held for an identity: emitted once per identity held -- the calls to its
+    URL made after it, through any reference, are held behind it and tell nothing more --, and
+    again only after `deliver` or `fail` released it and a later call is held.
+    @param url    The identity of the actor.
+    @param epoch  The epoch the reference names it at.
+    @param node   The node the reference went to, `""` when it never had a link.
+    #/
+    signal held(url : string, epoch : uint64, node : string)
+
+    /#
+    Marks a reference: from now on its calls that find no actor are held, and this holder is told.
+    The mark is kept with the reference to its identity and epoch, which every holder of it
+    shares; the first holder that marks it stays while it lives. A reference to an actor of this
+    node, which a call always reaches, has nothing to mark. As a message, the mark is made when it is handled:
+    `await holder.hold(reference)` before the first call that must be held.
+    @param reference  A reference `remote` made, or one a message brought.
+    @throws LinkException  When this process is not a node, or the reference is nil.
+    #/
+    fn hold(reference : root.Actor) {
+        var r : int32 = __hold_reference(reference)
+        if r == 1 {
+            throw __link_error("a reference is held only in a node: kqvm --host --node NAME, or a participant (net.link.participate)")
+        }
+        if r != 0 {
+            throw __link_error("the reference cannot be held: it is nil, or out of memory")
+        }
+    }
+
+    /#
+    What the virtual machine posts when the first call is held for an identity; not to be called.
+    @param notice  What it says, as the machine numbers it.
+    #/
+    virtual fn __on_held(notice : int64) {
+        var url : string = __held_text(notice, 0)
+        var node : string = __held_text(notice, 1)
+        var epoch : uint64 = __held_epoch(notice)
+        if url != "" {
+            emit held(url, epoch, node)
+        }
+    }
+}
+
+/#
+Why the calls held for an identity fail (`fail`).
+@since 1.0
+#/
+export enum HeldFailure {
+    /# Nothing reaches the actor: `ActorUnreachableException`, or the class its reference raises (`remote_raising`), nothing of the call handled. #/
+    UNREACHABLE = 1,
+    /# The actor is no more: `StaleReferenceException`. #/
+    STALE = 2
+}
+
+/#
+Sends the calls held for the identity `url` to the actor's new place: by `link`, in the order
+they were made, each for the actor at `epoch` -- the epoch it is bound at there. The references
+held then go by `link` and name the actor at `epoch`: the calls after them reach it with nothing
+more to do. A call that waits has its time limit less by the time it was held.
+
+When the link's queue fills, or the link is lost meanwhile, the calls not sent stay held, in
+order, and the identity with them: `deliver` again, later or by another link, sends the rest.
+@param url    The identity of the actor.
+@param link   The link to the node that has it now.
+@param epoch  The epoch it is bound at there.
+@returns      How many calls are still held for `url`: `0` when all left, or none was held.
+@throws LinkException  When this process is not a node, the identity is empty or too long, or the
+                       link is closed -- nothing is sent then.
+@since 1.0
+#/
+export fn deliver(url : string, link : Link, epoch : uint64) -> int64 {
+    var handle : int64 = await link.__handle()
+    var r : int64 = __deliver(url, handle, epoch)
+    if r == -1 {
+        throw __link_error("held calls are delivered only from a node: kqvm --host --node NAME, or a participant (net.link.participate)")
+    }
+    if r == -2 {
+        throw __link_error("the calls held for '" + url + "' cannot be delivered: the link is closed")
+    }
+    if r < 0 {
+        throw __link_error("the identity is empty, or longer than 511 bytes")
+    }
+    return r
+}
+
+/#
+Fails the calls held for the identity `url`, and holds it no more: each call that waits throws
+what `reason` says, and a call without a reply is dropped and counted, as one that could not
+leave. The references stay marked: a later call that finds no actor is held again, and its
+holder told again.
+@param url     The identity of the actor.
+@param reason  What the calls throw.
+@returns       How many calls were failed.
+@throws LinkException  When this process is not a node, or the identity is empty or too long.
+@since 1.0
+#/
+export fn fail(url : string, reason : enum HeldFailure) -> int64 {
+    var r : int64 = __fail(url, cast<int32>(reason))
+    if r == -1 {
+        throw __link_error("held calls are failed only from a node: kqvm --host --node NAME, or a participant (net.link.participate)")
+    }
+    if r < 0 {
+        throw __link_error("the identity is empty, or longer than 511 bytes")
+    }
+    return r
 }
 
 /#

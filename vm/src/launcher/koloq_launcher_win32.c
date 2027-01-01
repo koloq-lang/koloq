@@ -776,8 +776,11 @@ static int nl_start(const wchar_t* vm, wchar_t* cmd, HANDLE in, HANDLE out, HAND
     if (*job != NULL) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
         ZeroMemory(&info, sizeof(info));
-        info.BasicLimitInformation.LimitFlags =
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+        /* What the VM starts is not in this job. BREAKAWAY_OK besides the silent one: the VM
+         * then sees it may ask to leave, and its child leaves the jobs around this one too
+         * (pal_win32_process_spawn, when a VM started this launcher). */
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
+            JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         SetInformationJobObject(*job, JobObjectExtendedLimitInformation, &info, sizeof(info));
     }
     if (!CreateProcessW(vm, cmd, NULL, NULL, TRUE, CREATE_SUSPENDED | flags, NULL, NULL, &si, pi)) {

@@ -1,6 +1,7 @@
 /* A stand-in VM for test_launcher_win32: prints each argument it received,
  * as its CRT parsed them, one `argv[i]=<value>` line each (UTF-8), then
- * exits with $FAKE_VM_EXIT (default 0). Windows only. */
+ * exits with $FAKE_VM_EXIT (default 0). With $FAKE_VM_JOB set, also prints whether its job
+ * lets a child leave it (JOB_OBJECT_LIMIT_BREAKAWAY_OK). Windows only. */
 #include <windows.h>
 
 #include <fcntl.h>
@@ -46,6 +47,11 @@ int wmain(int argc, wchar_t** argv) {
             utf8[0] = '\0';
         }
         printf("argv[%d]=%s\n", i, utf8);
+    }
+    if (GetEnvironmentVariableW(L"FAKE_VM_JOB", NULL, 0) > 0) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+        BOOL in_job = QueryInformationJobObject(NULL, JobObjectExtendedLimitInformation, &limits, sizeof(limits), NULL);
+        printf("job[breakaway]=%d\n", in_job && (limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_BREAKAWAY_OK) != 0);
     }
     /* FAKE_VM_ENV=A,B: each one's value, `env[A]=<value>`, or `env[A] unset` */
     static wchar_t names[1024], value[4096];

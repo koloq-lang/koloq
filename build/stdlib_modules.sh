@@ -42,11 +42,21 @@ fi
 SRC_DIR="${1:-${KOLOQ_SRC_DIR:-$HERE/../std}}"
 cd "$SRC_DIR"
 
+# grep over the .kq files under the directories given, in as many runs as find makes of them
+# (long paths or many files make several). A run where no line matches is no error (grep's
+# status 1); a file or a directory that cannot be read is one.
+kq_grep() {   # <grep options> <pattern> <dir>...
+    local options="$1" pattern="$2"
+    shift 2
+    find "$@" -name '*.kq' -exec sh -c 'grep "$@"; [ $? -le 1 ]' sh "$options" -e "$pattern" {} +
+}
+
 # The first names of what the .kq files under the directories given import or require.
+# `|| exit`: set -e does not hold inside $(...), where this is called.
 imported() {
-    { find "$@" -name '*.kq' -exec grep -ahE '^import [a-z_]' {} + | awk '{print $2}' | cut -d. -f1
-      find "$@" -name '*.kq' -exec grep -ahoE '#require\(library="[a-z_]+\.kqs"' {} + \
-          | sed -E 's/.*"([a-z_]+)\.kqs"/\1/'; } | sort -u
+    { kq_grep -ahE '^import [a-z_]' "$@" | awk '{print $2}' | cut -d. -f1 || exit
+      kq_grep -ahoE '#require\(library="[a-z_]+\.kqs"' "$@" \
+          | sed -E 's/.*"([a-z_]+)\.kqs"/\1/' || exit; } | sort -u
 }
 
 modules=""
@@ -55,7 +65,8 @@ for dir in */; do
     case "$dir" in base|actorlib) continue ;; esac
     # -print -quit, not `| grep -q`: under pipefail, grep leaving at the first line makes find
     # die of SIGPIPE when it writes more (a smaller stdio buffer, as musl's, is enough).
-    if [ -n "$(find "$dir" -name '*.kq' -print -quit)" ]; then
+    found="$(find "$dir" -name '*.kq' -print -quit)"
+    if [ -n "$found" ]; then
         modules="$modules $dir"
     fi
 done
@@ -63,14 +74,13 @@ done
 # The edges `dependency module`, and `module module` so that a module without
 # dependencies is listed too.
 edges() {
-    local module dep
+    local module dep deps
     for module in $modules; do
         echo "$module $module"
         [ "$module" != root ] && echo "root $module"
         [ "$module" != root ] && [ "$module" != stdext ] && echo "stdext $module"
-        for dep in $( { find "$module" -name '*.kq' -exec grep -ahE '^import [a-z_]' {} + | awk '{print $2}' | cut -d. -f1
-                        find "$module" -name '*.kq' -exec grep -ahoE '#require\(library="[a-z_]+\.kqs"' {} + \
-                            | sed -E 's/.*"([a-z_]+)\.kqs"/\1/'; } | sort -u ); do
+        deps="$(imported "$module")" || exit
+        for dep in $deps; do
             [ "$dep" = "$module" ] && continue
             case " $modules " in
                 *" $dep "*) echo "$dep $module" ;;
@@ -83,12 +93,14 @@ edges() {
 # then what those import, until nothing is added.
 if [ -n "${KOLOQ_STDLIB_FOR:-}" ]; then
     # shellcheck disable=SC2086 # a list of directories
-    wanted=" root stdext $(imported $KOLOQ_STDLIB_FOR | tr '\n' ' ')"
+    needed="$(imported $KOLOQ_STDLIB_FOR)"
+    wanted=" root stdext ${needed//$'\n'/ } "
     while :; do
         added=0
         for module in $modules; do
             case "$wanted" in *" $module "*) ;; *) continue ;; esac
-            for dep in $(imported "$module"); do
+            deps="$(imported "$module")"
+            for dep in $deps; do
                 case " $modules " in *" $dep "*) ;; *) continue ;; esac
                 case "$wanted" in *" $dep "*) ;; *) wanted="$wanted $dep "; added=1 ;; esac
             done

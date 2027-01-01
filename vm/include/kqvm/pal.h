@@ -202,6 +202,37 @@ size_t pal_tz_windows_key(char* buf, size_t buf_cap);
 int64_t pal_sys_user_id(void);
 int64_t pal_sys_process_id(void);
 
+/* The machine's load and network counters. Unlike the functions above, each
+ * says why it failed: it returns 1 on success, 0 with a NUL-terminated message
+ * in `err` (`err_cap` bytes, the system's own reason where there is one), and
+ * the `sys` natives raise that message as a `SysException`. */
+
+/* The load average over 1, 5 and 15 minutes into out[0..2]. Linux reads
+ * /proc/loadavg, macOS getloadavg(); Windows has no load average and fails. */
+int pal_sys_load_average(double out[3], char* err, size_t err_cap);
+
+/* The CPU time spent since boot, summed over every CPU, in milliseconds:
+ * out[0] user (nice included), out[1] system (interrupts included), out[2]
+ * idle (I/O wait included). */
+int pal_sys_cpu_times(int64_t out[3], char* err, size_t err_cap);
+
+/* One network interface's counters, cumulated since boot or since the
+ * interface came up. `name` is UTF-8, NUL-terminated. */
+typedef struct pal_net_counters {
+    char name[256];
+    int loopback;
+    int64_t bytes_received;
+    int64_t bytes_sent;
+    int64_t packets_received;
+    int64_t packets_sent;
+} pal_net_counters_t;
+
+/* Every interface in one reading: *out is an array of *out_count rows that the
+ * caller frees with pal_free (NULL when there is none). Linux reads
+ * /proc/net/dev, macOS sysctl NET_RT_IFLIST2 (64-bit counters), Windows
+ * GetIfTable2 (filter interfaces left out). */
+int pal_sys_net_counters(pal_net_counters_t** out, uint32_t* out_count, char* err, size_t err_cap);
+
 /* ---- Console & I/O --------------------------------------------------------
  */
 /* Puts stdin/stdout/stderr in the mode the VM expects: bytes in, bytes out,
@@ -558,10 +589,11 @@ pal_process_t* pal_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3]
 int pal_process_wait(pal_process_t* p, int32_t* out_code);  /* blocks; 1/0 */
 int pal_process_poll(pal_process_t* p, int32_t* out_code);  /* 1 ended, 0 running, -1 error */
 
-/* Forcibly ends the child and what it started: SIGKILL to its process group on
- * POSIX (its own group, unless its stdin is a terminal), TerminateJobObject of
+/* Forcibly ends the child and what it started in its group: SIGKILL to its process
+ * group on POSIX (its own group, unless its stdin is a terminal), TerminateJobObject of
  * its own job on Windows (TerminateProcess of the child alone when it could not
- * join a job), so a command a shell started dies with it. 1/0. */
+ * join a job), so a command a shell started dies with it. A process a child VM started
+ * with pal_process_spawn has a group, or a job, of its own: it goes on. 1/0. */
 int pal_process_kill(pal_process_t* p);
 
 /* Sends `os_signum` (from pal_signal_os_number). Windows has no signals for
@@ -625,6 +657,13 @@ long pal_pty_read(pal_pty_t* t, void* buf, size_t len);
 /* Whether pal_pty_read returns at once (bytes are waiting, or the output has ended), after
  * waiting `timeout_ms` at most. */
 int pal_pty_ready(pal_pty_t* t, int64_t timeout_ms);
+
+/* Reads what the child wrote and nobody has read yet, waiting `timeout_ms` at most (one
+ * slice) for it, and keeps it: the next pal_pty_read gives it first, in order. For a wait on
+ * the child: a child whose output nobody reads goes on -- past the terminal's buffer it
+ * waits for room on every system, and macOS ends it only once its terminal was emptied.
+ * Nothing is kept once hung up. Never fails: what it cannot keep stays on the terminal. */
+void pal_pty_keep(pal_pty_t* t, int64_t timeout_ms);
 
 /* Writes all of `data` as the terminal's input, waiting for room. 1, or 0 when it could not
  * all be written: hung up, or the child ended without reading it (errno). */

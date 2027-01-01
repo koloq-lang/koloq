@@ -2644,6 +2644,58 @@ int kqvm_actor_proxy_unreachable_class(kqvm_actor_registry_t* reg, uint64_t id, 
     return has;
 }
 
+int kqvm_actor_proxy_set_holder(kqvm_actor_registry_t* reg, uint64_t id, uint64_t holder, uint64_t stopped) {
+    if (reg == NULL || reg->proxy_mutex == NULL || holder == 0) {
+        return 0;
+    }
+    pal_mutex_lock(reg->proxy_mutex);
+    kqvm_actor_proxy_t* p = kqvm_actor_proxy_find_locked(reg, id);
+    if (p != NULL && (p->holder == 0 || p->holder == stopped)) {
+        p->holder = holder;
+    }
+    pal_mutex_unlock(reg->proxy_mutex);
+    return p != NULL;
+}
+
+uint64_t kqvm_actor_proxy_holder(kqvm_actor_registry_t* reg, uint64_t id) {
+    if (reg == NULL || reg->proxy_mutex == NULL || (id & KQVM_ACTOR_REMOTE_BIT) == 0) {
+        return 0;
+    }
+    pal_mutex_lock(reg->proxy_mutex);
+    kqvm_actor_proxy_t* p = kqvm_actor_proxy_find_locked(reg, id);
+    uint64_t holder = p != NULL ? p->holder : 0;
+    pal_mutex_unlock(reg->proxy_mutex);
+    return holder;
+}
+
+int kqvm_actor_proxy_repoint(kqvm_actor_registry_t* reg, uint64_t id, uint64_t link, uint64_t epoch) {
+    if (reg == NULL || reg->proxy_mutex == NULL) {
+        return 0;
+    }
+    pal_mutex_lock(reg->proxy_mutex);
+    kqvm_actor_proxy_t* p = kqvm_actor_proxy_find_locked(reg, id);
+    if (p != NULL) {
+        p->link = link;
+        p->epoch = epoch;
+    }
+    pal_mutex_unlock(reg->proxy_mutex);
+    return p != NULL;
+}
+
+int kqvm_actor_proxy_place(kqvm_actor_registry_t* reg, uint64_t id, uint64_t* link, uint64_t* epoch) {
+    if (reg == NULL || reg->proxy_mutex == NULL) {
+        return 0;
+    }
+    pal_mutex_lock(reg->proxy_mutex);
+    kqvm_actor_proxy_t* p = kqvm_actor_proxy_find_locked(reg, id);
+    if (p != NULL) {
+        *link = p->link;
+        *epoch = p->epoch;
+    }
+    pal_mutex_unlock(reg->proxy_mutex);
+    return p != NULL;
+}
+
 int kqvm_actor_proxy_lost_detail(kqvm_actor_registry_t* reg, uint64_t id, char* detail, size_t cap) {
     if (reg == NULL || reg->proxy_mutex == NULL || (id & KQVM_ACTOR_REMOTE_BIT) == 0) {
         return 0;
