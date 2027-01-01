@@ -33,7 +33,7 @@
 0x0001–0x0027  math            0x0B01–0x0B08  hash              0x1401–0x1408  compress
 0x0201–0x021C  io, io.file     0x0C01–0x0C19  lang.rtti         0x1501–0x1511  lang.reflect
 0x0402–0x0405  time            0x0D01–0x0D08  lang.gc           0x1600–0x1603  serialize
-0x0410–0x041B  sys             0x0E01         net (resolve)     0x1701–0x170D  lang.ffi
+0x0410–0x041E  sys             0x0E01         net (resolve)     0x1701–0x170D  lang.ffi
 0x0501–0x0507  actor           0x0E10–0x0E2A  net.socket        0x1801–0x1803  datetime/tz
    (except 0x0503: root)       0x0F01–0x0F63  crypto.*          0x1901–0x1907  term
 0x0510–0x0519  root (map)      0x1001–0x1017  process           0x1A01–0x1A1B  net.tls
@@ -863,7 +863,7 @@ Range `0x0901`–`0x0907`, `src/native/os_natives.c`.
 
 ## 14.19 `sys`
 
-Range `0x0410`–`0x041B`, `src/native/sys_natives.c`. Stateless. Everything goes through
+Range `0x0410`–`0x041E`, `src/native/sys_natives.c`. Stateless. Everything goes through
 `pal_sys_*` primitives of the PAL (`pal_posix.c`, `pal_win32.c`).
 
 | id | name | role |
@@ -880,9 +880,22 @@ Range `0x0410`–`0x041B`, `src/native/sys_natives.c`. Stateless. Everything goe
 | `0x0419` | `SYS_HOSTNAME` | host name |
 | `0x041A` | `SYS_PROCESS_ID` | pid |
 | `0x041B` | `SYS_PAGE_SIZE` | page size |
+| `0x041C` | `SYS_LOAD_AVERAGE` | load average over 1, 5, 15 min (`array<float64>`) |
+| `0x041D` | `SYS_CPU_TIMES` | CPU time since boot: user, system, idle in ms (`array<int64>`) |
+| `0x041E` | `SYS_NET_COUNTERS_ALL` | every network interface in one reading (`array<struct NetCounters>`) |
 
-An unavailable value is `-1` (number) or `""` (string). Memory follows separate paths
-in the PAL: `sysctl` and Mach on macOS, `sysconf` and `/proc` on Linux.
+From `0x0410` to `0x041B`, an unavailable value is `-1` (number) or `""` (string). Memory
+follows separate paths in the PAL: `sysctl` and Mach on macOS, `sysconf` and `/proc` on
+Linux.
+
+`0x041C`–`0x041E` are not soft: a failure raises `sys.SysException` with the system's
+reason as its message (`/proc/net/dev: Permission denied`; on Windows, `the load average
+is not available on Windows`), so that an empty network table is an answer, not a failure.
+`SYS_NET_COUNTERS_ALL` builds the structs natively, its fields found by name (`name`,
+`loopback`, `bytes_received`, `bytes_sent`, `packets_received`, `packets_sent`). The PAL
+reads `/proc/loadavg`, `/proc/stat` and `/proc/net/dev` on Linux; `getloadavg`,
+`host_statistics(HOST_CPU_LOAD_INFO)` and `sysctl NET_RT_IFLIST2` on macOS;
+`GetSystemTimes` and `GetIfTable2` on Windows.
 
 ## 14.20 `signal`
 
