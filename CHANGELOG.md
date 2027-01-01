@@ -16,6 +16,16 @@ What the next published build brings, gathered here until it is cut.
   A program whose standard output, or a file it never closed, could not be written ends with a message and the status 1.
   `log.FileSink` says once on standard error that lines are lost, and the program goes on.
 
+- **A path of a package taken by git is found in its repository**: a git package with `subdir`
+  whose `koloq.toml` declares `metrics = { path = "../compat/metrics" }` now builds, where koloq
+  looked for `metrics` beside the package's copy in the store and failed with "path dependency not
+  found". The path is taken in the package's repository, at its commit, and the lock records it as
+  `git+<url>?rev=<commit>&subdir=compat/metrics&by=path`, with the version of its own manifest and
+  its own checksum; a path inside the package's own `subdir` is recorded so too, where the lock
+  named a directory of the store. A path that is absolute, leaves the repository, goes through
+  a symbolic link or holds `&` or `?` is refused, status 1; so is one whose package came from its
+  source mirror, when the store does not have it. Spec koloq 5.3 rule 5.
+
 - **`sys` reads the machine's load and network traffic**: `sys.load_average()` gives the load
   over 1, 5 and 15 minutes (Linux, macOS; it throws `SysException` on Windows, which has
   none); `sys.cpu_times()` and `sys.cpu_usage(before, after)` give the CPU busy share between
