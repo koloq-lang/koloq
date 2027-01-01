@@ -3510,6 +3510,25 @@ static int pal_win32_leads_group(DWORD pid) {
     return r;
 }
 
+/* Whether process `pid` runs a Koloq VM (an image named kqvm*): what a VM starts with
+ * pal_win32_process_spawn leads a group of its own, so it is left alone even when its job
+ * cannot be found by name (pal_win32_leads_group). */
+static int pal_win32_is_vm(DWORD pid) {
+    wchar_t path[MAX_PATH];
+    DWORD len = MAX_PATH;
+    int r = 0;
+    HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (ph != NULL) {
+        if (QueryFullProcessImageNameW(ph, 0, path, &len)) {
+            const wchar_t* base = wcsrchr(path, L'\\');
+            base = (base != NULL) ? base + 1 : path;
+            r = _wcsnicmp(base, L"kqvm", 4) == 0;
+        }
+        CloseHandle(ph);
+    }
+    return r;
+}
+
 static ULONGLONG pal_win32_start_time(DWORD pid) {
     FILETIME c, e, k, u;
     ULONGLONG t = 0;
@@ -3571,7 +3590,7 @@ static void pal_win32_sweep_left(DWORD root, ULONGLONG root_start) {
             }
             pids[n] = pe.th32ProcessID;
             starts[n] = st;
-            skip[n] = pal_win32_leads_group(pe.th32ProcessID);
+            skip[n] = pal_win32_leads_group(pe.th32ProcessID) || pal_win32_is_vm(pids[parent]);
             n++;
             again = 1;
         }
