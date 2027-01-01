@@ -328,6 +328,261 @@ int pal_sys_disk_usage(const char* path, int64_t* out_total, int64_t* out_free, 
     return 1;
 }
 
+/* ---- sys module: load and network counters ----------------------------------
+ * Each says why it failed in `err` (pal.h); `errnum` 0 gives `what` alone. */
+static int pal_sys_fail(char* err, size_t err_cap, const char* what, int errnum) {
+    if (errnum != 0) {
+        snprintf(err, err_cap, "%s: %s", what, strerror(errnum));
+    } else {
+        snprintf(err, err_cap, "%s", what);
+    }
+    return 0;
+}
+
+#if defined(__APPLE__) || defined(__linux__)
+/* Clock ticks to milliseconds (the tick rate of /proc/stat and of Mach's CPU load). */
+static int64_t pal_sys_ticks_ms(unsigned long long ticks) {
+    long hz = sysconf(_SC_CLK_TCK);
+    if (hz <= 0) {
+        hz = 100;
+    }
+    return (int64_t)(ticks / (unsigned long long)hz * 1000ULL +
+                     ticks % (unsigned long long)hz * 1000ULL / (unsigned long long)hz);
+}
+
+/* Appends a zeroed row to *rows, growing it; NULL when out of memory. */
+static pal_net_counters_t* pal_sys_net_row(pal_net_counters_t** rows, uint32_t* count, uint32_t* cap) {
+    if (*count == *cap) {
+        uint32_t want = (*cap == 0) ? 8 : *cap * 2;
+        pal_net_counters_t* grown = (pal_net_counters_t*)pal_alloc((size_t)want * sizeof(pal_net_counters_t));
+        if (grown == NULL) {
+            return NULL;
+        }
+        if (*count > 0) {
+            memcpy(grown, *rows, (size_t)*count * sizeof(pal_net_counters_t));
+        }
+        pal_free(*rows);
+        *rows = grown;
+        *cap = want;
+    }
+    pal_net_counters_t* row = &(*rows)[(*count)++];
+    memset(row, 0, sizeof(*row));
+    return row;
+}
+#endif
+
+#if defined(__APPLE__)
+#include <mach/mach_error.h>
+#include <net/if.h>
+#include <net/route.h>
+
+int pal_sys_load_average(double out[3], char* err, size_t err_cap) {
+    if (getloadavg(out, 3) != 3) {
+        return pal_sys_fail(err, err_cap, "getloadavg failed", 0);
+    }
+    return 1;
+}
+
+int pal_sys_cpu_times(int64_t out[3], char* err, size_t err_cap) {
+    /* Mach's ticks, summed over every CPU; they are 32-bit and wrap after
+     * 2^32 ticks of one state (some 40 days of idle time on 12 CPUs at 100 Hz). */
+    host_cpu_load_info_data_t info;
+    mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
+    mach_port_t host = mach_host_self();
+    kern_return_t kr = host_statistics(host, HOST_CPU_LOAD_INFO, (host_info_t)&info, &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (kr != KERN_SUCCESS) {
+        snprintf(err, err_cap, "host_statistics: %s", mach_error_string(kr));
+        return 0;
+    }
+    out[0] = pal_sys_ticks_ms((unsigned long long)info.cpu_ticks[CPU_STATE_USER] +
+                              (unsigned long long)info.cpu_ticks[CPU_STATE_NICE]);
+    out[1] = pal_sys_ticks_ms((unsigned long long)info.cpu_ticks[CPU_STATE_SYSTEM]);
+    out[2] = pal_sys_ticks_ms((unsigned long long)info.cpu_ticks[CPU_STATE_IDLE]);
+    return 1;
+}
+
+int pal_sys_net_counters(pal_net_counters_t** out, uint32_t* out_count, char* err, size_t err_cap) {
+    /* NET_RT_IFLIST2 gives each interface an if_msghdr2 with 64-bit counters;
+     * getifaddrs's if_data has 32-bit ones, which wrap at 4 GiB. The table can
+     * grow between the size query and the read (ENOMEM): read it again. */
+    int mib[6] = {CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0};
+    char* buf = NULL;
+    size_t len = 0;
+    for (int attempt = 0;; attempt++) {
+        if (sysctl(mib, 6, NULL, &len, NULL, 0) != 0) {
+            return pal_sys_fail(err, err_cap, "sysctl NET_RT_IFLIST2", errno);
+        }
+        len += len / 8 + 512;
+        buf = (char*)pal_alloc(len);
+        if (buf == NULL) {
+            return pal_sys_fail(err, err_cap, "out of memory", 0);
+        }
+        if (sysctl(mib, 6, buf, &len, NULL, 0) == 0) {
+            break;
+        }
+        int e = errno;
+        pal_free(buf);
+        if (e != ENOMEM || attempt == 3) {
+            return pal_sys_fail(err, err_cap, "sysctl NET_RT_IFLIST2", e);
+        }
+    }
+    pal_net_counters_t* rows = NULL;
+    uint32_t count = 0, cap = 0;
+    for (char* p = buf; p + sizeof(struct if_msghdr) <= buf + len;) {
+        const struct if_msghdr* ifm = (const struct if_msghdr*)p;
+        if (ifm->ifm_msglen == 0) {
+            break;
+        }
+        if (ifm->ifm_type == RTM_IFINFO2) {
+            const struct if_msghdr2* m2 = (const struct if_msghdr2*)p;
+            char name[IF_NAMESIZE];
+            if (if_indextoname(m2->ifm_index, name) != NULL) {
+                pal_net_counters_t* row = pal_sys_net_row(&rows, &count, &cap);
+                if (row == NULL) {
+                    pal_free(rows);
+                    pal_free(buf);
+                    return pal_sys_fail(err, err_cap, "out of memory", 0);
+                }
+                snprintf(row->name, sizeof(row->name), "%s", name);
+                row->loopback = (m2->ifm_flags & IFF_LOOPBACK) != 0;
+                row->bytes_received = (int64_t)m2->ifm_data.ifi_ibytes;
+                row->bytes_sent = (int64_t)m2->ifm_data.ifi_obytes;
+                row->packets_received = (int64_t)m2->ifm_data.ifi_ipackets;
+                row->packets_sent = (int64_t)m2->ifm_data.ifi_opackets;
+            }
+        }
+        p += ifm->ifm_msglen;
+    }
+    pal_free(buf);
+    *out = rows;
+    *out_count = count;
+    return 1;
+}
+#elif defined(__linux__)
+#include <net/if.h>
+
+int pal_sys_load_average(double out[3], char* err, size_t err_cap) {
+    FILE* f = fopen("/proc/loadavg", "r");
+    if (f == NULL) {
+        return pal_sys_fail(err, err_cap, "/proc/loadavg", errno);
+    }
+    int n = fscanf(f, "%lf %lf %lf", &out[0], &out[1], &out[2]);
+    fclose(f);
+    if (n != 3) {
+        return pal_sys_fail(err, err_cap, "/proc/loadavg: unexpected content", 0);
+    }
+    return 1;
+}
+
+int pal_sys_cpu_times(int64_t out[3], char* err, size_t err_cap) {
+    /* The first line of /proc/stat: cpu user nice system idle iowait irq
+     * softirq steal (guest time is already in user). Older kernels stop
+     * after idle. */
+    FILE* f = fopen("/proc/stat", "r");
+    if (f == NULL) {
+        return pal_sys_fail(err, err_cap, "/proc/stat", errno);
+    }
+    char line[512];
+    unsigned long long v[8] = {0};
+    int n = 0;
+    if (fgets(line, sizeof(line), f) != NULL) {
+        n = sscanf(line, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5],
+                   &v[6], &v[7]);
+    }
+    fclose(f);
+    if (n < 4) {
+        return pal_sys_fail(err, err_cap, "/proc/stat: unexpected content", 0);
+    }
+    out[0] = pal_sys_ticks_ms(v[0] + v[1]);
+    out[1] = pal_sys_ticks_ms(v[2] + v[5] + v[6] + v[7]);
+    out[2] = pal_sys_ticks_ms(v[3] + v[4]);
+    return 1;
+}
+
+/* Whether `name` is a loopback: IFF_LOOPBACK in /sys/class/net/<name>/flags,
+ * else the name `lo` when /sys is not mounted. */
+static int pal_sys_net_is_loopback(const char* name) {
+    char path[320];
+    snprintf(path, sizeof(path), "/sys/class/net/%s/flags", name);
+    FILE* f = fopen(path, "r");
+    if (f != NULL) {
+        unsigned long flags = 0;
+        int n = fscanf(f, "%lx", &flags);
+        fclose(f);
+        if (n == 1) {
+            return (flags & IFF_LOOPBACK) != 0;
+        }
+    }
+    return strcmp(name, "lo") == 0;
+}
+
+int pal_sys_net_counters(pal_net_counters_t** out, uint32_t* out_count, char* err, size_t err_cap) {
+    /* /proc/net/dev: two header lines, then one line per interface of this
+     * network namespace, `name: rx_bytes rx_packets errs drop fifo frame
+     * compressed multicast tx_bytes tx_packets ...`, 64-bit counters. */
+    FILE* f = fopen("/proc/net/dev", "r");
+    if (f == NULL) {
+        return pal_sys_fail(err, err_cap, "/proc/net/dev", errno);
+    }
+    pal_net_counters_t* rows = NULL;
+    uint32_t count = 0, cap = 0;
+    char line[512];
+    int line_no = 0;
+    while (fgets(line, sizeof(line), f) != NULL) {
+        if (++line_no <= 2) {
+            continue;
+        }
+        char* colon = strchr(line, ':');
+        if (colon == NULL) {
+            continue;
+        }
+        *colon = '\0';
+        char* name = line;
+        while (*name == ' ' || *name == '\t') {
+            name++;
+        }
+        unsigned long long rx_bytes, rx_packets, skip, tx_bytes, tx_packets;
+        if (sscanf(colon + 1, "%llu %llu %llu %llu %llu %llu %llu %llu %llu %llu", &rx_bytes, &rx_packets, &skip,
+                   &skip, &skip, &skip, &skip, &skip, &tx_bytes, &tx_packets) != 10) {
+            continue;
+        }
+        pal_net_counters_t* row = pal_sys_net_row(&rows, &count, &cap);
+        if (row == NULL) {
+            fclose(f);
+            pal_free(rows);
+            return pal_sys_fail(err, err_cap, "out of memory", 0);
+        }
+        snprintf(row->name, sizeof(row->name), "%s", name);
+        row->loopback = pal_sys_net_is_loopback(row->name);
+        row->bytes_received = (int64_t)rx_bytes;
+        row->bytes_sent = (int64_t)tx_bytes;
+        row->packets_received = (int64_t)rx_packets;
+        row->packets_sent = (int64_t)tx_packets;
+    }
+    fclose(f);
+    *out = rows;
+    *out_count = count;
+    return 1;
+}
+#else
+int pal_sys_load_average(double out[3], char* err, size_t err_cap) {
+    (void)out;
+    return pal_sys_fail(err, err_cap, "the load average is not available on this platform", 0);
+}
+
+int pal_sys_cpu_times(int64_t out[3], char* err, size_t err_cap) {
+    (void)out;
+    return pal_sys_fail(err, err_cap, "the CPU times are not available on this platform", 0);
+}
+
+int pal_sys_net_counters(pal_net_counters_t** out, uint32_t* out_count, char* err, size_t err_cap) {
+    (void)out;
+    (void)out_count;
+    return pal_sys_fail(err, err_cap, "the network counters are not available on this platform", 0);
+}
+#endif
+
 size_t pal_tz_windows_key(char* buf, size_t buf_cap) {
     /* a POSIX system names its zone by IANA's names already (TZ, /etc/localtime) */
     (void)buf;
