@@ -9,6 +9,25 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **A path of a package taken by git is found in its repository**: a git package with `subdir`
+  whose `koloq.toml` declares `metrics = { path = "../compat/metrics" }` now builds, where koloq
+  looked for `metrics` beside the package's copy in the store and failed with "path dependency not
+  found". The path is taken in the package's repository, at its commit, and the lock records it as
+  `git+<url>?rev=<commit>&subdir=compat/metrics&by=path`, with the version of its own manifest and
+  its own checksum; a path inside the package's own `subdir` is recorded so too, where the lock
+  named a directory of the store. A path that is absolute, leaves the repository, goes through
+  a symbolic link or holds `&` or `?` is refused, status 1; so is one whose package came from its
+  source mirror, when the store does not have it. Spec koloq 5.3 rule 5.
+
+- **`sys` reads the machine's load and network traffic**: `sys.load_average()` gives the load
+  over 1, 5 and 15 minutes (Linux, macOS; it throws `SysException` on Windows, which has
+  none); `sys.cpu_times()` and `sys.cpu_usage(before, after)` give the CPU busy share between
+  two readings on every system; `sys.net_counters_all()`, `net_interfaces()`,
+  `net_counters(name)` and `net_total()` give each interface's bytes and packets received
+  and sent, in one reading of the system's table, and their sum without the loopbacks. Three
+  natives, `0x041C`–`0x041E`, which raise `SysException` with the system's reason. Guide
+  chapter 100.
+
 - **`net.link` holds the calls to an actor that cannot be reached, for a runtime that moves
   actors.** A reference a `net.link.Holder` marks (`holder.hold(reference)`) no longer throws
   `ActorUnreachableException` when nothing of its call was handled -- no link to the actor's

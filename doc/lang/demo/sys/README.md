@@ -19,6 +19,12 @@ This demonstration showcases the **`sys`** standard library module in Koloq, pro
    - Inspecting storage partition metrics with `sys.disk_usage(path)`.
    - Reading `DiskUsage` fields: `total`, `used`, `free`.
    - Calculating disk space utilization percentage.
+4. **Load & CPU Usage**:
+   - The load average over 1, 5 and 15 minutes with `sys.load_average()`, wrapped in `try/catch` for Windows, which has none.
+   - The CPU busy share over half a second from two readings of `sys.cpu_times()`, with `sys.cpu_usage(before, after)`.
+5. **Network Counters**:
+   - Every interface's bytes received and sent with `sys.net_counters_all()` (`NetCounters`: `name`, `loopback`, `bytes_*`, `packets_*`).
+   - The machine's traffic, loopbacks left out, with `sys.net_total()`, and a rate from two readings.
 
 ---
 
