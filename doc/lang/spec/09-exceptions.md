@@ -67,7 +67,7 @@ Error tests named `core/…` are in `tests/lang/core/programs/`; run-time tests 
    | `StaleReferenceException` | the actor the reference named no longer exists |
    | `DetachedReferenceException` | the reference no longer reaches the actor, which left the system that made it reachable |
    | `MessageTooLargeException` | the message, `size` bytes, was over the bound of its path, `limit` bytes: not sent |
-   | `LinkSaturatedException` | the link's queue of messages to send is full: not sent |
+   | `LinkSaturatedException` | the link's queue of messages to send is full, or the calls held for the actor's node are at their bound (`net.link.Holder`): not sent |
    | `NoIdentityException` | an argument holds a reference to an actor without an identity, which does not leave its node: not sent |
    | `UnknownMessageException` | the actor does not know the method called, `method`: nothing handled |
    | `RemoteFailureException` | the handler raised an exception of a class not known here: `class_name`, `remote_message` |

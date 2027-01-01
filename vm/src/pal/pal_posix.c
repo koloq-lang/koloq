@@ -2133,6 +2133,12 @@ struct pal_pty {
     int busy;         /* calls under way on `master` */
     int ended;        /* the end of the output was read */
     uint64_t keeper_closed_ns;   /* when `keeper` was closed, the child having ended */
+    pthread_mutex_t take_lock;   /* every read of `master`, and the four fields below: what
+                                  * a wait kept (pal_pty_keep) goes out before what follows */
+    unsigned char* kept;  /* what pal_pty_keep read and no pal_pty_read has given yet */
+    size_t kept_off;      /* the first byte not given */
+    size_t kept_len;      /* the end of what was kept */
+    size_t kept_cap;
 };
 
 int pal_pty_available(void) {
@@ -2214,9 +2220,26 @@ static short pal_posix_pty_poll(pal_pty_t* t, short events, int ms) {
     return r > 0 ? p.revents : 0;
 }
 
-/* One read that does not wait: the bytes (> 0), 0 at the end of the terminal (every process
- * has closed the child's side: end of file on macOS, EIO on Linux), -1 when nothing waits. */
-static long pal_posix_pty_read_now(pal_pty_t* t, void* buf, size_t len) {
+/* Caller holds t->take_lock. What a wait kept, given first: the count, 0 when none is kept. */
+static long pal_posix_pty_take_locked(pal_pty_t* t, void* buf, size_t len) {
+    size_t have = t->kept_len - t->kept_off;
+    if (have == 0) {
+        return 0;
+    }
+    size_t n = have < len ? have : len;
+    memcpy(buf, t->kept + t->kept_off, n);
+    t->kept_off += n;
+    if (t->kept_off == t->kept_len) {
+        t->kept_off = 0;
+        t->kept_len = 0;
+    }
+    return (long)n;
+}
+
+/* Caller holds t->take_lock. One read of `master` that does not wait: the bytes (> 0), 0 at
+ * the end of the terminal (every process has closed the child's side: end of file on macOS,
+ * EIO on Linux), -1 when nothing waits. */
+static long pal_posix_pty_read_master_locked(pal_pty_t* t, void* buf, size_t len) {
     for (;;) {
         ssize_t n = read(t->master, buf, len);
         if (n > 0) {
@@ -2230,6 +2253,26 @@ static long pal_posix_pty_read_now(pal_pty_t* t, void* buf, size_t len) {
         }
         return (errno == EAGAIN || errno == EWOULDBLOCK) ? -1 : 0;
     }
+}
+
+/* One read that does not wait: what a wait kept, else what the terminal has -- the bytes
+ * (> 0), 0 at its end, -1 when nothing waits. */
+static long pal_posix_pty_read_now(pal_pty_t* t, void* buf, size_t len) {
+    pthread_mutex_lock(&t->take_lock);
+    long n = pal_posix_pty_take_locked(t, buf, len);
+    if (n == 0) {
+        n = pal_posix_pty_read_master_locked(t, buf, len);
+    }
+    pthread_mutex_unlock(&t->take_lock);
+    return n;
+}
+
+/* Whether a wait kept bytes no read has given yet. */
+static int pal_posix_pty_has_kept(pal_pty_t* t) {
+    pthread_mutex_lock(&t->take_lock);
+    int r = t->kept_len > t->kept_off;
+    pthread_mutex_unlock(&t->take_lock);
+    return r;
 }
 
 /* The child has ended and nothing waits: `keeper` goes -- where the end of the terminal is
@@ -2254,6 +2297,9 @@ static int pal_posix_pty_after_child(pal_pty_t* t) {
 
 /* One step of a read: > 0 the bytes, 0 the end, -1 nothing yet after `ms` at most. */
 static long pal_posix_pty_step(pal_pty_t* t, void* buf, size_t len, int ms) {
+    if (pal_posix_pty_has_kept(t)) {
+        return pal_posix_pty_read_now(t, buf, len);
+    }
     if (t->ended) {
         return 0;
     }
@@ -2323,7 +2369,7 @@ int pal_pty_ready(pal_pty_t* t, int64_t timeout_ms) {
     uint64_t deadline = pal_time_monotonic_ns() + (uint64_t)(timeout_ms < 0 ? 0 : timeout_ms) * 1000000ULL;
     int ready;
     for (;;) {
-        if (t->ended || pal_posix_pty_hung_up(t)) {
+        if (t->ended || pal_posix_pty_hung_up(t) || pal_posix_pty_has_kept(t)) {
             ready = 1;
             break;
         }
@@ -2397,6 +2443,44 @@ int pal_pty_write_all(pal_pty_t* t, const void* data, size_t len) {
     return ok;
 }
 
+/* The most one pal_pty_keep reads: past it, it returns, and the wait looks at the child. */
+#define PAL_POSIX_PTY_KEEP_MAX (1024 * 1024)
+
+void pal_pty_keep(pal_pty_t* t, int64_t timeout_ms) {
+    if (!pal_posix_pty_enter(t)) {
+        pal_sleep_ms(timeout_ms > 0 ? (uint32_t)timeout_ms : 0);
+        return;
+    }
+    int ms = timeout_ms < 0 ? 0 : (timeout_ms > PAL_POSIX_PTY_SLICE_MS ? PAL_POSIX_PTY_SLICE_MS : (int)timeout_ms);
+    short seen = t->ended ? 0 : pal_posix_pty_poll(t, POLLIN, ms);
+    size_t got = 0;
+    if ((seen & POLLNVAL) == 0 && seen != 0) {
+        pthread_mutex_lock(&t->take_lock);
+        while (got < PAL_POSIX_PTY_KEEP_MAX) {
+            if (t->kept_cap - t->kept_len < 4096) {
+                size_t cap = t->kept_cap == 0 ? 65536 : t->kept_cap * 2;
+                unsigned char* grown = (unsigned char*)realloc(t->kept, cap);
+                if (grown == NULL) {
+                    break;   /* no memory to keep more: the child waits, as it would unread */
+                }
+                t->kept = grown;
+                t->kept_cap = cap;
+            }
+            long n = pal_posix_pty_read_master_locked(t, t->kept + t->kept_len, t->kept_cap - t->kept_len);
+            if (n <= 0) {
+                break;   /* nothing more now, or the end: a read tells it, after what was kept */
+            }
+            t->kept_len += (size_t)n;
+            got += (size_t)n;
+        }
+        pthread_mutex_unlock(&t->take_lock);
+    }
+    pal_posix_pty_leave(t);
+    if (got == 0 && seen != 0) {
+        pal_sleep_ms(5);   /* an event without a byte (the end, a hang-up): not a busy loop */
+    }
+}
+
 static int pal_posix_pty_set_size(int fd, int cols, int rows) {
     struct winsize ws;
     memset(&ws, 0, sizeof(ws));
@@ -2436,6 +2520,8 @@ void pal_pty_free(pal_pty_t* t) {
         pal_posix_pty_close_locked(t);
         pthread_mutex_unlock(&t->lock);
         pthread_mutex_destroy(&t->lock);
+        pthread_mutex_destroy(&t->take_lock);
+        free(t->kept);
         free(t);
     }
 }
@@ -2519,6 +2605,7 @@ pal_process_t* pal_pty_spawn(const pal_spawn_spec_t* spec, int cols, int rows, p
     t->keeper = keeper;
     t->proc = proc;
     pthread_mutex_init(&t->lock, NULL);
+    pthread_mutex_init(&t->take_lock, NULL);
     *out_pty = t;
     return proc;
 }

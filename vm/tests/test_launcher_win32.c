@@ -452,6 +452,13 @@ int main(void) {
     assert(run(L"my-dap.exe", L"x", out, sizeof(out)) == 0);
     assert(strcmp(out, "argv[1]=--dap-server\nargv[2]=x\n") == 0);
 
+    /* The launcher's job lets the VM's children leave it by asking: the VM reads that to put
+     * each in a job of its own, out of those around the launcher (pal_win32_process_spawn). */
+    SetEnvironmentVariableW(L"FAKE_VM_JOB", L"1");
+    assert(run(L"my-dap.exe", L"", out, sizeof(out)) == 0);
+    assert(strcmp(out, "argv[1]=--dap-server\njob[breakaway]=1\n") == 0);
+    SetEnvironmentVariableW(L"FAKE_VM_JOB", NULL);
+
     /* A missing program fails loudly (1, nothing run). */
     assert(DeleteFileW(kqx_path));
     assert(run(L"mytool.exe", L"a", out, sizeof(out)) == 1);

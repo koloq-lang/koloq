@@ -110,12 +110,7 @@ fi
 echo "C tests ok=$(( ${total:-0} - failed )) ko=$failed            (expected: ok=41 ko=0 -- the 39 of make test CMake builds + the trampoline test + kqvm-confine's)"
 step_time "C tests"
 
-# The release-seams check (it builds in directories of its own) runs in the background
-# while the sweeps run here, and is reported in its place.
 GATE_START=$SECONDS
-bash vm/tools/check_release_seams_windows.sh > "$WORK/seams.out" 2>&1 &
-SEAMS_PID=$!
-
 echo "=== 2. sweeps x4 (release / gcstress / asan / compactstress) ==="
 KQSWEEP="$KOLOQ_STD_BIN/koloq-sweep"
 if [ ! -x "$KQSWEEP.exe" ]; then
@@ -157,6 +152,30 @@ run_sweep "compact: " "$KQSWEEP" --build-dir "$SWEEP_BUILD" --vm "$BUILD/kqvm_co
     -o "$WORK/compact.json"
 step_time "sweep compactstress"
 echo "                                 (expected: 0 change(s) on all four)"
+# A measure, not a check: how long each pty_unread case runs alone on the release VM once the
+# sweeps are over. In the sweeps a PASS says only that it ended within the limit (30 s in the
+# release sweep, the one that also builds every case; 120 s in the others).
+# Each case by its name, wherever the sweep built it: a pattern on the build's directories
+# found the first one alone under Windows.
+for name in pty_unread pty_unread_timeout pty_unread_unasked pty_unread_terminate; do
+    kqx="$(find "$SWEEP_BUILD" -name "$name.kqx" -print 2>/dev/null | head -1)"
+    if [ -z "$kqx" ]; then
+        echo "   pty_unread alone: $name not found in the sweep's build"
+        continue
+    fi
+    # The uptime (centiseconds), not the clock, which may be set back meanwhile.
+    read -r t0 _ </proc/uptime
+    timeout 120 "$BUILD/kqvm.exe" "$kqx" </dev/null >/dev/null 2>&1
+    rc=$?
+    read -r t1 _ </proc/uptime
+    echo "   pty_unread alone: $name $(( (10#${t1/./} - 10#${t0/./}) * 10 )) ms (exit $rc)"
+done
+
+# The release-seams check (it builds in directories of its own) runs in the background from
+# here, and is reported in its place. Not beside the sweeps: a build on every core made the
+# cases with time limits of their own fail on a 4-core runner.
+bash vm/tools/check_release_seams_windows.sh > "$WORK/seams.out" 2>&1 &
+SEAMS_PID=$!
 
 echo "=== 3. DAP conformance (kqvm-dbg against its frozen sessions) ==="
 # kqvm-dbg was built in step 1, and a failed build stopped the gate there.

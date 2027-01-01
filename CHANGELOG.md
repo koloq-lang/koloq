@@ -15,6 +15,29 @@ What the next published build brings, gathered here until it is cut.
   `SIGXFSZ`, so a write past `ulimit -f` fails with `EFBIG` instead of killing the program.
   A program whose standard output, or a file it never closed, could not be written ends with a message and the status 1.
   `log.FileSink` says once on standard error that lines are lost, and the program goes on.
+
+- **`net.link` holds the calls to an actor that cannot be reached, for a runtime that moves
+  actors.** A reference a `net.link.Holder` marks (`holder.hold(reference)`) no longer throws
+  `ActorUnreachableException` when nothing of its call was handled -- no link to the actor's
+  node, or the node answering that the actor is not there and naming no node this one is linked
+  to: the message is kept as written, in the order the calls were made, those without a reply
+  too, and an `await` goes on waiting, to its time limit at most. The holder emits
+  `held(url, epoch, node)` once per identity held; `net.link.deliver(url, link, epoch)` then
+  sends the calls to the actor's new place and makes the reference go there, and
+  `net.link.fail(url, reason)` fails them as unreachable or as a stale reference. The bytes held
+  for one node are bounded as a link's queue is (8 MiB): past it the call throws
+  `LinkSaturatedException`. The calls held for a holder that stops throw
+  `ActorUnreachableException`. A call that left when its link is lost still throws at once, and
+  the frames do not change. Guide 141.4.
+
+  The messages of a sender to an actor of another node are now numbered by the actor's identity,
+  no longer by the reference they go by: two references to one actor, at two epochs or after a
+  `deliver`, share one sequence. The frames do not change, but a node of an earlier build numbers
+  them otherwise, and may see the calls of two such references come late.
+
+  The VM has five natives more (`link_hold` to `link_fail`, `0x1D11`-`0x1D15`): a program that
+  uses them does not load on an earlier VM.
+
 - **A program on a pseudo-terminal** (`process`): `Command.start_pty(cols, rows)` starts a
   program whose standard input, output and error are a terminal this program holds the other
   side of, which a full-screen program needs (it reads the terminal's size, switches it to raw
@@ -27,10 +50,20 @@ What the next published build brings, gathered here until it is cut.
   `Pty` writes. The end of the output is an empty read, once the program has ended and what it
   wrote has been read: the same under Linux, macOS and Windows. `process.pty_available()` tells
   whether the system has one (under Windows, from Windows 10 1809: the pseudo-console).
-  `TERM` is left to the caller. Guide 74.5, the `process` demo.
+  `TERM` is left to the caller. `wait`, `wait_timeout` and `terminate` read the output while
+  they wait and keep it for the reader, which gives it first: a program whose output nobody
+  reads still ends (unread, it would wait for room, and under macOS 27 its exit waits until
+  its terminal is emptied). Guide 74.5, the `process` demo.
 
   The VM has seven natives more (`proc_pty_start` to `proc_pty_available`, `0x1011`-`0x1017`):
   a program that uses them does not load on an earlier VM.
+
+- **Windows: `Child.kill()` leaves running what a Koloq child started**, as under macOS and
+  Linux: a server that a child program had started with `process` died with that child. A
+  process a Koloq program starts now has a job of its own, outside its parent's, as it has a
+  process group of its own under POSIX; the commands of a killed shell still end with it.
+  **An application already installed with `kqapp` must be installed again**: until then it
+  keeps its launcher, and the old behaviour for what it starts.
 
 ## 1.0.0-rc.3+b38
 
