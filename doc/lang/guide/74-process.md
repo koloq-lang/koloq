@@ -62,8 +62,9 @@ UTF-8, one character per byte (Latin-1) otherwise.
 `output_timeout` bounds the wait, as `subprocess.run(timeout=)` does: a process still
 running after `timeout` is killed and reaped, and `ProcessOutputTimeoutException` is
 thrown: a `ProcessTimeoutException` (itself a `ProcessException`), its `message` saying the
-delay, its `stdout` and `stderr` (`array<uint8>`) what the child had written until then.
-Bytes the child still held in a buffer of its own are not there. While it waits,
+delay, its `stdout` and `stderr` (`array<uint8>`) the end of what the child had written
+until then: the last 64 KiB of each stream, and what was still in its pipes. Bytes the
+child held in a buffer of its own are not there. While it waits,
 `output_timeout` keeps at most 64 MiB of each stream: a child that writes more is no
 longer read, waits on its full pipe, and the delay runs out (a command that writes
 without a pause, such as `yes`, does not fill the memory). `output()`, with no delay,

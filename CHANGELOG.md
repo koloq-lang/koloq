@@ -13,8 +13,8 @@ What the next published build brings, gathered here until it is cut.
   standard error and standard output, as for any red test, then `kqvm run exceeded <s>s`, and
   the test's event carries them in `output`; before, the delay alone was reported.
   `process.Command.output_timeout` now throws `ProcessOutputTimeoutException`, a
-  `ProcessTimeoutException` with the bytes read until the child was killed (`stdout`,
-  `stderr`), so a `catch` of either takes it.
+  `ProcessTimeoutException` with the last 64 KiB of each stream the child wrote until
+  it was killed (`stdout`, `stderr`), so a `catch` of either takes it.
 
 - **A path of a package taken by git is found in its repository**: a git package with `subdir`
   whose `koloq.toml` declares `metrics = { path = "../compat/metrics" }` now builds, where koloq

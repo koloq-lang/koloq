@@ -956,7 +956,7 @@ static int kqvm_native_proc_pipe_close(kqvm_cpu_t* cpu) {
 /* Drains stdout+stderr concurrently, then reaps the child; caches both for
  * proc_take_output. `timeout_ms` < 0: no limit (poll(2) on both fds at once).
  * Otherwise the whole of it -- reading and reaping -- within `timeout_ms`:
- * 0 when the time ran out (the child left running, the bytes read so far
+ * 0 when the time ran out (the child left running, the end of the bytes read so far
  * kept for the next drain, which goes on from them -- the caller kills the child
  * and drains again), 1 when done. */
 /* What a timed drain keeps of one stream: a child that writes
@@ -966,16 +966,36 @@ static int kqvm_native_proc_pipe_close(kqvm_cpu_t* cpu) {
  * (ProcessTimeoutException). An untimed drain keeps everything. */
 #define KQVM_PROC_TIMED_KEEP_MAX ((size_t)64u * 1024u * 1024u)
 
-/* A timed drain that ran out of time: what it read, left for the next one.
+/* What a drain that ran out of time keeps of each stream: its end. It is handed
+ * to the program in ProcessOutputTimeoutException, on a heap that may be the
+ * default 1 MiB: all that a child wrote in a loop would not fit there. */
+#define KQVM_PROC_PARTIAL_KEEP_MAX ((size_t)64u * 1024u)
+
+/* The last bytes of `buf` moved to its start, at most KQVM_PROC_PARTIAL_KEEP_MAX
+ * and not from the middle of a UTF-8 character (a cut one would make the whole
+ * text ill-formed, and decoded byte by byte). The new length. */
+static size_t kqvm_proc_keep_end(uint8_t* buf, size_t len) {
+    if (len <= KQVM_PROC_PARTIAL_KEEP_MAX) {
+        return len;
+    }
+    size_t from = len - KQVM_PROC_PARTIAL_KEEP_MAX;
+    for (int i = 0; i < 3 && from < len && (buf[from] & 0xC0) == 0x80; i++) {
+        from++;
+    }
+    memmove(buf, buf + from, len - from);
+    return len - from;
+}
+
+/* A timed drain that ran out of time: the end of what it read, left for the next one.
  * Not for proc_take_output yet (`have_comm` stays unset); freed with the entry. */
 static void kqvm_proc_keep_partial(kqvm_proc_child_t* c, uint8_t* const bufs[2], const size_t lens[2]) {
     pal_mutex_lock(g_kqvm_proc_mutex);
     free(c->comm_stdout);
     free(c->comm_stderr);
     c->comm_stdout = bufs[0];
-    c->comm_stdout_len = lens[0];
+    c->comm_stdout_len = kqvm_proc_keep_end(bufs[0], lens[0]);
     c->comm_stderr = bufs[1];
-    c->comm_stderr_len = lens[1];
+    c->comm_stderr_len = kqvm_proc_keep_end(bufs[1], lens[1]);
     pal_mutex_unlock(g_kqvm_proc_mutex);
 }
 
