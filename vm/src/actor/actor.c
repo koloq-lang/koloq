@@ -26,8 +26,9 @@
  * spawns few actors keeps its heap size, one that spawns hundreds gets smaller heaps for the
  * last ones. Measured on kqtc's build (T566): 423 actors, whose heaps peak at 164 MiB, most at
  * 1 MiB; with 2G asked, the first 112 get 2G, the next 32 from 2G down to 256 MiB, the rest
- * 256 MiB. A floor of 16 MiB there made kqtc's later units run out of heap. On 47 and 48 bits (x86-64, arm64 with 48 bits,
- * macOS, Windows) there is no budget: nothing is counted, a spawn does what it did. */
+ * 256 MiB. A floor of 16 MiB there made kqtc's later units run out of heap. On 47 and 48 bits
+ * (x86-64, arm64 with 48 bits, macOS, Windows) there is no budget: nothing is counted, a spawn
+ * does what it did. */
 #if defined(__linux__)
 static size_t g_arena_budget;     /* 0: not computed yet; (size_t)-1: no budget */
 static size_t g_arena_reserved;   /* bytes, under __atomic: the arenas counted in the budget */
