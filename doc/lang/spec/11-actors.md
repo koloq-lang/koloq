@@ -105,6 +105,9 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
 5. Creating an actor runs, in order: the construction of its object (8.2 rule 4) with
    the chosen constructor, then `onStart()`. Only then does it receive messages.
    *(tested by `vm/actor_on_restart_before_on_start`)*
+6. A `spawn` that cannot reserve the actor's heap and stack, the address space being
+   exhausted, raises `ActorException` in the spawner, naming the sizes and the reason, and
+   creates no actor; before that, it gives the actor a smaller heap (11.8 rule 3).
 
 ## 11.3 Messages
 
@@ -545,12 +548,23 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    of bytes, or a number followed by `K`, `M` or `G`; any size `kqvm` accepts is accepted,
    more than 2 GiB included. Another value makes `spawn` raise `ActorException`, naming
    the file, the line and the key. A heap is reserved, not committed: it costs only what
-   its actor uses. An actor whose heap runs out, or whose stack is too small for a
+   its actor uses -- but it takes its whole size in addresses. **When the addresses run
+   short**, `spawn` gives the actor a smaller heap (a heap asked smaller than the bounds
+   below is never changed): where the address space is small (Linux with fewer than 47 bits
+   of addresses, as Raspberry Pi OS's 39), the heaps of the actors alive share half of it,
+   an actor getting at most a sixteenth of what is left of that half, never under 256 MiB;
+   and wherever a reservation fails (a `ulimit -v`, an address space full), it is tried
+   again with half the heap, down to 16 MiB. On 47 bits and more nothing changes. When not even that smallest heap
+   and the stack can be reserved, `spawn` raises `ActorException`, no actor created, naming
+   the class, the sizes and the reason (`spawn: no address space left for an actor of
+   Worker: its heap of 2147483648 bytes and its stack of 1048576 could not be reserved, nor a
+   heap of 16777216 (too many actors alive, or a ulimit -v)`); it never faults. An actor whose heap runs out, or whose stack is too small for a
    recursion, fails its message (11.3 rule 5): a caller that waits receives the
    exception; otherwise supervision decides (11.7), and a restarted actor gets a heap with
    room again, what the failed instance held being reclaimed first. This replaces, for
    an actor, the end of the program of 10.4 rule 4. *(tested by `vm/actor_heap_stack`,
-   `vm/descriptor_wrong_15_actor_heap_size`)*
+   `vm/descriptor_wrong_15_actor_heap_size`; the smaller heaps and the refusal by the
+   virtual machine's `test_actor`, under a `ulimit -v` and under a budget)*
 4. **`within`.** An `await` may end with `within <ms>`: `var r = await a.m() within 500`,
    `await a.m() within limit`, `var v = await f within 200`. It bounds that one wait, of an
    actor call or of a future, by a number of milliseconds: an integer expression, evaluated
@@ -656,7 +670,8 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
 4 bis. **A reference to an actor of another node.** A reference is held in 64 bits, and its
    bit 63 is reserved for a reference to an actor of another node (a proxy): the references
    of a process's own actors never set it. A process that has made 2^63 - 1 actors makes
-   no more: the next `spawn` fails as when the memory is exhausted. The reservation keeps
+   no more: the next `spawn` fails as when the memory is exhausted (a fault of the virtual
+   machine, not the `ActorException` of 11.8 rule 3 when the addresses run short). The reservation keeps
    the form of a reference the same when remote actors come: a binary written now reads
    one as it is. *(the virtual machine, `KQVM_ACTOR_REMOTE_BIT`; since the format `f7`)*
 5. **Listing the actors.** `lang.actor.list()` gives the actors alive, `main` aside and

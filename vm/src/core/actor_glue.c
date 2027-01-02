@@ -658,9 +658,22 @@ static uint64_t kqvm_vm_actor_spawn_with(kqvm_vm_t* spawner, kqvm_type_id_t clas
     size_t heap_size = cpu->mem->heap_size;
     if (supervision != NULL && supervision->heap_size != 0) heap_size = supervision->heap_size;
     if (supervision != NULL && supervision->stack_size != 0) stack_size = supervision->stack_size;
-    kqvm_actor_t* actor = kqvm_actor_spawn(reg, cpu->rtti, class_id, cpu->globals, heap_size, stack_size);
+    int no_room = 0;
+    kqvm_actor_t* actor = kqvm_actor_spawn_sized(reg, cpu->rtti, class_id, cpu->globals, heap_size, stack_size, &no_room);
     if (actor == NULL) {
         pal_free(actor_name);
+        if (no_room) {
+            /* the address space is exhausted: ActorException in the spawner, never a fault */
+            size_t least = heap_size < KQVM_ACTOR_MIN_HEAP ? heap_size : KQVM_ACTOR_MIN_HEAP;
+            char msg[320];
+            snprintf(msg, sizeof msg,
+                     "spawn: no address space left for an actor of %s: its heap of %zu bytes and its stack of %zu "
+                     "could not be reserved, nor a heap of %zu (too many actors alive, or a ulimit -v)",
+                     class_name != NULL ? class_name : "?", heap_size, stack_size, least);
+            pal_free(spawner->spawn_error);
+            spawner->spawn_error = (char*)pal_alloc(strlen(msg) + 1);
+            if (spawner->spawn_error != NULL) memcpy(spawner->spawn_error, msg, strlen(msg) + 1);
+        }
         return 0;
     }
     kqvm_vm_t* vm = (kqvm_vm_t*)pal_alloc_zeroed(sizeof(kqvm_vm_t));
