@@ -549,12 +549,12 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    more than 2 GiB included. Another value makes `spawn` raise `ActorException`, naming
    the file, the line and the key. A heap is reserved, not committed: it costs only what
    its actor uses -- but it takes its whole size in addresses. **When the addresses run
-   short**, `spawn` gives the actor a smaller heap, never under 16 MiB (or the size asked,
-   if smaller): where the address space is small (Linux with fewer than 47 bits of
-   addresses, as Raspberry Pi OS's 39), the heaps of the actors alive share half of it, and
-   an actor gets the size asked while that leaves room, else an eighth of what is left; and
-   wherever a reservation fails (a `ulimit -v`, an address space full), it is tried again
-   with half the heap. On 47 bits and more nothing changes. When not even that smallest heap
+   short**, `spawn` gives the actor a smaller heap (a heap asked smaller than the bounds
+   below is never changed): where the address space is small (Linux with fewer than 47 bits
+   of addresses, as Raspberry Pi OS's 39), the heaps of the actors alive share half of it,
+   an actor getting at most a sixteenth of what is left of that half, never under 256 MiB;
+   and wherever a reservation fails (a `ulimit -v`, an address space full), it is tried
+   again with half the heap, down to 16 MiB. On 47 bits and more nothing changes. When not even that smallest heap
    and the stack can be reserved, `spawn` raises `ActorException`, no actor created, naming
    the class, the sizes and the reason (`spawn: no address space left for an actor of
    Worker: its heap of 2147483648 bytes and its stack of 1048576 could not be reserved, nor a

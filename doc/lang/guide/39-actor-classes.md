@@ -117,7 +117,8 @@ fn main() {
 A spawn needs addresses for the actor's heap: the whole heap is reserved at once, even if the
 actor only ever fills a little of it. With `--heap-size 2G`, a few hundred actors alive at
 once can take all the addresses of a small machine (a Raspberry Pi has 512 GiB of them).
-The runtime then gives the later actors **smaller heaps** (never under 16 MiB), and an actor
+The runtime then gives the later actors **smaller heaps** (256 MiB, or down to 16 MiB under a
+`ulimit -v`), and an actor
 that really needs more fails its message with `out of heap`. When not even that fits, `spawn`
 raises `ActorException`, which you can catch like a name already taken:
 

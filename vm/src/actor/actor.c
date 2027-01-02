@@ -21,10 +21,12 @@
  * failed and the spawn faulted, with memory to spare.
  *
  * Where the address space is that small (Linux, its width read from where the stack sits: below
- * 47 bits), the arenas share a budget of half of it: an actor gets the heap it asks for while
- * that leaves room, else an eighth of what is left of the budget, never less than
- * KQVM_ACTOR_MIN_HEAP -- a program that spawns few actors keeps its heap size, one that spawns
- * hundreds gets smaller heaps for the last ones. On 47 and 48 bits (x86-64, arm64 with 48 bits,
+ * 47 bits), the arenas share a budget of half of it: an actor gets at most a sixteenth of what
+ * is left of the budget, never less than KQVM_ACTOR_BUDGET_MIN_HEAP (256 MiB) -- a program that
+ * spawns few actors keeps its heap size, one that spawns hundreds gets smaller heaps for the
+ * last ones. Measured on kqtc's build (T566): 423 actors, whose heaps peak at 164 MiB, most at
+ * 1 MiB; with 2G asked, the first 112 get 2G, the next 32 from 2G down to 256 MiB, the rest
+ * 256 MiB. A floor of 16 MiB there made kqtc's later units run out of heap. On 47 and 48 bits (x86-64, arm64 with 48 bits,
  * macOS, Windows) there is no budget: nothing is counted, a spawn does what it did. */
 #if defined(__linux__)
 static size_t g_arena_budget;     /* 0: not computed yet; (size_t)-1: no budget */
@@ -59,22 +61,21 @@ void kqvm_actor_set_address_budget(size_t bytes) {
 }
 
 /* The heap an actor that asked for `heap_size` gets, given what the arenas reserved already. */
-static size_t kqvm_arena_heap(size_t heap_size, size_t stack_size) {
+static size_t kqvm_arena_heap(size_t heap_size) {
 #if defined(__linux__)
     size_t budget = kqvm_arena_budget();
-    if (budget == (size_t)-1 || heap_size <= KQVM_ACTOR_MIN_HEAP) {
+    if (budget == (size_t)-1) {
+        return heap_size;
+    }
+    if (heap_size <= KQVM_ACTOR_BUDGET_MIN_HEAP) {
         return heap_size;
     }
     size_t used = __atomic_load_n(&g_arena_reserved, __ATOMIC_RELAXED);
     size_t left = used < budget ? budget - used : 0;
-    if (left >= heap_size + stack_size && (left - heap_size - stack_size) >= left / 8) {
-        return heap_size;                               /* room: the heap asked for */
-    }
-    size_t room = (left / 8) & ~(size_t)0xFFFF;         /* a multiple of 64 KiB */
-    if (room < KQVM_ACTOR_MIN_HEAP) room = KQVM_ACTOR_MIN_HEAP;
+    size_t room = (left / 16) & ~(size_t)0xFFFF;        /* a multiple of 64 KiB */
+    if (room < KQVM_ACTOR_BUDGET_MIN_HEAP) room = KQVM_ACTOR_BUDGET_MIN_HEAP;
     return heap_size < room ? heap_size : room;
 #else
-    (void)stack_size;
     return heap_size;
 #endif
 }
@@ -443,7 +444,7 @@ kqvm_actor_t* kqvm_actor_spawn_sized(kqvm_actor_registry_t* reg, const kqvm_rtti
      * half as large, down to KQVM_ACTOR_MIN_HEAP: the actor gets a smaller heap, and one that
      * really needs more fails its message out of heap. Below that, the spawn is refused with
      * *no_room set: the spawner raises ActorException (actor_glue.c), never a fault. */
-    heap_size = kqvm_arena_heap(heap_size, stack_size);
+    heap_size = kqvm_arena_heap(heap_size);
     while (!kqvm_mem_init_shared(&actor->mem, globals, heap_size, stack_size)) {
         if (heap_size / 2 < KQVM_ACTOR_MIN_HEAP) {
             pal_free(actor);

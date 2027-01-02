@@ -1711,14 +1711,18 @@ kqvm_actor_t* kqvm_actor_spawn(kqvm_actor_registry_t* reg, const kqvm_rtti_table
 
 /* The smallest heap a spawn falls back to when the heap asked for cannot be reserved (T566). */
 #define KQVM_ACTOR_MIN_HEAP ((size_t)16 << 20)
+/* The smallest heap the address budget of a small address space gives (T566): kqtc's compile
+ * actors need up to 164 MiB. */
+#define KQVM_ACTOR_BUDGET_MIN_HEAP ((size_t)256 << 20)
 
 /* kqvm_actor_spawn, telling why it failed: `*no_room` (when not NULL) is 1 when not even a heap
  * of KQVM_ACTOR_MIN_HEAP (or of `heap_size`, if smaller) and `stack_size` could be reserved --
  * the address space is exhausted (a ulimit -v, too many actors alive) --, 0 otherwise.
  *
  * The heap reserved may be smaller than `heap_size`, never smaller than KQVM_ACTOR_MIN_HEAP:
- * where the address space is small (Linux below 47 bits), the arenas share half of it, and a
- * reservation that fails is tried again with half the heap. `actor->mem.heap_size` says what
+ * where the address space is small (Linux below 47 bits), the arenas share half of it, an actor
+ * getting at most a sixteenth of what is left of it, never under KQVM_ACTOR_BUDGET_MIN_HEAP; and
+ * a reservation that fails is tried again with half the heap. `actor->mem.heap_size` says what
  * the actor got. */
 /* The address budget the actors' arenas share (Linux only; a no-op elsewhere): `bytes`, or
  * (size_t)-1 for none, or 0 to measure it again from the address space (the default: half of

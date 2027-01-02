@@ -445,12 +445,13 @@ static int spawn_under_a_budget(void) {
         int no_room = 0;
         kqvm_actor_t* a = kqvm_actor_spawn_sized(&reg, &rtti, KQVM_USER_TYPE_ID_START, NULL, SPAWN_HEAP, SPAWN_STACK, &no_room);
         if (a == NULL) return 4;
-        if (a->mem.heap_size < KQVM_ACTOR_MIN_HEAP) return 5;
+        if (a->mem.heap_size < KQVM_ACTOR_BUDGET_MIN_HEAP) return 5;
         if (a->mem.heap_size == SPAWN_HEAP) full++;
         reserved += a->mem.heap_size + SPAWN_STACK;
     }
-    /* the first ones whole, and everything within the budget and 300 minimal heaps */
-    if (full < 20 || full == 300 || reserved > ((size_t)64 << 30) + 300 * (KQVM_ACTOR_MIN_HEAP + SPAWN_STACK)) {
+    /* the first ones whole (while a sixteenth of what is left holds 2 GiB: 16 of them), and
+     * everything within the budget and 300 minimal heaps */
+    if (full != 16 || reserved > ((size_t)64 << 30) + 300 * (KQVM_ACTOR_BUDGET_MIN_HEAP + SPAWN_STACK)) {
         printf("FAIL: under a budget: %d whole heaps, %zu bytes reserved\n", full, reserved);
         return 6;
     }
