@@ -657,6 +657,9 @@ typedef struct kqvm_actor {
      * so a stray access faults at once instead of reading a freed heap).
      * Guarded by mailbox_mutex. */
     int heap_released;
+    /* What this actor's arena counts in the process's address budget (actor.c, T566: Linux
+     * with a small address space only, else 0), given back with its heap. */
+    size_t arena_bytes;
     /* Its heap's statistics as kqvm_actor_release_heap found them, before `mem` was zeroed:
      * the program's metrics still count its collections. Guarded by mailbox_mutex. */
     kqvm_gc_stats_t released_stats;
@@ -1705,6 +1708,26 @@ void kqvm_actor_registry_destroy(kqvm_actor_registry_t* reg);
  */
 kqvm_actor_t* kqvm_actor_spawn(kqvm_actor_registry_t* reg, const kqvm_rtti_table_t* rtti,
                               kqvm_type_id_t class_type_id, const kqvm_globals_t* globals, size_t heap_size, size_t stack_size);
+
+/* The smallest heap a spawn falls back to when the heap asked for cannot be reserved (T566). */
+#define KQVM_ACTOR_MIN_HEAP ((size_t)16 << 20)
+
+/* kqvm_actor_spawn, telling why it failed: `*no_room` (when not NULL) is 1 when not even a heap
+ * of KQVM_ACTOR_MIN_HEAP (or of `heap_size`, if smaller) and `stack_size` could be reserved --
+ * the address space is exhausted (a ulimit -v, too many actors alive) --, 0 otherwise.
+ *
+ * The heap reserved may be smaller than `heap_size`, never smaller than KQVM_ACTOR_MIN_HEAP:
+ * where the address space is small (Linux below 47 bits), the arenas share half of it, and a
+ * reservation that fails is tried again with half the heap. `actor->mem.heap_size` says what
+ * the actor got. */
+/* The address budget the actors' arenas share (Linux only; a no-op elsewhere): `bytes`, or
+ * (size_t)-1 for none, or 0 to measure it again from the address space (the default: half of
+ * it below 47 bits, else none). For the tests, which simulate a small address space with it. */
+void kqvm_actor_set_address_budget(size_t bytes);
+
+kqvm_actor_t* kqvm_actor_spawn_sized(kqvm_actor_registry_t* reg, const kqvm_rtti_table_t* rtti,
+                                    kqvm_type_id_t class_type_id, const kqvm_globals_t* globals, size_t heap_size,
+                                    size_t stack_size, int* no_room);
 
 /* Returns the named pool's own scheduler, creating and starting it
  * (kqvm_scheduler_init + kqvm_scheduler_start with `worker_count` workers,

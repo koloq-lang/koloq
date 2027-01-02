@@ -15,11 +15,92 @@
 #include "kqvm/profile.h"
 #include "kqvm/pal.h"
 
+/* The address space the actors' arenas reserve (T566). An arena is reserved, not committed, so
+ * a program linked with --heap-size 2G costs 2 GiB of addresses per actor: on a 39-bit address
+ * space (512 GiB: Raspberry Pi OS, some arm64 kernels) about 250 actors took it all, the mmap
+ * failed and the spawn faulted, with memory to spare.
+ *
+ * Where the address space is that small (Linux, its width read from where the stack sits: below
+ * 47 bits), the arenas share a budget of half of it: an actor gets the heap it asks for while
+ * that leaves room, else an eighth of what is left of the budget, never less than
+ * KQVM_ACTOR_MIN_HEAP -- a program that spawns few actors keeps its heap size, one that spawns
+ * hundreds gets smaller heaps for the last ones. On 47 and 48 bits (x86-64, arm64 with 48 bits,
+ * macOS, Windows) there is no budget: nothing is counted, a spawn does what it did. */
+#if defined(__linux__)
+static size_t g_arena_budget;     /* 0: not computed yet; (size_t)-1: no budget */
+static size_t g_arena_reserved;   /* bytes, under __atomic: the arenas counted in the budget */
+
+static size_t kqvm_arena_budget(void) {
+    size_t budget = __atomic_load_n(&g_arena_budget, __ATOMIC_RELAXED);
+    if (budget != 0) {
+        return budget;
+    }
+    budget = (size_t)-1;
+    if (sizeof(void*) == 8) {
+        char here;
+        uintptr_t top = (uintptr_t)&here;
+        size_t bits = 0;
+        while (top != 0) { bits++; top >>= 1; }
+        if (bits >= 32 && bits < 47) {                  /* 47: an x86-64 Linux's, plenty */
+            budget = (size_t)1 << (bits - 1);           /* half of the address space */
+        }
+    }
+    __atomic_store_n(&g_arena_budget, budget, __ATOMIC_RELAXED);   /* the same value whoever wins */
+    return budget;
+}
+#endif
+
+void kqvm_actor_set_address_budget(size_t bytes) {
+#if defined(__linux__)
+    __atomic_store_n(&g_arena_budget, bytes, __ATOMIC_RELAXED);
+#else
+    (void)bytes;
+#endif
+}
+
+/* The heap an actor that asked for `heap_size` gets, given what the arenas reserved already. */
+static size_t kqvm_arena_heap(size_t heap_size, size_t stack_size) {
+#if defined(__linux__)
+    size_t budget = kqvm_arena_budget();
+    if (budget == (size_t)-1 || heap_size <= KQVM_ACTOR_MIN_HEAP) {
+        return heap_size;
+    }
+    size_t used = __atomic_load_n(&g_arena_reserved, __ATOMIC_RELAXED);
+    size_t left = used < budget ? budget - used : 0;
+    if (left >= heap_size + stack_size && (left - heap_size - stack_size) >= left / 8) {
+        return heap_size;                               /* room: the heap asked for */
+    }
+    size_t room = (left / 8) & ~(size_t)0xFFFF;         /* a multiple of 64 KiB */
+    if (room < KQVM_ACTOR_MIN_HEAP) room = KQVM_ACTOR_MIN_HEAP;
+    return heap_size < room ? heap_size : room;
+#else
+    (void)stack_size;
+    return heap_size;
+#endif
+}
+
+static void kqvm_arena_count(kqvm_actor_t* actor) {
+#if defined(__linux__)
+    if (kqvm_arena_budget() != (size_t)-1) {
+        actor->arena_bytes = actor->mem.size - actor->mem.unreserved_below;
+        (void)__atomic_add_fetch(&g_arena_reserved, actor->arena_bytes, __ATOMIC_RELAXED);
+    }
+#else
+    (void)actor;
+#endif
+}
+
 /* An actor's heap given back: first out of the frozen region's list of the CPUs a cycle waits
- * for (it holds nothing any more). */
+ * for (it holds nothing any more), then out of the arenas' budget. */
 static void kqvm_actor_mem_destroy(kqvm_actor_t* actor) {
     kqvm_frozen_cpu_leave(actor->mem.globals != NULL ? actor->mem.globals->frozen : NULL, &actor->mem);
     kqvm_mem_destroy(&actor->mem);
+#if defined(__linux__)
+    if (actor->arena_bytes != 0) {
+        (void)__atomic_sub_fetch(&g_arena_reserved, actor->arena_bytes, __ATOMIC_RELAXED);
+        actor->arena_bytes = 0;
+    }
+#endif
 }
 
 static void kqvm_actor_stream_free(kqvm_actor_stream_t* st);
@@ -336,6 +417,13 @@ static int kqvm_actor_registry_grow(kqvm_actor_registry_t* reg) {
 
 kqvm_actor_t* kqvm_actor_spawn(kqvm_actor_registry_t* reg, const kqvm_rtti_table_t* rtti,
                               kqvm_type_id_t class_type_id, const kqvm_globals_t* globals, size_t heap_size, size_t stack_size) {
+    return kqvm_actor_spawn_sized(reg, rtti, class_type_id, globals, heap_size, stack_size, NULL);
+}
+
+kqvm_actor_t* kqvm_actor_spawn_sized(kqvm_actor_registry_t* reg, const kqvm_rtti_table_t* rtti,
+                                    kqvm_type_id_t class_type_id, const kqvm_globals_t* globals, size_t heap_size,
+                                    size_t stack_size, int* no_room) {
+    if (no_room != NULL) *no_room = 0;
     /* Heap/stack/CPU setup happens BEFORE the lock -- it touches only
      * this soon-to-be-registered actor's own, not-yet-shared memory, so
      * there's nothing to race against yet; only the registry's own
@@ -351,10 +439,20 @@ kqvm_actor_t* kqvm_actor_spawn(kqvm_actor_registry_t* reg, const kqvm_rtti_table
     actor->msg_caller_sender = KQVM_ACTOR_NO_SENDER;
     actor->msg_caller = NULL;
 
-    if (!kqvm_mem_init_shared(&actor->mem, globals, heap_size, stack_size)) {
-        pal_free(actor);
-        return NULL;
+    /* A reservation that fails (a ulimit -v, an address space full) is tried again with a heap
+     * half as large, down to KQVM_ACTOR_MIN_HEAP: the actor gets a smaller heap, and one that
+     * really needs more fails its message out of heap. Below that, the spawn is refused with
+     * *no_room set: the spawner raises ActorException (actor_glue.c), never a fault. */
+    heap_size = kqvm_arena_heap(heap_size, stack_size);
+    while (!kqvm_mem_init_shared(&actor->mem, globals, heap_size, stack_size)) {
+        if (heap_size / 2 < KQVM_ACTOR_MIN_HEAP) {
+            pal_free(actor);
+            if (no_room != NULL) *no_room = 1;
+            return NULL;
+        }
+        heap_size = (heap_size / 2) & ~(size_t)0xFFFF;   /* stays a multiple of 64 KiB */
     }
+    kqvm_arena_count(actor);
     kqvm_cpu_init(&actor->cpu, &actor->mem, rtti);
     actor->cpu.self_actor = actor; /* cpu.h's own doc comment on self_actor: lets ACTOR_CALL_WAIT/
                                      * FUTURE_WAIT (cpu.c) tell a worker-dispatched actor's own CPU
