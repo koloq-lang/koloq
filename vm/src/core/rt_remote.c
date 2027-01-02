@@ -79,6 +79,8 @@ typedef struct kqvm_remote_hold {
     char* node;                  /* the node the proxy went to ("" for none) */
     kqvm_remote_call_t* calls;   /* by `order` */
     size_t bytes;                /* of their MESSAGEs */
+    uint64_t* moved;             /* the other proxies whose calls left by a deliver, repointed when the last one has */
+    size_t moved_count;
     struct kqvm_remote_hold* next;
 } kqvm_remote_hold_t;
 
@@ -189,13 +191,22 @@ int kqvm_remote_link_open(uint64_t link) {
     return link == KQVM_REMOTE_LOOPBACK || kqvm_link_is_open(link);
 }
 
+/* Read by any actor and set by any other: relaxed atomics, a volatile access under MSVC. */
+#if defined(_MSC_VER)
+#define HELD_LIMIT_GET() (*(volatile const size_t*)&g_held_limit)
+#define HELD_LIMIT_SET(v) ((void)(*(volatile size_t*)&g_held_limit = (size_t)(v)))
+#else
+#define HELD_LIMIT_GET() __atomic_load_n(&g_held_limit, __ATOMIC_RELAXED)
+#define HELD_LIMIT_SET(v) __atomic_store_n(&g_held_limit, (size_t)(v), __ATOMIC_RELAXED)
+#endif
+
 size_t kqvm_remote_held_limit(void) {
-    size_t set = g_held_limit;
+    size_t set = HELD_LIMIT_GET();
     return set != 0 ? set : kqvm_link_queue_limit();
 }
 
 void kqvm_remote_set_held_limit(size_t bytes) {
-    g_held_limit = bytes;
+    HELD_LIMIT_SET(bytes);
 }
 
 static int link_peer_of(uint64_t link, char* peer, size_t cap) {
@@ -1091,6 +1102,7 @@ static int hold_add_locked(uint64_t proxy, uint64_t holder, const char* url, uin
             if (h != NULL) {
                 free(h->url);
                 free(h->node);
+                free(h->moved);
                 free(h);
             }
             notice_free(n);
@@ -1149,6 +1161,7 @@ static int64_t holds_fail(kqvm_remote_hold_t* gone, const char* message, const c
         }
         free(h->url);
         free(h->node);
+        free(h->moved);
         free(h);
     }
     return failed;
@@ -1337,6 +1350,29 @@ static int call_readdress(kqvm_remote_call_t* c, uint64_t epoch) {
     return 1;
 }
 
+/* Under g_mutex: another proxy of the identity whose call left by a deliver: it is repointed with
+ * the others once no call is held, so that a call made through it meanwhile cannot pass the ones
+ * still held. Out of memory, it is repointed at once. */
+static void hold_moved_locked(kqvm_remote_hold_t* h, uint64_t proxy, uint64_t link, uint64_t epoch) {
+    if (proxy == h->proxy) return;
+    for (size_t i = 0; i < h->moved_count; i++) {
+        if (h->moved[i] == proxy) return;
+    }
+    uint64_t* grown = (uint64_t*)realloc(h->moved, (h->moved_count + 1) * sizeof *grown);
+    if (grown == NULL) {
+        (void)kqvm_actor_proxy_repoint(g_reg, proxy, link, epoch);
+        return;
+    }
+    h->moved = grown;
+    h->moved[h->moved_count++] = proxy;
+}
+
+/* Under g_mutex: the proxies of a hold all called through, sent to their new place. */
+static void hold_repoint_locked(kqvm_remote_hold_t* h, uint64_t link, uint64_t epoch) {
+    (void)kqvm_actor_proxy_repoint(g_reg, h->proxy, link, epoch);
+    for (size_t i = 0; i < h->moved_count; i++) (void)kqvm_actor_proxy_repoint(g_reg, h->moved[i], link, epoch);
+}
+
 int64_t kqvm_remote_deliver(const char* url, uint64_t link, uint64_t epoch) {
     if (g_mutex == NULL || url == NULL) return 0;
     if (!kqvm_link_is_open(link)) return -1;
@@ -1354,10 +1390,11 @@ int64_t kqvm_remote_deliver(const char* url, uint64_t link, uint64_t epoch) {
             /* all of them left: the reference goes there from now on, before any call through it
              * can find it held no more */
             *at = h->next;
-            (void)kqvm_actor_proxy_repoint(g_reg, h->proxy, link, epoch);
+            hold_repoint_locked(h, link, epoch);
             pal_mutex_unlock(g_mutex);
             free(h->url);
             free(h->node);
+            free(h->moved);
             free(h);
             continue;
         }
@@ -1389,7 +1426,7 @@ int64_t kqvm_remote_deliver(const char* url, uint64_t link, uint64_t epoch) {
         }
         h->calls = c->next;
         h->bytes -= c->len;
-        if (c->proxy != h->proxy) (void)kqvm_actor_proxy_repoint(g_reg, c->proxy, link, epoch);   /* another reference to it */
+        hold_moved_locked(h, c->proxy, link, epoch);   /* another reference to it */
         c->link = link;
         c->frame = number;
         c->redirects = 0;
@@ -1425,10 +1462,11 @@ int64_t kqvm_remote_deliver_local(const char* url, uint64_t actor, uint64_t epoc
             /* all of them left: the reference goes there from now on, before any call through it
              * can find it held no more */
             *at = h->next;
-            (void)kqvm_actor_proxy_repoint(g_reg, h->proxy, KQVM_REMOTE_LOOPBACK, epoch);
+            hold_repoint_locked(h, KQVM_REMOTE_LOOPBACK, epoch);
             pal_mutex_unlock(g_mutex);
             free(h->url);
             free(h->node);
+            free(h->moved);
             free(h);
             continue;
         }
@@ -1457,7 +1495,7 @@ int64_t kqvm_remote_deliver_local(const char* url, uint64_t actor, uint64_t epoc
         for (int i = 0; i < 8; i++) c->bytes[5 + i] = (uint8_t)(number >> (8 * i));
         h->calls = c->next;
         h->bytes -= c->len;
-        if (c->proxy != h->proxy) (void)kqvm_actor_proxy_repoint(g_reg, c->proxy, KQVM_REMOTE_LOOPBACK, epoch);
+        hold_moved_locked(h, c->proxy, KQVM_REMOTE_LOOPBACK, epoch);
         c->link = KQVM_REMOTE_LOOPBACK;
         c->frame = number;
         c->redirects = 0;
