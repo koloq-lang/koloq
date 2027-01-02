@@ -9,6 +9,13 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`koloq test` shows what a test had written when it runs past its timeout**: the ends of its
+  standard error and standard output, as for any red test, then `kqvm run exceeded <s>s`, and
+  the test's event carries them in `output`; before, the delay alone was reported.
+  `process.Command.output_timeout` now throws `ProcessOutputTimeoutException`, a
+  `ProcessTimeoutException` with the bytes read until the child was killed (`stdout`,
+  `stderr`), so a `catch` of either takes it.
+
 - **A path of a package taken by git is found in its repository**: a git package with `subdir`
   whose `koloq.toml` declares `metrics = { path = "../compat/metrics" }` now builds, where koloq
   looked for `metrics` beside the package's copy in the store and failed with "path dependency not

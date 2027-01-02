@@ -957,7 +957,8 @@ static int kqvm_native_proc_pipe_close(kqvm_cpu_t* cpu) {
  * proc_take_output. `timeout_ms` < 0: no limit (poll(2) on both fds at once).
  * Otherwise the whole of it -- reading and reaping -- within `timeout_ms`:
  * 0 when the time ran out (the child left running, the bytes read so far
- * dropped -- the caller kills it and drains again), 1 when done. */
+ * kept for the next drain, which goes on from them -- the caller kills the child
+ * and drains again), 1 when done. */
 /* What a timed drain keeps of one stream: a child that writes
  * without a pause (`yes` writes gigabytes a second) must not fill the VM's
  * memory before its delay runs out. Past it the stream is no longer read: the
@@ -965,11 +966,31 @@ static int kqvm_native_proc_pipe_close(kqvm_cpu_t* cpu) {
  * (ProcessTimeoutException). An untimed drain keeps everything. */
 #define KQVM_PROC_TIMED_KEEP_MAX ((size_t)64u * 1024u * 1024u)
 
+/* A timed drain that ran out of time: what it read, left for the next one.
+ * Not for proc_take_output yet (`have_comm` stays unset); freed with the entry. */
+static void kqvm_proc_keep_partial(kqvm_proc_child_t* c, uint8_t* const bufs[2], const size_t lens[2]) {
+    pal_mutex_lock(g_kqvm_proc_mutex);
+    free(c->comm_stdout);
+    free(c->comm_stderr);
+    c->comm_stdout = bufs[0];
+    c->comm_stdout_len = lens[0];
+    c->comm_stderr = bufs[1];
+    c->comm_stderr_len = lens[1];
+    pal_mutex_unlock(g_kqvm_proc_mutex);
+}
+
 static int kqvm_proc_drain(kqvm_proc_child_t* c, int64_t timeout_ms) {
     int fds[2] = {c->stdout_fd, c->stderr_fd};
-    uint8_t* bufs[2] = {NULL, NULL};
-    size_t lens[2] = {0, 0};
-    size_t caps[2] = {0, 0};
+    /* What an earlier drain kept (kqvm_proc_keep_partial) is read on from. */
+    pal_mutex_lock(g_kqvm_proc_mutex);
+    uint8_t* bufs[2] = {c->comm_stdout, c->comm_stderr};
+    size_t lens[2] = {c->comm_stdout_len, c->comm_stderr_len};
+    c->comm_stdout = NULL;
+    c->comm_stdout_len = 0;
+    c->comm_stderr = NULL;
+    c->comm_stderr_len = 0;
+    pal_mutex_unlock(g_kqvm_proc_mutex);
+    size_t caps[2] = {lens[0], lens[1]};
     int open_count = (fds[0] >= 0 ? 1 : 0) + (fds[1] >= 0 ? 1 : 0);
     uint64_t deadline = (timeout_ms >= 0) ? pal_time_monotonic_ns() + (uint64_t)timeout_ms * 1000000ULL : 0;
 
@@ -989,8 +1010,7 @@ static int kqvm_proc_drain(kqvm_proc_child_t* c, int64_t timeout_ms) {
             /* Timed, and every open stream is at its bound: only the delay is left. */
             uint64_t now = pal_time_monotonic_ns();
             if (now >= deadline) {
-                free(bufs[0]);
-                free(bufs[1]);
+                kqvm_proc_keep_partial(c, bufs, lens);
                 return 0;
             }
             uint64_t left_ms = (deadline - now) / 1000000ULL;
@@ -1007,8 +1027,7 @@ static int kqvm_proc_drain(kqvm_proc_child_t* c, int64_t timeout_ms) {
              * first one a short slice -- pal_fd_ready is the portable bounded
              * wait (POSIX and Windows). */
             if (pal_time_monotonic_ns() >= deadline) {
-                free(bufs[0]);
-                free(bufs[1]);
+                kqvm_proc_keep_partial(c, bufs, lens);
                 return 0;
             }
             int any = 0;
@@ -1019,8 +1038,7 @@ static int kqvm_proc_drain(kqvm_proc_child_t* c, int64_t timeout_ms) {
             if (!any) {
                 uint64_t now = pal_time_monotonic_ns();
                 if (now >= deadline) {
-                    free(bufs[0]);
-                    free(bufs[1]);
+                    kqvm_proc_keep_partial(c, bufs, lens);
                     return 0;
                 }
                 int64_t left_ms = (int64_t)((deadline - now) / 1000000ULL);
@@ -1086,8 +1104,7 @@ static int kqvm_proc_drain(kqvm_proc_child_t* c, int64_t timeout_ms) {
                     break;
                 }
                 if (pal_time_monotonic_ns() >= deadline) {
-                    free(bufs[0]);
-                    free(bufs[1]);
+                    kqvm_proc_keep_partial(c, bufs, lens);
                     return 0;
                 }
                 pal_sleep_ms(5);
@@ -1136,7 +1153,7 @@ static int kqvm_native_proc_communicate(kqvm_cpu_t* cpu) {
  * within `timeout_ms` -- true when the child ended and both streams were
  * drained in time, false when the time ran out (the child is left running:
  * process.kq kills it, drains it with proc_communicate and throws
- * ProcessTimeoutException). The reference: Popen.communicate(timeout=). */
+ * ProcessOutputTimeoutException). The reference: Popen.communicate(timeout=). */
 typedef struct {
     kqvm_proc_child_t* c;
     int64_t timeout_ms;

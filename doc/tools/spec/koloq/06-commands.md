@@ -835,7 +835,9 @@ with `--doc`, the doc tests only. The runs go through the toolchain's test engin
       `fault` (the virtual machine reported a fault, with the status it expects),
       `did not compile`, or `error` (the program could not be started); then what the
       engine reports, each line indented by four spaces: the first differing lines, or
-      the end of the program's outputs.
+      the end of the program's outputs. A test past its timeout is killed: the engine
+      reports the ends of what it had written until then, when it wrote anything, then
+      `kqvm run exceeded <s>s`.
     - for a test that ran, before what the engine reports: `    cases:`, then each line of
       its **whole** standard output that starts with `[FAIL] ` or `[ERROR] `, with the lines
       of its message that follow it up to the next `[PASS] `, `[FAIL] `, `[ERROR] ` or
