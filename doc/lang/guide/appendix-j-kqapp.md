@@ -484,6 +484,15 @@ kqvm: …/kqx/koloq.kqx: error[KQVM-E010]: out of memory: this machine cannot re
 Give a smaller heap there (`KOLOQ_KOLOQ_HEAP_SIZE=1G koloq build`). A program that needs
 more than its heap fails later, with `KQVM-E302: out of heap`: give it a larger one.
 
+**Many actors on a small address space.** Every actor reserves its whole heap in addresses,
+so the addresses, not the memory, can run out: 250 actors of 2G take 500 GiB, all that a
+Raspberry Pi OS kernel (39 bits of addresses) gives a process. There, the actors' heaps share
+half of the address space: the first actors get the heap asked for, the later ones smaller
+ones, down to 256 MiB (kqtc's build, 423 actors asking 2G, fits so); under a `ulimit -v`, a
+heap that does not fit is tried again at half its size, down to 16 MiB. A `spawn` that cannot get even that raises `ActorException`
+(`spawn: no address space left for an actor of …`) instead of stopping the program. Machines
+with 47 or 48 bits of addresses (x86-64, most arm64, macOS, Windows) are not concerned.
+
 ---
 
 ## J.5 Before you trust an application: `search`, `info` and `verify`
