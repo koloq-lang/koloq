@@ -30,6 +30,7 @@
 #include <winternl.h> /* NTSTATUS, which ip2string.h uses without including */
 #include <ip2string.h>
 #include <process.h>
+#include <tlhelp32.h> /* CreateToolhelp32Snapshot, for pal_win32_sweep_left */
 #include <io.h>
 #include <direct.h>
 
@@ -2730,6 +2731,7 @@ struct pal_process {
                      * join one (the VM in a job that forbids nesting): then the kill ends
                      * the child alone */
     DWORD pid;
+    ULONGLONG start; /* its start time (FILETIME), 0 when unknown: what it started is found by it */
     int32_t code;   /* the exit code, once h is NULL */
     int end_sig;    /* the signal the VM ended it with (9, 15), 0 while it ended by itself */
     HANDLE term_ev; /* its SIGTERM event and the event it sets once it listens (a child VM,
@@ -3189,6 +3191,8 @@ static BOOL pal_win32_create_child(const wchar_t* app, wchar_t* cmd, BOOL inheri
     return CreateProcessW(app, cmd, NULL, NULL, inherit, flags, env, cwd, si, pi);
 }
 
+static ULONGLONG pal_win32_start_time(DWORD pid);
+
 /* pal_process_spawn, and pal_pty_spawn's with `hpc` not NULL: the pseudo-console the child
  * is attached to, which gives it its three standard streams (spec->stdio is then not read). */
 static pal_process_t* pal_win32_process_spawn(const pal_spawn_spec_t* spec, int parent_fds[3], void* hpc) {
@@ -3375,7 +3379,13 @@ static pal_process_t* pal_win32_process_spawn(const pal_spawn_spec_t* spec, int 
             goto done;
         }
     }
-    HANDLE job = CreateJobObjectW(NULL, NULL);
+    wchar_t job_name[48];
+    swprintf(job_name, sizeof(job_name) / sizeof(job_name[0]), L"Local\\KoloqChildJob.%lu", (unsigned long)pi.dwProcessId);
+    HANDLE job = CreateJobObjectW(NULL, job_name);
+    if (job != NULL && GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(job);   /* a stale job of this pid: not ours */
+        job = NULL;
+    }
     if (job != NULL) {
         /* What the child starts may leave the job by asking to (CREATE_BREAKAWAY_FROM_JOB),
          * as a child VM does for its own children; a shell does not ask. */
@@ -3420,6 +3430,7 @@ static pal_process_t* pal_win32_process_spawn(const pal_spawn_spec_t* spec, int 
     proc->h = pi.hProcess;
     proc->job = job;
     proc->pid = pi.dwProcessId;
+    proc->start = pal_win32_start_time(pi.dwProcessId);
     proc->code = 0;
     proc->end_sig = 0;
     proc->term_ev = term_ev;
@@ -3512,13 +3523,134 @@ static int pal_win32_ask_stop(pal_process_t* p) {
     return 1;
 }
 
+/* Whether process `pid` leads a group of its own made by pal_win32_process_spawn (a child VM's
+ * own child): it is in the job of that name. Such a process, and what it started, is left alone. */
+static int pal_win32_leads_group(DWORD pid) {
+    wchar_t name[48];
+    swprintf(name, sizeof(name) / sizeof(name[0]), L"Local\\KoloqChildJob.%lu", (unsigned long)pid);
+    HANDLE jb = OpenJobObjectW(JOB_OBJECT_QUERY, FALSE, name);
+    if (jb == NULL) {
+        return 0;
+    }
+    HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    BOOL in = FALSE;
+    int r = ph != NULL && IsProcessInJob(ph, jb, &in) && in;
+    if (ph != NULL) {
+        CloseHandle(ph);
+    }
+    CloseHandle(jb);
+    return r;
+}
+
+/* Whether process `pid` runs a Koloq VM (an image named kqvm*): what a VM starts with
+ * pal_win32_process_spawn leads a group of its own, so it is left alone even when its job
+ * cannot be found by name (pal_win32_leads_group). */
+static int pal_win32_is_vm(DWORD pid) {
+    wchar_t path[MAX_PATH];
+    DWORD len = MAX_PATH;
+    int r = 0;
+    HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (ph != NULL) {
+        if (QueryFullProcessImageNameW(ph, 0, path, &len)) {
+            const wchar_t* base = wcsrchr(path, L'\\');
+            base = (base != NULL) ? base + 1 : path;
+            r = _wcsnicmp(base, L"kqvm", 4) == 0;
+        }
+        CloseHandle(ph);
+    }
+    return r;
+}
+
+static ULONGLONG pal_win32_start_time(DWORD pid) {
+    FILETIME c, e, k, u;
+    ULONGLONG t = 0;
+    HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (ph != NULL) {
+        if (GetProcessTimes(ph, &c, &e, &k, &u)) {
+            t = ((ULONGLONG)c.dwHighDateTime << 32) | c.dwLowDateTime;
+        }
+        CloseHandle(ph);
+    }
+    return t;
+}
+
+/* The most processes the sweep follows (the child included): past it, the rest of the
+ * descendants is not found and not ended. */
+#define PAL_WIN32_SWEEP_MAX 1024
+
+/* What the child started and that left its job: a shell of MSYS/Cygwin asks to leave the job
+ * when it may (CREATE_BREAKAWAY_FROM_JOB, which the job allows for a child VM's own children),
+ * so TerminateJobObject does not reach its commands. They are found by their parents (a
+ * process that started after its parent; a parent's pid may be reused) from the child, and
+ * ended, but for a process that leads a group of its own and what it started. `root_start` is
+ * the child's start time, taken while it ran (0 when unknown). */
+static void pal_win32_sweep_left(DWORD root, ULONGLONG root_start) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    DWORD pids[PAL_WIN32_SWEEP_MAX];
+    ULONGLONG starts[PAL_WIN32_SWEEP_MAX];
+    int skip[PAL_WIN32_SWEEP_MAX];
+    int n = 1;
+    pids[0] = root;
+    starts[0] = root_start;
+    skip[0] = 0;
+    int again = 1;
+    while (again) {   /* until a pass finds no new descendant */
+        again = 0;
+        PROCESSENTRY32W pe;
+        pe.dwSize = sizeof(pe);
+        for (BOOL more = Process32FirstW(snap, &pe); more; more = Process32NextW(snap, &pe)) {
+            int known = 0;
+            int parent = -1;
+            for (int i = 0; i < n; i++) {
+                if (pids[i] == pe.th32ProcessID) {
+                    known = 1;
+                }
+                if (pids[i] == pe.th32ParentProcessID && !skip[i]) {
+                    parent = i;
+                }
+            }
+            if (known || parent < 0 || n >= PAL_WIN32_SWEEP_MAX || pe.th32ProcessID == 0) {
+                continue;
+            }
+            ULONGLONG st = pal_win32_start_time(pe.th32ProcessID);
+            /* a start time that cannot be read is no reason to leave a descendant running */
+            if (st != 0 && starts[parent] != 0 && st < starts[parent]) {
+                continue;
+            }
+            pids[n] = pe.th32ProcessID;
+            starts[n] = st;
+            skip[n] = pal_win32_leads_group(pe.th32ProcessID) || pal_win32_is_vm(pids[parent]);
+            n++;
+            again = 1;
+        }
+    }
+    CloseHandle(snap);
+    for (int i = 1; i < n; i++) {
+        if (skip[i]) {
+            continue;
+        }
+        HANDLE ph = OpenProcess(PROCESS_TERMINATE, FALSE, pids[i]);
+        if (ph != NULL) {
+            TerminateProcess(ph, PAL_WIN32_STOP_CODE);
+            CloseHandle(ph);
+        }
+    }
+}
+
 /* The child and what it started in its job, else the child alone, ended with
  * PAL_WIN32_STOP_CODE; `sig` is the signal it stands for (9 or 15), which the status gives
  * (pal_process_end_signal) unless the child had already ended by itself. */
 static int pal_win32_process_terminate(pal_process_t* p, int sig) {
     int running = WaitForSingleObject(p->h, 0) == WAIT_TIMEOUT;
+    pal_win32_sweep_left(p->pid, p->start);
     int ok = (p->job != NULL && TerminateJobObject(p->job, PAL_WIN32_STOP_CODE))
         || TerminateProcess(p->h, PAL_WIN32_STOP_CODE) != 0;
+    /* what the ended processes were starting meanwhile: found by the pids of their parents,
+     * which are no longer running */
+    pal_win32_sweep_left(p->pid, p->start);
     if (ok && running) {
         p->end_sig = sig;   /* a SIGKILL after a SIGTERM the child did not end by is what ended it */
     }

@@ -70,6 +70,10 @@ DOC_PART="${2:-all}"
 # shellcheck source=env_lock.sh
 source "$HERE/env_lock.sh"
 kq_build_lock
+# The standard library's module graph, computed once for the whole build
+# (build/stdlib_modules.sh): in the build's mark, removed with it.
+KOLOQ_STDLIB_CACHE="$(kq_lock_root)/build/stdlib-$$"
+export KOLOQ_STDLIB_CACHE
 
 do_kqvm() {
     echo "=========================================="

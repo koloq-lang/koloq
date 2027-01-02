@@ -77,7 +77,7 @@ expect "a directory that is not there" error "" needs ../absent
 # A grep that fails (status 2) stays an error: a stand-in for it, on the sources' two patterns only.
 mkdir "$WORK/bin"
 real="$(command -v grep)"
-printf '#!/bin/sh\ncase "$1" in -ah*) exit 2 ;; esac\nexec "%s" "$@"\n' "$real" > "$WORK/bin/grep"
+printf '#!/bin/sh\ncase "$1" in -a[hH]*) exit 2 ;; esac\nexec "%s" "$@"\n' "$real" > "$WORK/bin/grep"
 chmod +x "$WORK/bin/grep"
 failing() { PATH="$WORK/bin:$PATH" "$@"; }
 expect "grep fails on a module" error "" failing bash "$SCRIPT" "$WORK/std"
@@ -89,6 +89,21 @@ chmod 000 "$WORK/std/a/closed"
 if ! ls "$WORK/std/a/closed" >/dev/null 2>&1; then
     expect "a module with an unreadable directory" error "" bash "$SCRIPT" "$WORK/std"
 fi
+
+# With a cache, the sources are read once: a module added since is not seen, another
+# KOLOQ_STDLIB_FOR has its own graph, and a failure leaves nothing.
+chmod 755 "$WORK/std/a/closed" && rmdir "$WORK/std/a/closed"
+cache() { KOLOQ_STDLIB_CACHE="$WORK/cache" "$@"; }
+expect "grep fails, with a cache" error "" cache failing bash "$SCRIPT" "$WORK/std"
+expect "cache, first call" ok "a b root stdext unused" cache every
+expect "cache, a subset of its own" ok "root stdext b a" cache needs ../needs
+module later
+expect "cache, second call" ok "a b root stdext unused" cache every
+expect "no cache sees the sources" ok "a b later root stdext unused" every
+KOLOQ_STDLIB_CACHE="$WORK/absent/cache"
+export KOLOQ_STDLIB_CACHE
+expect "a cache that cannot be made" ok "a b later root stdext unused" every
+unset KOLOQ_STDLIB_CACHE
 
 echo "stdlib modules: $((CASES - FAILS)) of $CASES cases as expected"
 [ "$FAILS" -eq 0 ]
