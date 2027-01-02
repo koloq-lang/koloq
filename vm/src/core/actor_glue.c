@@ -994,7 +994,7 @@ static int kqvm_vm_proxy_post(kqvm_cpu_t* cpu, uint64_t target_id, uint64_t meth
         cpu->post_refusal = KQVM_REFUSAL_ISOLATED;
         return KQVM_POST_UNCROSSABLE;
     }
-    if (link != 0 && !kqvm_link_is_open(link)) {
+    if (link != 0 && !kqvm_remote_link_open(link)) {
         /* its link was lost: the proxy stays valid and goes by the link open now to the same
          * node, when there is one, for this call and the next (Actor Mesh 3.4 r. 19) */
         uint64_t to = kqvm_remote_link_after(link);
@@ -1005,7 +1005,7 @@ static int kqvm_vm_proxy_post(kqvm_cpu_t* cpu, uint64_t target_id, uint64_t meth
     }
     /* with no link to its node, a reference marked as held still writes its call: it is kept for
      * its holder (remote.h) */
-    if ((link != 0 && kqvm_link_is_open(link)) || kqvm_actor_proxy_holder(cpu->actor_registry, target_id) != 0) {
+    if ((link != 0 && kqvm_remote_link_open(link)) || kqvm_actor_proxy_holder(cpu->actor_registry, target_id) != 0) {
         kqvm_val_t vals[KQVM_MAX_ACTOR_MSG_ARGS];
         uint32_t n = kqvm_vm_args_to_vals(cpu, args, argc, vals);
         return kqvm_remote_post(cpu, target_id, link, url, epoch, contract, method, vals, n, kind, out_correlation);

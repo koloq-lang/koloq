@@ -47,6 +47,9 @@
 #define KQVM_NATIVE_ID_LINK_HELD_EPOCH 0x1D13u
 #define KQVM_NATIVE_ID_LINK_DELIVER 0x1D14u
 #define KQVM_NATIVE_ID_LINK_FAIL 0x1D15u
+#define KQVM_NATIVE_ID_LINK_DELIVER_LOCAL 0x1D16u
+#define KQVM_NATIVE_ID_LINK_SET_HELD_LIMIT 0x1D17u
+#define KQVM_NATIVE_ID_LINK_HELD_LIMIT 0x1D18u
 
 static void kqvm_link_read_text(kqvm_cpu_t* cpu, uint64_t str_addr, char* out, size_t cap) {
     uint32_t len = 0;
@@ -515,8 +518,9 @@ static int kqvm_native_link_deliver(kqvm_cpu_t* cpu) {
 }
 
 /* link_fail(url : string, reason : int32) -> int64: the calls held for `url` failed -- as
- * unreachable (`reason` 1) or as a stale reference (2) --, and its references held no more; how
- * many. -1 not a node; -3 the identity empty or too long; -4 a reason that is neither. */
+ * unreachable (`reason` 1), as a stale reference (2), because the factory of the actor failed (3)
+ * or because no node accepts it (4) --, and its references held no more; how many. -1 not a node;
+ * -3 the identity empty or too long; -4 another reason. */
 static int kqvm_native_link_fail(kqvm_cpu_t* cpu) {
     size_t d0, d1;
     kqvm_val_t url_v = kqvm_native_read_stack(cpu, 0, &d0);
@@ -527,13 +531,69 @@ static int kqvm_native_link_fail(kqvm_cpu_t* cpu) {
         result = -1;
     } else if (!kqvm_link_read_url(cpu, url_v.as.u64, url)) {
         result = -3;
-    } else if (reason_v.as.i64 != 1 && reason_v.as.i64 != 2) {
+    } else if (reason_v.as.i64 < KQVM_REMOTE_FAIL_UNREACHABLE || reason_v.as.i64 > KQVM_REMOTE_FAIL_NO_NODE) {
         result = -4;
     } else {
         kqvm_remote_start(cpu);
-        result = kqvm_remote_fail(url, reason_v.as.i64 == 2);
+        result = kqvm_remote_fail(url, (int)reason_v.as.i64);
     }
     kqvm_native_write_stack(cpu, d0 + d1, kqvm_val_i64(KQVM_TYPE_INT64, result));
+    return 1;
+}
+
+/* link_deliver_local(url : string, actor : root.Actor, epoch : uint64) -> int64: the calls held for
+ * `url` sent to `actor`, which is bound to `url` on this node, in order, and its references held
+ * going there; how many are still held (0: all left). -1 not a node; -3 the identity empty or too
+ * long; -5 `actor` nil, stopped, or not of this node; -6 `actor` not bound to `url`. */
+static int kqvm_native_link_deliver_local(kqvm_cpu_t* cpu) {
+    size_t d0, d1, d2;
+    kqvm_val_t url_v = kqvm_native_read_stack(cpu, 0, &d0);
+    kqvm_val_t actor_v = kqvm_native_read_stack(cpu, d0, &d1);
+    kqvm_val_t epoch_v = kqvm_native_read_stack(cpu, d0 + d1, &d2);
+    char url[KQVM_REMOTE_URL_MAX];
+    int64_t result = 0;
+    if (!kqvm_link_in_node(cpu)) {
+        result = -1;
+    } else if (!kqvm_link_read_url(cpu, url_v.as.u64, url)) {
+        result = -3;
+    } else {
+        kqvm_remote_start(cpu);
+        uint64_t id = actor_v.as.u64;
+        if (id == KQVM_ACTOR_NIL || (id & KQVM_ACTOR_REMOTE_BIT) != 0 || kqvm_actor_lookup(cpu->actor_registry, id) == NULL) {
+            result = -5;
+        } else if (kqvm_remote_bound(url) != id) {
+            result = -6;
+        } else {
+            result = kqvm_remote_deliver_local(url, id, epoch_v.as.u64);
+            if (result < 0) result = -5;
+        }
+    }
+    kqvm_native_write_stack(cpu, d0 + d1 + d2, kqvm_val_i64(KQVM_TYPE_INT64, result));
+    return 1;
+}
+
+/* link_set_held_limit(bytes : int64) -> int32: the most the calls held for a node keep, in bytes,
+ * from now on; 0 done; 1 not a node; 2 `bytes` is 0 or less. */
+static int kqvm_native_link_set_held_limit(kqvm_cpu_t* cpu) {
+    size_t d0;
+    kqvm_val_t bytes_v = kqvm_native_read_stack(cpu, 0, &d0);
+    int64_t result = 0;
+    if (!kqvm_link_in_node(cpu)) {
+        result = 1;
+    } else if (bytes_v.as.i64 <= 0) {
+        result = 2;
+    } else {
+        kqvm_remote_start(cpu);
+        kqvm_remote_set_held_limit((size_t)bytes_v.as.i64);
+    }
+    kqvm_native_write_stack(cpu, d0, kqvm_val_i64(KQVM_TYPE_INT32, result));
+    return 1;
+}
+
+/* link_held_limit() -> int64: that bound as it is now, in bytes; -1 not a node. */
+static int kqvm_native_link_held_limit(kqvm_cpu_t* cpu) {
+    int64_t result = kqvm_link_in_node(cpu) ? (int64_t)kqvm_remote_held_limit() : -1;
+    kqvm_native_write_stack(cpu, 0, kqvm_val_i64(KQVM_TYPE_INT64, result));
     return 1;
 }
 
@@ -560,6 +620,9 @@ int kqvm_native_dispatch_link(kqvm_cpu_t* cpu, uint32_t native_id) {
         case KQVM_NATIVE_ID_LINK_HELD_EPOCH: return kqvm_native_link_held_epoch(cpu);
         case KQVM_NATIVE_ID_LINK_DELIVER: return kqvm_native_link_deliver(cpu);
         case KQVM_NATIVE_ID_LINK_FAIL: return kqvm_native_link_fail(cpu);
+        case KQVM_NATIVE_ID_LINK_DELIVER_LOCAL: return kqvm_native_link_deliver_local(cpu);
+        case KQVM_NATIVE_ID_LINK_SET_HELD_LIMIT: return kqvm_native_link_set_held_limit(cpu);
+        case KQVM_NATIVE_ID_LINK_HELD_LIMIT: return kqvm_native_link_held_limit(cpu);
         default: break;
     }
     cpu->fault_opcode = KQVM_OP_CALLN;
