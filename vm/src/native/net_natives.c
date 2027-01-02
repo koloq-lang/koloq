@@ -856,10 +856,11 @@ static int kqvm_net_start(kqvm_cpu_t* cpu, uint32_t native_id, size_t delta, con
         pal_socket_wait(ctx->fd, 0, 0) == 1 && pal_socket_set_blocking(ctx->fd, 0)) {
         int faulted = 0;
         uint32_t again = 0;
+        pal_socket_t fd = ctx->fd;                  /* the attempt frees ctx when it ends the call */
         kqvm_native_os_error_begin(cpu);
         kqvm_val_t value = ops->attempt(cpu, ctx, &again, &faulted);
         kqvm_native_os_error_capture(cpu);
-        (void)pal_socket_set_blocking(ctx->fd, 1);
+        (void)pal_socket_set_blocking(fd, 1);
         if (again == 0 || faulted) {
             if (faulted) {
                 cpu->fault_opcode = KQVM_OP_CALLN;
