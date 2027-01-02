@@ -9,6 +9,12 @@ version are refused and must be rebuilt; builds of the same version share their 
 
 What the next published build brings, gathered here until it is cut.
 
+- **`koloq release` tags `v<version>` under Windows however the directory is written**: run from
+  `c:\app`, or in another case than the disk's, it put the whole path into the tag
+  (`../../c:/app/v0.2.0`) and left `koloq.lock` out of the release's commit, git naming the
+  repository `C:/app`. Paths are now compared there in any case, in every relative path koloq
+  writes.
+
 - **A path of a package taken by git is found in its repository**: a git package with `subdir`
   whose `koloq.toml` declares `metrics = { path = "../compat/metrics" }` now builds, where koloq
   looked for `metrics` beside the package's copy in the store and failed with "path dependency not
