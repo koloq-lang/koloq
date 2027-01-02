@@ -847,11 +847,31 @@ static int kqvm_net_start(kqvm_cpu_t* cpu, uint32_t native_id, size_t delta, con
                           kqvm_net_io_ctx_t* ctx) {
     kqvm_net_set_would_block(ctx->handle, 0);
     /* Without a poller (Windows) a blocking call would cost a thread even when its bytes are
-     * there. A socket that already polls readable answers a read-side call at once, so the
-     * attempt runs here, in the actor's thread; otherwise the thread path is unchanged. */
-    int inline_now = !ctx->nonblocking && ctx->read_first && !kqvm_io_reactor_available() &&
-                     pal_socket_wait(ctx->fd, 0, 0) == 1;
-    if (!ctx->nonblocking && !inline_now) {
+     * there. A read-side call on a socket that polls readable is tried here, in the actor's
+     * thread, with the socket non-blocking for the length of the try: another actor may have
+     * taken the bytes, or the connection may have gone, and the try must never wait. One that
+     * would have waited falls back to the thread, its context intact; a thread of the same
+     * socket that meets the brief non-blocking mode only waits again (io_wait_work). */
+    if (!ctx->nonblocking && ctx->read_first && !kqvm_io_reactor_available() &&
+        pal_socket_wait(ctx->fd, 0, 0) == 1 && pal_socket_set_blocking(ctx->fd, 0)) {
+        int faulted = 0;
+        uint32_t again = 0;
+        kqvm_native_os_error_begin(cpu);
+        kqvm_val_t value = ops->attempt(cpu, ctx, &again, &faulted);
+        kqvm_native_os_error_capture(cpu);
+        (void)pal_socket_set_blocking(ctx->fd, 1);
+        if (again == 0 || faulted) {
+            if (faulted) {
+                cpu->fault_opcode = KQVM_OP_CALLN;
+                cpu->status = KQVM_STATUS_FAULTED;
+                return 0;
+            }
+            kqvm_native_write_stack(cpu, delta, value);
+            return 1;
+        }
+        pal_os_error_clear();                       /* only would have waited: no cause */
+    }
+    if (!ctx->nonblocking) {
         return kqvm_cpu_io_start(cpu, native_id, 1, delta, ctx->fd, ctx->timeout_ms, ops, ctx);
     }
     int faulted = 0;
