@@ -811,6 +811,7 @@ typedef struct kqvm_net_io_ctx {
     char host[256];
     int nonblocking;   /* the call runs in the actor's thread and must not wait */
     int peek;          /* a receive that leaves the bytes waiting (MSG_PEEK) */
+    int read_first;    /* accept/recv/peek/recvfrom: a readable socket cannot make the call wait */
     int64_t timeout_ms;
 } kqvm_net_io_ctx_t;
 
@@ -845,7 +846,12 @@ static void kqvm_net_ctx_socket(kqvm_net_io_ctx_t* ctx, int64_t handle) {
 static int kqvm_net_start(kqvm_cpu_t* cpu, uint32_t native_id, size_t delta, const kqvm_io_ops_t* ops,
                           kqvm_net_io_ctx_t* ctx) {
     kqvm_net_set_would_block(ctx->handle, 0);
-    if (!ctx->nonblocking) {
+    /* Without a poller (Windows) a blocking call would cost a thread even when its bytes are
+     * there. A socket that already polls readable answers a read-side call at once, so the
+     * attempt runs here, in the actor's thread; otherwise the thread path is unchanged. */
+    int inline_now = !ctx->nonblocking && ctx->read_first && !kqvm_io_reactor_available() &&
+                     pal_socket_wait(ctx->fd, 0, 0) == 1;
+    if (!ctx->nonblocking && !inline_now) {
         return kqvm_cpu_io_start(cpu, native_id, 1, delta, ctx->fd, ctx->timeout_ms, ops, ctx);
     }
     int faulted = 0;
@@ -942,6 +948,7 @@ static int kqvm_native_net_socket_accept(kqvm_cpu_t* cpu) {
     ctx->fd = fd;
     ctx->family = family;
     kqvm_net_ctx_socket(ctx, fd_v.as.i64);
+    ctx->read_first = 1;
     return kqvm_net_start(cpu, KQVM_NATIVE_ID_NET_SOCKET_ACCEPT, d0, &kqvm_net_accept_ops, ctx);
 }
 
@@ -1186,6 +1193,7 @@ static int kqvm_net_receive(kqvm_cpu_t* cpu, uint32_t native_id, int peek) {
     kqvm_net_ctx_socket(ctx, fd_v.as.i64);
     ctx->max_len = (int32_t)max_v.as.i64;
     ctx->peek = peek;
+    ctx->read_first = 1;
     return kqvm_net_start(cpu, native_id, delta, &kqvm_net_recv_ops, ctx);
 }
 
@@ -1311,6 +1319,7 @@ static int kqvm_native_net_socket_recvfrom(kqvm_cpu_t* cpu) {
     ctx->fd = fd;
     kqvm_net_ctx_socket(ctx, fd_v.as.i64);
     ctx->max_len = (int32_t)max_v.as.i64;
+    ctx->read_first = 1;
     return kqvm_net_start(cpu, KQVM_NATIVE_ID_NET_SOCKET_RECVFROM, delta, &kqvm_net_recvfrom_ops, ctx);
 }
 
