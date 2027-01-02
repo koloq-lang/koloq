@@ -1,5 +1,12 @@
 #include <assert.h>
+#include <stdio.h>
 #include <string.h>
+
+#if defined(__linux__)
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include "kqvm/actor.h"
 #include "kqvm/pal.h"
@@ -364,6 +371,123 @@ static void test_advised_delay(void) {
     assert(kqvm_actor_advised_delay_ms(&a, 1) == 3500u);
 }
 
+/* Actors whose heaps, reserved whole (--heap-size 2G), do not fit the address space. A
+ * 39-bit machine (Raspberry Pi OS) faulted its ~256th spawn; here, in a child whose address
+ * space a ulimit -v (RLIMIT_AS) narrows to a few GiB, every spawn either succeeds with a smaller
+ * heap, never under KQVM_ACTOR_MIN_HEAP, or is refused with no_room set -- never a crash --, and
+ * the room comes back with the actors. Then the budget of a small address space, simulated: the
+ * first actors get the heap they asked for, the later ones smaller ones, all of them fit.
+ * Linux only (RLIMIT_AS is not enforced the same elsewhere), and not under a sanitizer, whose
+ * shadow memory a ulimit -v refuses. */
+#if defined(__SANITIZE_ADDRESS__)
+#define KQVM_TEST_NO_RLIMIT_AS 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define KQVM_TEST_NO_RLIMIT_AS 1
+#endif
+#endif
+
+#if defined(__linux__) && !defined(KQVM_TEST_NO_RLIMIT_AS)
+#define SPAWN_HEAP ((size_t)2 << 30)
+#define SPAWN_STACK ((size_t)1 << 20)
+#define SPAWN_MAX 4096
+
+static size_t address_space_in_use(void) {
+    unsigned long pages = 0;
+    FILE* f = fopen("/proc/self/statm", "r");
+    if (f != NULL) {
+        if (fscanf(f, "%lu", &pages) != 1) pages = 0;
+        fclose(f);
+    }
+    return (size_t)pages * (size_t)sysconf(_SC_PAGESIZE);
+}
+
+static int spawn_under_a_ulimit_v(void) {
+    struct rlimit lim;
+    lim.rlim_cur = lim.rlim_max = (rlim_t)(address_space_in_use() + ((size_t)6 << 30));
+    if (setrlimit(RLIMIT_AS, &lim) != 0) return 2;
+    kqvm_actor_registry_t reg;
+    kqvm_actor_registry_init(&reg);
+    kqvm_rtti_table_t rtti;
+    if (!kqvm_rtti_init(&rtti, 16)) return 3;
+    static kqvm_actor_t* actors[SPAWN_MAX];
+    int n = 0, no_room = 0, smaller = 0;
+    while (n < SPAWN_MAX) {
+        kqvm_actor_t* a = kqvm_actor_spawn_sized(&reg, &rtti, KQVM_USER_TYPE_ID_START, NULL, SPAWN_HEAP, SPAWN_STACK, &no_room);
+        if (a == NULL) break;
+        if (a->mem.heap_size < KQVM_ACTOR_MIN_HEAP || a->mem.heap_size > SPAWN_HEAP) return 4;
+        if (a->mem.heap_size < SPAWN_HEAP) smaller++;
+        actors[n++] = a;
+    }
+    /* 6 GiB: two actors or so of 2 GiB, then smaller ones, then a refusal that says why */
+    if (n == SPAWN_MAX || !no_room || n < 3 || smaller == 0) {
+        printf("FAIL: under a ulimit -v: %d actors, %d smaller, no_room %d\n", n, smaller, no_room);
+        return 5;
+    }
+    if (actors[0]->mem.heap_size != SPAWN_HEAP) return 6;   /* the first one got what it asked */
+    for (int i = 0; i < n; i++) kqvm_actor_destroy(&reg, actors[i]);
+    kqvm_actor_t* again = kqvm_actor_spawn_sized(&reg, &rtti, KQVM_USER_TYPE_ID_START, NULL, SPAWN_HEAP, SPAWN_STACK, &no_room);
+    if (again == NULL || again->mem.heap_size != SPAWN_HEAP || no_room) return 7;   /* the room came back */
+    kqvm_rtti_destroy(&rtti);
+    kqvm_actor_registry_destroy(&reg);
+    return 0;
+}
+
+static int spawn_under_a_budget(void) {
+    kqvm_actor_set_address_budget((size_t)64 << 30);   /* as a 37-bit address space would give */
+    kqvm_actor_registry_t reg;
+    kqvm_actor_registry_init(&reg);
+    kqvm_rtti_table_t rtti;
+    if (!kqvm_rtti_init(&rtti, 16)) return 3;
+    size_t reserved = 0;
+    int full = 0;
+    for (int i = 0; i < 300; i++) {   /* 300 x 2 GiB asked: 600 GiB, as kqtc's 258 actors */
+        int no_room = 0;
+        kqvm_actor_t* a = kqvm_actor_spawn_sized(&reg, &rtti, KQVM_USER_TYPE_ID_START, NULL, SPAWN_HEAP, SPAWN_STACK, &no_room);
+        if (a == NULL) return 4;
+        if (a->mem.heap_size < KQVM_ACTOR_BUDGET_MIN_HEAP) return 5;
+        if (a->mem.heap_size == SPAWN_HEAP) full++;
+        reserved += a->mem.heap_size + SPAWN_STACK;
+    }
+    /* the first ones whole (while a sixteenth of what is left holds 2 GiB: 16 of them), and
+     * everything within the budget and 300 minimal heaps */
+    if (full != 16 || reserved > ((size_t)64 << 30) + 300 * (KQVM_ACTOR_BUDGET_MIN_HEAP + SPAWN_STACK)) {
+        printf("FAIL: under a budget: %d whole heaps, %zu bytes reserved\n", full, reserved);
+        return 6;
+    }
+    kqvm_rtti_destroy(&rtti);
+    kqvm_actor_registry_destroy(&reg);
+    kqvm_actor_set_address_budget(0);
+    return 0;
+}
+
+static void run_in_a_child(int (*body)(void), const char* what) {
+    fflush(stdout);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        _exit(body());
+    }
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        printf("FAIL: %s: %s %d\n", what, WIFEXITED(status) ? "exit" : "signal",
+               WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status));
+    }
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    printf("  %s: OK\n", what);
+}
+
+static void test_spawn_beyond_the_address_space(void) {
+    run_in_a_child(spawn_under_a_ulimit_v, "spawn under a ulimit -v");
+    run_in_a_child(spawn_under_a_budget, "spawn under an address budget");
+}
+#else
+static void test_spawn_beyond_the_address_space(void) {
+    printf("  spawn beyond the address space: SKIP (Linux without a sanitizer only)\n");
+}
+#endif
+
 int main(void) {
     test_spawn_assigns_monotonic_ids();
     test_actors_have_independent_heaps();
@@ -378,5 +502,6 @@ int main(void) {
     test_signal_subscriptions();
     test_drop_oldest_never_past_the_bound();
     test_advised_delay();
+    test_spawn_beyond_the_address_space();
     return 0;
 }
