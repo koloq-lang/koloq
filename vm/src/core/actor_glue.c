@@ -663,7 +663,7 @@ static uint64_t kqvm_vm_actor_spawn_with(kqvm_vm_t* spawner, kqvm_type_id_t clas
     if (actor == NULL) {
         pal_free(actor_name);
         if (no_room) {
-            /* the address space is exhausted: ActorException in the spawner, never a fault (T566) */
+            /* the address space is exhausted: ActorException in the spawner, never a fault */
             size_t least = heap_size < KQVM_ACTOR_MIN_HEAP ? heap_size : KQVM_ACTOR_MIN_HEAP;
             char msg[320];
             snprintf(msg, sizeof msg,

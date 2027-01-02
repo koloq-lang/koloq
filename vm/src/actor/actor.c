@@ -15,7 +15,7 @@
 #include "kqvm/profile.h"
 #include "kqvm/pal.h"
 
-/* The address space the actors' arenas reserve (T566). An arena is reserved, not committed, so
+/* The address space the actors' arenas reserve. An arena is reserved, not committed, so
  * a program linked with --heap-size 2G costs 2 GiB of addresses per actor: on a 39-bit address
  * space (512 GiB: Raspberry Pi OS, some arm64 kernels) about 250 actors took it all, the mmap
  * failed and the spawn faulted, with memory to spare.
@@ -24,7 +24,7 @@
  * 47 bits), the arenas share a budget of half of it: an actor gets at most a sixteenth of what
  * is left of the budget, never less than KQVM_ACTOR_BUDGET_MIN_HEAP (256 MiB) -- a program that
  * spawns few actors keeps its heap size, one that spawns hundreds gets smaller heaps for the
- * last ones. Measured on kqtc's build (T566): 423 actors, whose heaps peak at 164 MiB, most at
+ * last ones. Measured on kqtc's build: 423 actors, whose heaps peak at 164 MiB, most at
  * 1 MiB; with 2G asked, the first 112 get 2G, the next 32 from 2G down to 256 MiB, the rest
  * 256 MiB. A floor of 16 MiB there made kqtc's later units run out of heap. On 47 and 48 bits
  * (x86-64, arm64 with 48 bits, macOS, Windows) there is no budget: nothing is counted, a spawn

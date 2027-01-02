@@ -371,7 +371,7 @@ static void test_advised_delay(void) {
     assert(kqvm_actor_advised_delay_ms(&a, 1) == 3500u);
 }
 
-/* T566: actors whose heaps, reserved whole (--heap-size 2G), do not fit the address space. A
+/* Actors whose heaps, reserved whole (--heap-size 2G), do not fit the address space. A
  * 39-bit machine (Raspberry Pi OS) faulted its ~256th spawn; here, in a child whose address
  * space a ulimit -v (RLIMIT_AS) narrows to a few GiB, every spawn either succeeds with a smaller
  * heap, never under KQVM_ACTOR_MIN_HEAP, or is refused with no_room set -- never a crash --, and

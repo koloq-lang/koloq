@@ -657,7 +657,7 @@ typedef struct kqvm_actor {
      * so a stray access faults at once instead of reading a freed heap).
      * Guarded by mailbox_mutex. */
     int heap_released;
-    /* What this actor's arena counts in the process's address budget (actor.c, T566: Linux
+    /* What this actor's arena counts in the process's address budget (actor.c: Linux
      * with a small address space only, else 0), given back with its heap. */
     size_t arena_bytes;
     /* Its heap's statistics as kqvm_actor_release_heap found them, before `mem` was zeroed:
@@ -1709,9 +1709,9 @@ void kqvm_actor_registry_destroy(kqvm_actor_registry_t* reg);
 kqvm_actor_t* kqvm_actor_spawn(kqvm_actor_registry_t* reg, const kqvm_rtti_table_t* rtti,
                               kqvm_type_id_t class_type_id, const kqvm_globals_t* globals, size_t heap_size, size_t stack_size);
 
-/* The smallest heap a spawn falls back to when the heap asked for cannot be reserved (T566). */
+/* The smallest heap a spawn falls back to when the heap asked for cannot be reserved. */
 #define KQVM_ACTOR_MIN_HEAP ((size_t)16 << 20)
-/* The smallest heap the address budget of a small address space gives (T566): kqtc's compile
+/* The smallest heap the address budget of a small address space gives: kqtc's compile
  * actors need up to 164 MiB. */
 #define KQVM_ACTOR_BUDGET_MIN_HEAP ((size_t)256 << 20)
 
