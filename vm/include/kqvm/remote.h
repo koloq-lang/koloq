@@ -153,10 +153,38 @@ uint64_t kqvm_remote_notice_take(uint64_t id);
  * nothing done, when `link` is not open. */
 int64_t kqvm_remote_deliver(const char* url, uint64_t link, uint64_t epoch);
 
+/* The link of a node to itself, which has no socket: a frame posted to it is read by this node in
+ * the order it was posted, as one that came from a peer, and its answers come back the same way.
+ * What kqvm_remote_deliver_local sends the calls held by. */
+#define KQVM_REMOTE_LOOPBACK UINT64_MAX
+
+/* Whether `link` is open: a link of kqvm_link_is_open, or the loopback, always. */
+int kqvm_remote_link_open(uint64_t link);
+
+/* The calls held for the identity `url` sent to the actor `actor` of this node, bound at `epoch`
+ * (kqvm_remote_bind): in the order they were made, by the loopback; its references held then go
+ * there, and the calls after them reach it. A call that waits has its delay less by the time it
+ * was held. When the actor's mailbox has no room, the calls not sent stay held, in order.
+ * How many calls are still held for `url` (0: all left, or none was held); -1, and nothing done,
+ * when `actor` is not an actor of this node that lives. */
+int64_t kqvm_remote_deliver_local(const char* url, uint64_t actor, uint64_t epoch);
+
+/* The most the calls held for a node may keep, in bytes: the bound of a link's queue until
+ * kqvm_remote_set_held_limit gave another (0 gives that back). */
+size_t kqvm_remote_held_limit(void);
+void kqvm_remote_set_held_limit(size_t bytes);
+
+/* Why the calls held for an identity fail (kqvm_remote_fail). */
+#define KQVM_REMOTE_FAIL_UNREACHABLE 1
+#define KQVM_REMOTE_FAIL_STALE 2
+#define KQVM_REMOTE_FAIL_FACTORY 3   /* the factory of the actor failed */
+#define KQVM_REMOTE_FAIL_NO_NODE 4   /* no node accepts the actor */
+
 /* The calls held for the identity `url` failed, and its references held no more: each call that
- * waits raises the unreachable class of its reference, nothing of it handled (`stale` 0), or
- * StaleReferenceException (`stale` 1); one without a reply is dropped and counted. How many. */
-int64_t kqvm_remote_fail(const char* url, int stale);
+ * waits raises the unreachable class of its reference, nothing of it handled -- its `detail` says
+ * why for the last two reasons --, or StaleReferenceException for KQVM_REMOTE_FAIL_STALE; one
+ * without a reply is dropped and counted. How many. */
+int64_t kqvm_remote_fail(const char* url, int reason);
 
 /* The actor `actor` stopped for good: when it was a holder, the calls held for it fail as
  * unreachable, nothing of them handled, and its notices unread are dropped. Nothing for any other

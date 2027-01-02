@@ -1,0 +1,179 @@
+/*
+The calls held for an actor made again on the node of its callers, and its mailbox full: the local
+actor keeps two messages at most (`[mailbox] limit = 2`) and is busy with a slow call. Five calls
+are held; `deliver_local` sends the two that fit and keeps the other three held, in order, with the
+identity. Once the slow call ended and the mailbox emptied, `deliver_local` again sends the rest
+behind them: the actor was told the five in the order they were made.
+*/
+
+program held_full
+
+import io
+import os
+import fs
+import fs.temp
+import sys
+import time
+import process
+import net
+import net.socket
+import net.link
+
+const JOURNAL : string = "cnx://test/shop/journal/1"
+
+actor interface JournalApi {
+    fn note(line : string)
+    fn slow(ms : int64) -> int64
+    fn lines() -> string
+}
+
+actor class Shelf extends Actor implements JournalApi {
+    var said : string = ""
+
+    fn note(line : string) var {
+        self.said = self.said == "" ? line : self.said + " " + line
+    }
+
+    fn slow(ms : int64) -> int64 {
+        time.sleep(time.Duration.from_millis(ms))
+        return ms
+    }
+
+    fn lines() -> string {
+        return self.said
+    }
+}
+
+actor class Mesh extends Actor {
+    var told : int64 = 0
+
+    fn listen(h : net.link.Holder) var {
+        subscribe h.held
+    }
+
+    fn on_held(url : string, epoch : uint64, node : string) handles net.link.Holder.held var {
+        self.told = self.told + 1
+    }
+
+    fn count() -> int64 {
+        return self.told
+    }
+}
+
+actor class Watcher extends Actor {
+    var said : string = ""
+
+    fn watch(l : net.link.Link) var {
+        subscribe l.lost
+    }
+
+    fn on_lost(reason : string) handles net.link.Link.lost var {
+        self.said = reason
+    }
+
+    fn said_so_far() -> string {
+        return self.said
+    }
+}
+
+fn local_socket() -> net.socket.Socket {
+    return net.socket.Socket.create(net.socket.AddressFamily.LOCAL, net.socket.SocketType.STREAM)
+}
+
+fn main() -> int32 {
+    var args : array<string, 0> = os.args()
+    if args.len() > 2 and args[1] == "peer" {
+        return peer(args[2])
+    }
+    var path : string = fs.temp.temp_dir() + "/kq_full_{sys.process_id()}.sock"
+    if fs.exists(path) {
+        fs.remove(path)
+    }
+    var server : net.socket.Socket = local_socket()
+    server.bind_path(path)
+    server.listen(4)
+    var cmd : process.Command = process.Command.create(os.get_env_or("KOLOQ_CHECK_VM", "kqvm"))
+    _ = cmd.arg("--host")
+    _ = cmd.arg("--node")
+    _ = cmd.arg("node-b")
+    _ = cmd.arg(args[0])
+    _ = cmd.arg("peer")
+    _ = cmd.arg(path)
+    var b : process.Child = cmd.start()
+    var control : net.socket.Socket = server.accept()
+    var data : net.socket.Socket = server.accept()
+    val to_b : net.link.Link = net.link.adopt_local("node-b", control.raw(), data.raw())
+    var ready : net.socket.Socket = server.accept()
+    ready.close()
+
+    val holder : net.link.Holder = spawn<net.link.Holder>()
+    val mesh : Mesh = spawn<Mesh>()
+    await mesh.listen(holder)
+    val journal : JournalApi = net.link.remote<JournalApi>(to_b, JOURNAL, 1)
+    await holder.hold(journal)
+    var l : string = await journal.lines()
+    await to_b.close()
+    var open : bool = await to_b.is_open()
+    while open {
+        time.sleep(time.Duration.from_millis(10))
+        open = await to_b.is_open()
+    }
+    journal.note("one")
+    journal.note("two")
+    journal.note("three")
+    journal.note("four")
+    journal.note("five")
+    var seen : int64 = await mesh.count()
+    while seen < 1 {
+        time.sleep(time.Duration.from_millis(10))
+        seen = await mesh.count()
+    }
+    io.println("node-a: five calls held; told {seen} time(s)")
+
+    val shelf : Shelf = spawn<Shelf>()
+    net.link.bind(shelf, JOURNAL, 2, 1)
+    val busy : future<int64> = async shelf.slow(400)
+    time.sleep(time.Duration.from_millis(100))   // the shelf is in its slow call
+    var left : int64 = net.link.deliver_local(JOURNAL, shelf, 2)
+    io.println("node-a: the mailbox holds two, {left} still held")
+    var ms : int64 = await busy
+    time.sleep(time.Duration.from_millis(100))
+    left = net.link.deliver_local(JOURNAL, shelf, 2)
+    io.println("node-a: the slow call ended ({ms} ms)")
+    while left > 0 {
+        time.sleep(time.Duration.from_millis(50))
+        left = net.link.deliver_local(JOURNAL, shelf, 2)
+    }
+    var lines : string = await journal.lines()
+    io.println("node-a: the actor was told: {lines}")
+    io.println("node-b ended: {b.wait().code()}")
+    server.close()
+    fs.remove(path)
+    return 0
+}
+
+fn peer(path : string) -> int32 {
+    var control : net.socket.Socket = local_socket()
+    control.connect_path(path)
+    var data : net.socket.Socket = local_socket()
+    data.connect_path(path)
+    try {
+        val l : net.link.Link = net.link.adopt_local("node-a", control.raw(), data.raw())
+        val w : Watcher = spawn<Watcher>()
+        await w.watch(l)
+        val journal : Shelf = spawn<Shelf>()
+        net.link.bind(journal, JOURNAL, 1, 1)
+        var ready : net.socket.Socket = local_socket()
+        ready.connect_path(path)
+        ready.close()
+        var lost : string = await w.said_so_far()
+        while lost == "" {
+            time.sleep(time.Duration.from_millis(10))
+            lost = await w.said_so_far()
+        }
+        return lost == "closed by the peer" ? 0 : 3
+    } catch (e : net.link.LinkException) {
+        io.println("{e.message}")
+        return 4
+    }
+}

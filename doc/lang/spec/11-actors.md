@@ -625,13 +625,17 @@ C VM's cases), and `native_fixes__…` in `tests/lang/regression/programs/`.
    limit or its cancellation taking its message back. The holder is told once per identity held
    (`held`), and every later call to its identity, through any reference, is held behind the
    others until
-   `net.link.deliver` sends them to the actor's new place, at its epoch there, or `net.link.fail`
-   fails them (`ActorUnreachableException`, or `StaleReferenceException`). The bytes held for one
-   node are bounded as a link's queue is: past the bound the call raises
+   `net.link.deliver` sends them to the actor's new place, at its epoch there --
+   `net.link.deliver_local` to an actor of this node bound to the identity, which a link cannot
+   reach --, or `net.link.fail` fails them (`ActorUnreachableException`, whose `detail` says when
+   the actor's factory failed or no node accepts it, or `StaleReferenceException`). The bytes held
+   for one node are bounded as a link's queue is, or by `net.link.set_held_limit`: past the bound
+   the call raises
    `LinkSaturatedException`, whatever its form. A call that left when its link is lost is not
    held. The calls held for a holder that stops raise `ActorUnreachableException`, nothing of
    them handled, and another holder may mark its references.
-   *(tested by `modules/net.link/held_calls`)*
+   *(tested by `modules/net.link/held_calls`, `modules/net.link/held_local`,
+   `modules/net.link/held_full`)*
 
 ## 11.9 Actor references
 

@@ -16,6 +16,24 @@ What the next published build brings, gathered here until it is cut.
   A program whose standard output, or a file it never closed, could not be written ends with a message and the status 1.
   `log.FileSink` says once on standard error that lines are lost, and the program goes on.
 
+- **`net.link` delivers the calls held to an actor of the caller's own node, says why a call
+  failed, and has one bound.** `net.link.deliver_local(url, actor, epoch)` sends the calls held
+  for `url` to an actor of this node bound to it, in the order they were made, where `deliver`
+  could not: a link to oneself is refused, so the calls of an actor made again on the node of its
+  callers failed as unreachable, unhandled. Its references then go to the actor, and a full
+  mailbox keeps the rest held, in order. `HeldFailure` has two more reasons, `FACTORY_FAILED` and
+  `NO_NODE`, which raise as `UNREACHABLE` and say why in the exception's `detail`. The bytes held
+  for a node are bounded by `net.link.set_held_limit(bytes)` (`held_limit()` reads it), the
+  bound of a link's queue, 8 MiB, until a program sets it. The VM has three natives more
+  (`0x1D16`-`0x1D18`): a program that uses them does not load on an earlier VM. Guide 141.4.
+
+- **`koloq test` shows what a test had written when it runs past its timeout**: the ends of its
+  standard error and standard output, as for any red test, then `kqvm run exceeded <s>s`, and
+  the test's event carries them in `output`; before, the delay alone was reported.
+  `process.Command.output_timeout` now throws `ProcessOutputTimeoutException`, a
+  `ProcessTimeoutException` with the last 64 KiB of each stream the child wrote until
+  it was killed (`stdout`, `stderr`), so a `catch` of either takes it.
+
 - **A path of a package taken by git is found in its repository**: a git package with `subdir`
   whose `koloq.toml` declares `metrics = { path = "../compat/metrics" }` now builds, where koloq
   looked for `metrics` beside the package's copy in the store and failed with "path dependency not

@@ -43,7 +43,7 @@
 0x0801–0x0802  random
 0x0901–0x0907  os
 0x0A01–0x0A1E  fs  (of which 0x0A13–0x0A16: fs.watch)
-0x1D01–0x1D15  net.link
+0x1D01–0x1D18  net.link
 0x1F01–0x1F02  lang.vm
 0x2001–0x200A  metrics, metrics.health
 ```
@@ -1319,7 +1319,7 @@ executable (`kqvm_bind_libraries`).
 
 ## 14.30 `net.link`
 
-Range `0x1D01`–`0x1D15`, `src/native/link_natives.c`, over `src/core/link.c` (the links) and
+Range `0x1D01`–`0x1D18`, `src/native/link_natives.c`, over `src/core/link.c` (the links) and
 `src/core/rt_remote.c` (the identities). Class `process` of the mask (`kqvm.md` 7.1); an isolated
 copy refuses the whole family. Only in a node: `kqvm --host` with its identity (`--node`), or a
 participant, a program that gave itself one (`LINK_PARTICIPATE`); elsewhere `LINK_ADOPT`,
@@ -1347,7 +1347,10 @@ participant, a program that gave itself one (`LINK_PARTICIPATE`); elsewhere `LIN
 | `0x1D12` | `LINK_HELD_TEXT` | `(notice, what) -> string`: what the notice of an identity held says, its URL (`what` `0`) or the node its reference went to (`1`); `""` for a notice unknown |
 | `0x1D13` | `LINK_HELD_EPOCH` | `(notice) -> uint64`: the epoch of the identity the notice names, and the notice given back (read last); `0` for a notice unknown |
 | `0x1D14` | `LINK_DELIVER` | `(url, h, epoch) -> int64`: the calls held for `url` sent by the link `h`, in order, for the actor at `epoch`, and its references held going there; how many are still held; `-1` not a node; `-2` the link not open; `-3` the identity empty or too long |
-| `0x1D15` | `LINK_FAIL` | `(url, reason) -> int64`: the calls held for `url` failed, as unreachable (`1`) or as a stale reference (`2`); how many; `-1` not a node; `-3` the identity empty or too long; `-4` another reason |
+| `0x1D15` | `LINK_FAIL` | `(url, reason) -> int64`: the calls held for `url` failed, as unreachable (`1`), as a stale reference (`2`), because the actor's factory failed (`3`) or because no node accepts it (`4`; both raise as `1`, their `detail` says why); how many; `-1` not a node; `-3` the identity empty or too long; `-4` another reason |
+| `0x1D16` | `LINK_DELIVER_LOCAL` | `(url, actor, epoch) -> int64`: the calls held for `url` sent, in order, to `actor`, an actor of this node bound to `url`, by the node's own loopback (`KQVM_REMOTE_LOOPBACK`, `rt_remote.c`: the frames of the link a node has to itself, read by a thread of its own), and its references held going there; how many are still held (the actor's mailbox full keeps the rest); `-1` not a node; `-3` the identity empty or too long; `-5` the actor nil, stopped or not of this node; `-6` the actor not bound to `url` |
+| `0x1D17` | `LINK_SET_HELD_LIMIT` | `(bytes) -> int32`: the bound of the calls held for a node, from now on; `0` set; `1` not a node; `2` `bytes` 0 or less |
+| `0x1D18` | `LINK_HELD_LIMIT` | `() -> int64`: that bound (the link queue's until set); `-1` not a node |
 
 - `LINK_PARTICIPATE` claims the state by a compare-and-swap (`kqvm_link_participate`,
   `src/core/link.c`): two actors that call it at once, one wins, the other is told `1`. The

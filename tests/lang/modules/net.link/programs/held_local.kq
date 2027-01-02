@@ -1,0 +1,298 @@
+/*
+Two nodes of one machine, and the calls held for an actor that is made again on the node of its
+callers: node-a marks a reference to node-b's journal, the link to node-b closes, and three calls
+are held -- one without a reply, one that waits, one without a reply. The holder makes the journal
+again here, binds it at a later epoch, and `deliver_local` sends the held calls to it, in the order
+they were made, as `deliver` sends them to another node: a link to oneself is refused. The reference
+reaches the local actor from then on, and a second `deliver_local` has nothing to send. A call
+held behind a full mailbox stays held, in order, until there is room.
+
+`fail` also says why: the factory of the actor failed, or no node accepts it, both
+ActorUnreachableException told apart by their `detail`; and the bound of the calls held is set by
+the program, and read back.
+*/
+
+program held_local
+
+import io
+import os
+import fs
+import fs.temp
+import sys
+import time
+import process
+import net
+import net.socket
+import net.link
+
+const JOURNAL : string = "cnx://test/shop/journal/1"
+const FACTORY : string = "cnx://test/shop/factory/1"
+const NONODE : string = "cnx://test/shop/nonode/1"
+
+actor interface JournalApi {
+    fn note(line : string)
+    fn add(line : string) -> int64
+    fn lines() -> string
+    fn who() -> string
+    fn weigh(load : array<uint8>) -> int64
+}
+
+// What it was told, in the order it was told, and on which node.
+actor class Journal extends Actor implements JournalApi {
+    var said : string = ""
+    var count : int64 = 0
+    var name : string = ""
+
+    fn init(name : string) {
+        self.name = name
+    }
+
+    fn note(line : string) var {
+        _ = self.add(line)
+    }
+
+    fn add(line : string) var -> int64 {
+        self.said = self.said == "" ? line : self.said + " " + line
+        self.count = self.count + 1
+        return self.count
+    }
+
+    fn lines() -> string {
+        return self.said
+    }
+
+    fn who() -> string {
+        return self.name
+    }
+
+    fn weigh(load : array<uint8>) var -> int64 {
+        self.count = self.count + 1
+        return self.count
+    }
+}
+
+// The runtime of node-a: what its holder told it.
+actor class Mesh extends Actor {
+    var told : array<string> = []
+
+    fn listen(h : net.link.Holder) var {
+        subscribe h.held
+    }
+
+    fn on_held(url : string, epoch : uint64, node : string) handles net.link.Holder.held var {
+        self.told.push("{url} at epoch {epoch}, on {node}")
+    }
+
+    fn count() -> int64 {
+        return cast<int64>(self.told.len())
+    }
+}
+
+// What a link's `lost` said, kept until it is asked.
+actor class Watcher extends Actor {
+    var said : string = ""
+
+    fn watch(l : net.link.Link) var {
+        subscribe l.lost
+    }
+
+    fn on_lost(reason : string) handles net.link.Link.lost var {
+        self.said = reason
+    }
+
+    fn said_so_far() -> string {
+        return self.said
+    }
+}
+
+fn local_socket() -> net.socket.Socket {
+    return net.socket.Socket.create(net.socket.AddressFamily.LOCAL, net.socket.SocketType.STREAM)
+}
+
+fn start(args : array<string, 0>, node : string, path : string) -> process.Child {
+    var cmd : process.Command = process.Command.create(os.get_env_or("KOLOQ_CHECK_VM", "kqvm"))
+    _ = cmd.arg("--host")
+    _ = cmd.arg("--node")
+    _ = cmd.arg(node)
+    _ = cmd.arg(args[0])
+    _ = cmd.arg("peer")
+    _ = cmd.arg(path)
+    _ = cmd.arg(node)
+    return cmd.start()
+}
+
+// Waits until the holder told the mesh `n` times.
+fn told(mesh : Mesh, n : int64) -> int64 {
+    var seen : int64 = await mesh.count()
+    while seen < n {
+        time.sleep(time.Duration.from_millis(10))
+        seen = await mesh.count()
+    }
+    return seen
+}
+
+fn main() -> int32 {
+    var args : array<string, 0> = os.args()
+    if args.len() > 3 and args[1] == "peer" {
+        return peer(args[2], args[3])
+    }
+    var path : string = fs.temp.temp_dir() + "/kq_local_{sys.process_id()}.sock"
+    if fs.exists(path) {
+        fs.remove(path)
+    }
+    var server : net.socket.Socket = local_socket()
+    server.bind_path(path)
+    server.listen(4)
+    var b : process.Child = start(args, "node-b", path)
+    var control : net.socket.Socket = server.accept()
+    var data : net.socket.Socket = server.accept()
+    val to_b : net.link.Link = net.link.adopt_local("node-b", control.raw(), data.raw())
+    var ready : net.socket.Socket = server.accept()   // the peer bound its journal
+    ready.close()
+
+    val holder : net.link.Holder = spawn<net.link.Holder>()
+    val mesh : Mesh = spawn<Mesh>()
+    await mesh.listen(holder)
+
+    val factory : JournalApi = net.link.remote<JournalApi>(to_b, FACTORY, 1)
+    val nonode : JournalApi = net.link.remote<JournalApi>(to_b, NONODE, 1)
+    await holder.hold(factory)
+    await holder.hold(nonode)
+    var who : string = await factory.who()
+    who = await nonode.who()
+    var pending : array<future<int64>> = delivered_here(holder, mesh, to_b, factory, nonode)
+    io.println("node-b ended: {b.wait().code()}")
+    failed_why(pending[0], pending[1])
+    bounded(nonode)
+
+    server.close()
+    fs.remove(path)
+    return 0
+}
+
+// The link to node-b closed: three calls held, then delivered to the journal made again here.
+fn delivered_here(holder : net.link.Holder, mesh : Mesh, to_b : net.link.Link, factory : JournalApi, nonode : JournalApi) -> array<future<int64>> {
+    val journal : JournalApi = net.link.remote<JournalApi>(to_b, JOURNAL, 1)
+    await holder.hold(journal)
+    var n : int64 = await journal.add("first")
+    var who : string = await journal.who()
+    io.println("node-a: the journal of {who} holds {n} line(s)")
+
+    await to_b.close()
+    var open : bool = await to_b.is_open()
+    while open {
+        time.sleep(time.Duration.from_millis(10))
+        open = await to_b.is_open()
+    }
+    journal.note("one")
+    var two : future<int64> = async journal.add("two")
+    journal.note("three")
+    var why_factory : future<int64> = async factory.add("one")
+    var why_nonode : future<int64> = async nonode.add("one")
+    n = told(mesh, 3)
+    io.println("node-a: the link closed, calls made for three actors; told {n} time(s)")
+
+    // a link to this node is refused: the actor is made again here, and the calls go to it
+    val again : Journal = spawn<Journal>("node-a")
+    try {
+        _ = net.link.deliver_local(JOURNAL, again, 2)
+        io.println("node-a: delivered to an actor not bound")
+    } catch (e : net.link.LinkException) {
+        io.println("node-a: {e.message}")
+    }
+    net.link.bind(again, JOURNAL, 2, 1)
+    var left : int64 = net.link.deliver_local(JOURNAL, again, 2)
+    io.println("node-a: delivered here, {left} still held")
+    n = await two
+    io.println("node-a: the call that waited answers {n}")
+    who = await journal.who()
+    var lines : string = await journal.lines()
+    io.println("node-a: the same reference reaches {who}, which was told: {lines}")
+    journal.note("four")
+    lines = await journal.lines()
+    io.println("node-a: a call after them reaches it too: {lines}")
+    left = net.link.deliver_local(JOURNAL, again, 2)
+    n = await mesh.count()
+    io.println("node-a: nothing more is held: {left}, told {n} time(s)")
+
+    try {
+        _ = net.link.deliver_local("", again, 2)
+        io.println("node-a: delivered an empty identity")
+    } catch (e : net.link.LinkException) {
+        io.println("node-a: {e.message}")
+    }
+    return [why_factory, why_nonode]
+}
+
+// Why the calls held fail: the factory of the actor failed, or no node accepts it.
+fn failed_why(pending_factory : future<int64>, pending_nonode : future<int64>) {
+    var count : int64 = net.link.fail(FACTORY, net.link.HeldFailure.FACTORY_FAILED)
+    try {
+        _ = await pending_factory
+        io.println("node-a: a failed call answered")
+    } catch (e : ActorUnreachableException) {
+        io.println("node-a: {count} call failed: {e.message} [{e.detail}]")
+    }
+    count = net.link.fail(NONODE, net.link.HeldFailure.NO_NODE)
+    try {
+        _ = await pending_nonode
+        io.println("node-a: a failed call answered")
+    } catch (e : ActorUnreachableException) {
+        io.println("node-a: {count} call failed: {e.message} [{e.detail}]")
+    }
+}
+
+// The bound of the calls held is the program's.
+fn bounded(nonode : JournalApi) {
+    io.println("node-a: the bound is {net.link.held_limit()} bytes")
+    net.link.set_held_limit(1024)
+    io.println("node-a: the bound is {net.link.held_limit()} bytes")
+    var load : array<uint8> = []
+    var i : int64 = 0
+    while i < 4096 {
+        load.push(cast<uint8>(1))
+        i = i + 1
+    }
+    try {
+        _ = await nonode.weigh(mov load)
+        io.println("node-a: a call past the bound was held")
+    } catch (e : LinkSaturatedException) {
+        io.println("node-a: a call past the bound: LinkSaturatedException")
+    }
+    try {
+        net.link.set_held_limit(0)
+        io.println("node-a: a bound of 0 was set")
+    } catch (e : net.link.LinkException) {
+        io.println("node-a: {e.message}")
+    }
+}
+
+fn peer(path : string, me : string) -> int32 {
+    var control : net.socket.Socket = local_socket()
+    control.connect_path(path)
+    var data : net.socket.Socket = local_socket()
+    data.connect_path(path)
+    try {
+        val l : net.link.Link = net.link.adopt_local("node-a", control.raw(), data.raw())
+        val w : Watcher = spawn<Watcher>()
+        await w.watch(l)
+        val journal : Journal = spawn<Journal>(me)
+        net.link.bind(journal, JOURNAL, 1, 1)
+        val factory : Journal = spawn<Journal>(me)
+        net.link.bind(factory, FACTORY, 1, 1)
+        val nonode : Journal = spawn<Journal>(me)
+        net.link.bind(nonode, NONODE, 1, 1)
+        var ready : net.socket.Socket = local_socket()
+        ready.connect_path(path)
+        ready.close()
+        var lost : string = await w.said_so_far()
+        while lost == "" {
+            time.sleep(time.Duration.from_millis(10))
+            lost = await w.said_so_far()
+        }
+        return lost == "closed by the peer" ? 0 : 3
+    } catch (e : net.link.LinkException) {
+        io.println("{e.message}")
+        return 4
+    }
+}
